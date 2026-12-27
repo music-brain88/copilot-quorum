@@ -164,6 +164,85 @@ pub(super) fn validate_socket_path(path: &Path) -> std::io::Result<()> {
 // Socket listener
 // ---------------------------------------------------------------------------
 
+/// How long [`spawn_listener`] waits for another instance's lock on the
+/// socket directory before giving up. Another instance holds it only for the
+/// few system calls between the existence check and `listen`. (#335)
+const SOCKET_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long the "is this socket in use?" probe may take. On Linux a blocking
+/// `connect` to a listener whose accept queue is full waits until the server
+/// accepts, so the probe runs on a helper thread and gives up after this
+/// long. A timeout counts as "in use": the file is kept. (#335)
+const SOCKET_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// An exclusive `flock` on the directory that contains the socket path.
+///
+/// Every `copilot-quorum` instance takes this lock around "check what is at
+/// the path → remove a stale socket → bind + listen" and around the removal
+/// in [`SocketGuard::drop`], so two instances started at the same moment on
+/// the same path cannot delete each other's socket, and nobody can observe
+/// the window between `bind` and `listen` (where a connect is refused). The
+/// lock is taken on the directory itself, so no extra file appears next to
+/// the socket. It is released when this value is dropped. (#335)
+struct SocketDirLock {
+    _dir: std::fs::File,
+}
+
+impl SocketDirLock {
+    /// Lock the parent directory of `path`, waiting up to `timeout`.
+    ///
+    /// Returns `Ok(None)` when the directory cannot be opened for locking
+    /// (e.g. it does not exist — `bind` then reports that error itself — or
+    /// it is not readable). In that case the caller continues without the
+    /// lock, which is what the code did before #335.
+    fn acquire(path: &Path, timeout: std::time::Duration) -> std::io::Result<Option<Self>> {
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let file = match std::fs::File::open(dir) {
+            Ok(f) => f,
+            Err(e) => {
+                debug!(
+                    "Cannot open {} to lock it, continuing without the socket lock: {}",
+                    dir.display(),
+                    e
+                );
+                return Ok(None);
+            }
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(Self { _dir: file })),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "--listen のソケットを置くディレクトリ {} のロックを {} 秒以内に取れませんでした。\
+                                 別のインスタンスが同じディレクトリでソケットを準備している可能性があります。\
+                                 少し待ってからやり直してください。",
+                                dir.display(),
+                                timeout.as_secs()
+                            ),
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    debug!(
+                        "Cannot lock {}, continuing without the socket lock: {}",
+                        dir.display(),
+                        e
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
 /// Owns the socket file created by [`spawn_listener`] and removes it on drop.
 ///
 /// Callers keep the guard alive for the whole event loop, so the file is
@@ -171,7 +250,15 @@ pub(super) fn validate_socket_path(path: &Path) -> std::io::Result<()> {
 /// propagated with `?`). The guard remembers the device/inode of the socket
 /// it bound and only removes the path if it still points at that same
 /// socket, so it never deletes a file someone else put there afterwards.
-/// (#335)
+/// The check and the removal run under the same directory lock that
+/// [`spawn_listener`] takes, so another `copilot-quorum` instance cannot
+/// replace the socket in between. (#335)
+///
+/// Limits: the lock only binds cooperating `copilot-quorum` instances. If a
+/// different program replaces the path between `bind` and the single `stat`
+/// right after it, the guard adopts that replacement. And if the accept loop
+/// has stopped and the inode number gets reused by a new file at the same
+/// path, the guard cannot tell the two apart.
 #[derive(Debug)]
 pub struct SocketGuard {
     path: PathBuf,
@@ -182,6 +269,10 @@ pub struct SocketGuard {
 impl Drop for SocketGuard {
     fn drop(&mut self) {
         use std::os::unix::fs::MetadataExt;
+        // Best effort: if the lock can't be had in time, still clean up.
+        let _lock = SocketDirLock::acquire(&self.path, SOCKET_LOCK_TIMEOUT)
+            .ok()
+            .flatten();
         match std::fs::symlink_metadata(&self.path) {
             Ok(meta) if meta.dev() == self.dev && meta.ino() == self.ino => {
                 if let Err(e) = std::fs::remove_file(&self.path) {
@@ -200,6 +291,46 @@ impl Drop for SocketGuard {
     }
 }
 
+/// Result of trying to connect to an existing socket file.
+enum SocketProbe {
+    /// Something accepted the connection: another instance is serving it.
+    InUse,
+    /// The connection was refused: nobody listens, the file is a leftover.
+    Stale,
+    /// The file disappeared while probing.
+    Gone,
+    /// The connect did not finish within the time limit.
+    TimedOut,
+    /// Any other error (e.g. permission denied).
+    Failed(std::io::Error),
+}
+
+/// Try to connect to `path`, giving up after `timeout`.
+///
+/// The blocking connect runs on a helper thread. On timeout the thread is
+/// left behind until its connect returns; that only happens on the error
+/// path, right before the process exits.
+fn probe_socket(path: &Path, timeout: std::time::Duration) -> SocketProbe {
+    use std::io::ErrorKind;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let probe_path = path.to_path_buf();
+    let spawned = std::thread::Builder::new()
+        .name("quorum-socket-probe".into())
+        .spawn(move || {
+            let _ = tx.send(std::os::unix::net::UnixStream::connect(&probe_path));
+        });
+    if let Err(e) = spawned {
+        return SocketProbe::Failed(e);
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(_stream)) => SocketProbe::InUse,
+        Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => SocketProbe::Stale,
+        Ok(Err(e)) if e.kind() == ErrorKind::NotFound => SocketProbe::Gone,
+        Ok(Err(e)) => SocketProbe::Failed(e),
+        Err(_) => SocketProbe::TimedOut,
+    }
+}
+
 /// Decide what to do with whatever already exists at `path` before binding.
 ///
 /// - Nothing there: proceed.
@@ -207,11 +338,13 @@ impl Drop for SocketGuard {
 ///   the file untouched.
 /// - A socket that accepts a connection: another instance is using it —
 ///   refuse.
+/// - A socket whose connect does not finish within `probe_timeout`: treated
+///   as in use — refuse and keep the file.
 /// - A socket that refuses connections: a leftover from a previous run —
 ///   remove it and proceed.
 ///
-/// (#335)
-pub(super) fn prepare_socket_path(path: &Path) -> std::io::Result<()> {
+/// The caller must hold the [`SocketDirLock`] for `path`. (#335)
+fn prepare_socket_path(path: &Path, probe_timeout: std::time::Duration) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::FileTypeExt;
 
@@ -250,8 +383,8 @@ pub(super) fn prepare_socket_path(path: &Path) -> std::io::Result<()> {
         ));
     }
 
-    match std::os::unix::net::UnixStream::connect(path) {
-        Ok(_stream) => Err(Error::new(
+    match probe_socket(path, probe_timeout) {
+        SocketProbe::InUse => Err(Error::new(
             ErrorKind::AddrInUse,
             format!(
                 "--listen に指定したソケット {} は、別のインスタンスが使用中です(接続に応答がありました)。\
@@ -259,7 +392,17 @@ pub(super) fn prepare_socket_path(path: &Path) -> std::io::Result<()> {
                 path.display()
             ),
         )),
-        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+        SocketProbe::TimedOut => Err(Error::new(
+            ErrorKind::AddrInUse,
+            format!(
+                "--listen に指定したソケット {} への接続が {} 秒以内に終わらなかったため、\
+                 別のインスタンスが使用中とみなしました。このファイルは削除していません。\
+                 先に動いているインスタンスを終了するか、別のパスを指定してください。",
+                path.display(),
+                probe_timeout.as_secs_f32()
+            ),
+        )),
+        SocketProbe::Stale => {
             // Nobody is listening: stale file left behind by a previous run.
             debug!(
                 "Removing stale remote control socket {} (connection refused)",
@@ -277,8 +420,8 @@ pub(super) fn prepare_socket_path(path: &Path) -> std::io::Result<()> {
                 )),
             }
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Error::new(
+        SocketProbe::Gone => Ok(()),
+        SocketProbe::Failed(e) => Err(Error::new(
             e.kind(),
             format!(
                 "--listen に指定したソケット {} が使用中かどうかを確かめられません: {e}。\
@@ -294,7 +437,9 @@ pub(super) fn prepare_socket_path(path: &Path) -> std::io::Result<()> {
 /// Whatever already exists at `path` is handled by [`prepare_socket_path`]:
 /// a stale socket from a previous run is removed, but a non-socket file or a
 /// socket another instance is still serving makes this fail without touching
-/// it. The socket is chmod'ed to `0600` so only the owning user can connect.
+/// it. The check, the removal and `bind` + `listen` all run under the
+/// [`SocketDirLock`], so concurrent starts on the same path are serialized.
+/// The socket is chmod'ed to `0600` so only the owning user can connect.
 ///
 /// The returned [`SocketGuard`] removes the socket file when dropped; keep it
 /// alive for as long as the listener should be reachable. (#335)
@@ -303,17 +448,33 @@ pub fn spawn_listener(
     path: PathBuf,
     tx: mpsc::UnboundedSender<RemoteRequest>,
 ) -> std::io::Result<SocketGuard> {
+    spawn_listener_with(path, tx, SOCKET_PROBE_TIMEOUT)
+}
+
+/// [`spawn_listener`] with an explicit probe timeout (tests use a short one).
+fn spawn_listener_with(
+    path: PathBuf,
+    tx: mpsc::UnboundedSender<RemoteRequest>,
+    probe_timeout: std::time::Duration,
+) -> std::io::Result<SocketGuard> {
     validate_socket_path(&path)?;
-    prepare_socket_path(&path)?;
-    let listener = UnixListener::bind(&path)?;
-    let guard = {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::symlink_metadata(&path)?;
-        SocketGuard {
-            path: path.clone(),
-            dev: meta.dev(),
-            ino: meta.ino(),
-        }
+    let (listener, guard) = {
+        let _lock = SocketDirLock::acquire(&path, SOCKET_LOCK_TIMEOUT)?;
+        prepare_socket_path(&path, probe_timeout)?;
+        // tokio's bind() is bind(2) + listen(2): both happen under the lock.
+        let listener = UnixListener::bind(&path)?;
+        let guard = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(&path)?;
+            SocketGuard {
+                path: path.clone(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        };
+        (listener, guard)
+        // The lock is released here, before `guard` could ever be dropped
+        // (its Drop takes the same lock).
     };
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1894,6 +2055,115 @@ mod tests {
 
         drop(guard);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not ours");
+    }
+
+    /// Two starts on the same path at the same moment, from two threads with
+    /// their own runtimes: exactly one succeeds, the other reports the path
+    /// as in use, and the winner's socket is still there and answering.
+    /// Even rounds start from a stale socket (both see "connection refused"
+    /// unless serialized), odd rounds from an empty path. (#335)
+    #[test]
+    fn concurrent_starts_on_same_path_leave_exactly_one_live_socket() {
+        for round in 0..20 {
+            let dir = short_tempdir();
+            let path = dir.path().join("q.sock");
+            if round % 2 == 0 {
+                drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+            }
+
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let path = path.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        let (tx, rx) = mpsc::unbounded_channel();
+                        barrier.wait();
+                        let result = rt.block_on(async { spawn_listener(path, tx) });
+                        (rt, result, rx)
+                    })
+                })
+                .collect();
+
+            let mut winners = Vec::new();
+            for handle in handles {
+                let (rt, result, rx) = handle.join().unwrap();
+                match result {
+                    Ok(guard) => winners.push((rt, guard, rx)),
+                    Err(e) => assert_eq!(
+                        e.kind(),
+                        std::io::ErrorKind::AddrInUse,
+                        "round {round}: loser failed for the wrong reason: {e}"
+                    ),
+                }
+            }
+            assert_eq!(winners.len(), 1, "round {round}: exactly one start wins");
+
+            let (rt, guard, mut rx) = winners.pop().unwrap();
+            let response = rt.block_on(round_trip(&path, &mut rx));
+            assert_eq!(response["result"]["alive"], true, "round {round}");
+            drop(guard);
+            assert!(std::fs::symlink_metadata(&path).is_err(), "round {round}");
+        }
+    }
+
+    /// A listener whose accept queue is full makes a blocking connect hang
+    /// (Linux). The probe gives up after its time limit, treats the socket as
+    /// in use, and leaves the file alone. (#335)
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn spawn_listener_treats_probe_timeout_as_in_use_and_keeps_file() {
+        use std::time::Duration;
+
+        let dir = short_tempdir();
+        let path = dir.path().join("q.sock");
+
+        // A listener with backlog 0 that never accepts.
+        let socket = tokio::net::UnixSocket::new_stream().unwrap();
+        socket.bind(&path).unwrap();
+        let _listener = socket.listen(0).unwrap();
+
+        // Fill its accept queue until a connect blocks.
+        let mut held = Vec::new();
+        let mut blocked = false;
+        for _ in 0..64 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let p = path.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(std::os::unix::net::UnixStream::connect(&p));
+            });
+            match rx.recv_timeout(Duration::from_millis(300)) {
+                Ok(Ok(stream)) => held.push(stream),
+                Ok(Err(e)) => panic!("unexpected connect error while filling the queue: {e}"),
+                Err(_) => {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        assert!(blocked, "the accept queue never filled up");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let err = spawn_listener_with(path.clone(), tx, Duration::from_millis(300)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        let msg = err.to_string();
+        assert!(msg.contains(&path.display().to_string()), "{msg}");
+        assert!(msg.contains("終わらなかった"), "{msg}");
+        assert!(msg.contains("削除していません"), "{msg}");
+        {
+            use std::os::unix::fs::FileTypeExt;
+            assert!(
+                std::fs::symlink_metadata(&path)
+                    .unwrap()
+                    .file_type()
+                    .is_socket(),
+                "the in-use socket must be kept"
+            );
+        }
     }
 
     #[test]

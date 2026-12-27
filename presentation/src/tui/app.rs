@@ -156,6 +156,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::human_intervention::TuiHumanIntervention;
+use super::shutdown::{ShutdownGuard, ShutdownSignals, ShutdownState};
 
 /// Terminal size assumed for `screen.capture` / `layout.get` when there is
 /// no real terminal to query — the historical TTY-lookup-failure fallback
@@ -463,6 +464,16 @@ impl TuiApp {
 
     /// Run the TUI main loop
     pub async fn run(&mut self) -> io::Result<()> {
+        // Signals first, before the socket exists: a launcher that sends
+        // SIGTERM/SIGINT as soon as it sees the socket must reach our handler,
+        // not the default action. Raw mode turns the Ctrl+C keystroke into a
+        // key event (handled as Quit); these handle signals sent by other
+        // processes. `_shutdown_guard` removes the socket file when this
+        // function returns, whichever way it returns. (#335)
+        let shutdown = Arc::new(ShutdownState::default());
+        let _shutdown_guard = ShutdownGuard::new(shutdown.clone());
+        let mut signals = ShutdownSignals::install(shutdown.clone())?;
+
         // Open the remote-control socket (--listen) up front, before touching
         // the terminal. `spawn_listener` validates the path length (#272) and
         // refuses a path that holds a non-socket file or a socket another
@@ -471,24 +482,13 @@ impl TuiApp {
         // terminal. Requests that arrive before the loop starts just queue up
         // in `remote_rx`. Without a listener the channel simply never yields
         // (all senders dropped → branch disabled).
-        //
-        // `_socket_guard` removes the socket file when this function returns,
-        // whichever way it returns. (#335)
         let (remote_tx, mut remote_rx) = mpsc::unbounded_channel::<super::remote::RemoteRequest>();
-        let _socket_guard = match &self.listen_path {
-            Some(path) => Some(super::remote::spawn_listener(path.clone(), remote_tx)?),
-            None => {
-                drop(remote_tx);
-                None
+        match &self.listen_path {
+            Some(path) => {
+                shutdown.set_socket(super::remote::spawn_listener(path.clone(), remote_tx)?)
             }
-        };
-
-        // Raw mode turns the Ctrl+C keystroke into a key event (handled as
-        // Quit), but a SIGINT/SIGTERM sent by another process would still kill
-        // the process without restoring the terminal or removing the socket
-        // file. Listen for them and leave the loop normally instead. (#335)
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            None => drop(remote_tx),
+        }
 
         // Setup terminal
         enable_raw_mode()?;
@@ -502,6 +502,8 @@ impl TuiApp {
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )
         .is_ok();
+
+        shutdown.terminal_entered(keyboard_enhanced);
 
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
@@ -562,7 +564,12 @@ impl TuiApp {
                     if let Some(side_effect) = self.handle_terminal_event(&mut state, term_event) {
                         match side_effect {
                             SideEffect::LaunchEditor => {
-                                Self::run_editor(&mut terminal, &mut state, keyboard_enhanced)?;
+                                Self::run_editor(
+                                    &mut terminal,
+                                    &mut state,
+                                    keyboard_enhanced,
+                                    &shutdown,
+                                )?;
                             }
                         }
                     }
@@ -609,27 +616,26 @@ impl TuiApp {
                     state.expire_flash(Duration::from_secs(5));
                 }
 
-                // Graceful shutdown on signals from other processes (#335)
-                _ = tokio::signal::ctrl_c() => {
-                    break;
-                }
-                _ = sigterm.recv() => {
+                // Graceful shutdown on SIGINT/SIGTERM from other processes (#335)
+                Some(_) = signals.recv() => {
                     break;
                 }
             }
         }
 
-        // Restore terminal
-        disable_raw_mode()?;
-        if keyboard_enhanced {
-            let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+        // Restore terminal (unless the shutdown watchdog already did)
+        if shutdown.terminal_left() {
+            disable_raw_mode()?;
+            if keyboard_enhanced {
+                let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+            }
+            execute!(
+                terminal.backend_mut(),
+                LeaveAlternateScreen,
+                DisableMouseCapture
+            )?;
+            terminal.show_cursor()?;
         }
-        execute!(
-            terminal.backend_mut(),
-            LeaveAlternateScreen,
-            DisableMouseCapture
-        )?;
-        terminal.show_cursor()?;
 
         Ok(())
     }
@@ -668,18 +674,20 @@ impl TuiApp {
 
         let mut tick = tokio::time::interval(Duration::from_millis(250));
 
+        // No terminal to catch Ctrl+C as a raw-mode key event, so listen for
+        // the process signals directly — registered before the socket exists,
+        // and once, outside the loop. `_shutdown_guard` removes the socket
+        // file when this function returns (`:qa`, SIGINT, SIGTERM, or an
+        // error). (#335)
+        let shutdown = Arc::new(ShutdownState::default());
+        let _shutdown_guard = ShutdownGuard::new(shutdown.clone());
+        let mut signals = ShutdownSignals::install(shutdown.clone())?;
+
         // Remote control socket (--listen). Unlike `run()`, this is not
         // optional here — headless with no listener would be unoperable,
         // which is why `--headless` requires `--listen` up front.
-        // `_socket_guard` removes the socket file when this function returns
-        // (`:qa`, SIGINT, SIGTERM, or an error). (#335)
         let (remote_tx, mut remote_rx) = mpsc::unbounded_channel::<super::remote::RemoteRequest>();
-        let _socket_guard = super::remote::spawn_listener(path, remote_tx)?;
-
-        // No terminal to catch Ctrl+C as a raw-mode key event, so listen for
-        // the process signals directly.
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        shutdown.set_socket(super::remote::spawn_listener(path, remote_tx)?);
 
         // Send welcome
         let _ = self.cmd_tx.send(TuiCommand::HandleCommand {
@@ -736,12 +744,9 @@ impl TuiApp {
                     state.expire_flash(Duration::from_secs(5));
                 }
 
-                // Graceful shutdown — no keyboard, so these are the only
-                // out-of-band ways to stop a headless process.
-                _ = tokio::signal::ctrl_c() => {
-                    break;
-                }
-                _ = sigterm.recv() => {
+                // Graceful shutdown — no keyboard, so SIGINT/SIGTERM are the
+                // only out-of-band ways to stop a headless process.
+                Some(_) = signals.recv() => {
                     break;
                 }
             }
@@ -784,19 +789,18 @@ impl TuiApp {
 
         let mut tick = tokio::time::interval(Duration::from_millis(250));
 
-        // `_socket_guard` removes the socket file when this function returns,
-        // whichever way it returns. (#335)
-        let (remote_tx, mut remote_rx) = mpsc::unbounded_channel::<super::remote::RemoteRequest>();
-        let _socket_guard = match self.listen_path.clone() {
-            Some(path) => Some(super::remote::spawn_listener(path, remote_tx)?),
-            None => {
-                drop(remote_tx);
-                None
-            }
-        };
+        // Signals before the socket, once, outside the loop.
+        // `_shutdown_guard` removes the socket file when this function
+        // returns, whichever way it returns. (#335)
+        let shutdown = Arc::new(ShutdownState::default());
+        let _shutdown_guard = ShutdownGuard::new(shutdown.clone());
+        let mut signals = ShutdownSignals::install(shutdown.clone())?;
 
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let (remote_tx, mut remote_rx) = mpsc::unbounded_channel::<super::remote::RemoteRequest>();
+        match self.listen_path.clone() {
+            Some(path) => shutdown.set_socket(super::remote::spawn_listener(path, remote_tx)?),
+            None => drop(remote_tx),
+        }
 
         loop {
             self.apply_tui_changes(&mut state);
@@ -857,10 +861,7 @@ impl TuiApp {
                     state.expire_flash(Duration::from_secs(5));
                 }
 
-                _ = tokio::signal::ctrl_c() => {
-                    return Ok(InteractionOutcome::Interrupted);
-                }
-                _ = sigterm.recv() => {
+                Some(_) = signals.recv() => {
                     return Ok(InteractionOutcome::Interrupted);
                 }
             }
@@ -876,6 +877,7 @@ impl TuiApp {
         terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
         state: &mut TuiState,
         keyboard_enhanced: bool,
+        shutdown: &ShutdownState,
     ) -> io::Result<()> {
         let initial_text = state.tabs.active_pane().input.clone();
 
@@ -885,7 +887,9 @@ impl TuiApp {
             strategy: "Quorum".to_string(),
         };
 
-        // Suspend TUI
+        // Suspend TUI. While the editor owns the terminal, the shutdown
+        // watchdog must not touch it (#335).
+        shutdown.terminal_left();
         disable_raw_mode()?;
         if keyboard_enhanced {
             let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
@@ -918,6 +922,7 @@ impl TuiApp {
             );
         }
         terminal.clear()?;
+        shutdown.terminal_entered(keyboard_enhanced);
 
         // Apply result
         match result {
@@ -956,5 +961,160 @@ impl TuiApp {
         event: crossterm::event::Event,
     ) -> Option<SideEffect> {
         dispatch_terminal_event(state, event, &self.input_deps())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use quorum_application::ports::llm_gateway::{GatewayError, LlmSession};
+    use quorum_domain::{LoadedContextFile, ToolCall, ToolDefinition, ToolResult, ToolSpec};
+    use std::path::Path;
+    use tokio::io::AsyncWriteExt;
+
+    /// Gateway that never hands out a session: these tests never talk to an LLM.
+    struct NoGateway;
+
+    #[async_trait]
+    impl LlmGateway for NoGateway {
+        async fn create_session(
+            &self,
+            _model: &Model,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            Err(GatewayError::Other("no LLM in this test".into()))
+        }
+
+        async fn create_session_with_system_prompt(
+            &self,
+            model: &Model,
+            _system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.create_session(model).await
+        }
+
+        async fn available_models(&self) -> Result<Vec<Model>, GatewayError> {
+            Ok(vec![])
+        }
+    }
+
+    struct NoTools(ToolSpec);
+
+    #[async_trait]
+    impl ToolExecutorPort for NoTools {
+        fn tool_spec(&self) -> &ToolSpec {
+            &self.0
+        }
+
+        async fn execute(&self, call: &ToolCall) -> ToolResult {
+            self.execute_sync(call)
+        }
+
+        fn execute_sync(&self, call: &ToolCall) -> ToolResult {
+            ToolResult::success(&call.tool_name, "")
+        }
+    }
+
+    struct NoSchema;
+
+    impl ToolSchemaPort for NoSchema {
+        fn tool_to_schema(&self, _tool: &ToolDefinition) -> serde_json::Value {
+            serde_json::Value::Null
+        }
+
+        fn all_tools_schema(&self, _spec: &ToolSpec) -> Vec<serde_json::Value> {
+            vec![]
+        }
+
+        fn low_risk_tools_schema(&self, _spec: &ToolSpec) -> Vec<serde_json::Value> {
+            vec![]
+        }
+    }
+
+    struct NoContext;
+
+    impl ContextLoaderPort for NoContext {
+        fn load_known_files(&self, _project_root: &Path) -> Vec<LoadedContextFile> {
+            vec![]
+        }
+
+        fn context_file_exists(&self, _project_root: &Path) -> bool {
+            false
+        }
+
+        fn write_context_file(&self, _project_root: &Path, _content: &str) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_app() -> TuiApp {
+        TuiApp::new(
+            Arc::new(NoGateway),
+            Arc::new(NoTools(ToolSpec::new())),
+            Arc::new(NoSchema),
+            Arc::new(NoContext),
+            Arc::new(Mutex::new(QuorumConfig::default())),
+        )
+    }
+
+    /// The socket must stay at the path for as long as the event loop runs,
+    /// and be gone once `run_headless_until` has returned. Guards against
+    /// the guard being dropped early (socket vanishes right after bind) or
+    /// never (socket left behind). (#335)
+    #[tokio::test]
+    async fn run_headless_until_keeps_socket_while_running_and_removes_it_on_return() {
+        let dir = tempfile::Builder::new()
+            .prefix("q335")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = dir.path().join("q.sock");
+        let mut app = test_app().with_listen(path.clone());
+
+        // An id nothing will ever complete: the loop runs until `:qa!`.
+        let run = app.run_headless_until(InteractionId(usize::MAX));
+        let client = async {
+            let mut appeared = false;
+            for _ in 0..500 {
+                if std::fs::symlink_metadata(&path).is_ok() {
+                    appeared = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(appeared, "socket never appeared at {}", path.display());
+
+            // Still there a while later: the loop holds on to it.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                std::fs::symlink_metadata(&path).is_ok(),
+                "socket disappeared while the event loop was still running"
+            );
+
+            // Ask the loop to quit over the socket itself.
+            let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+            let body = serde_json::to_vec(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "command.exec",
+                "params": {"command": "qa!"},
+            }))
+            .unwrap();
+            stream
+                .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
+                .await
+                .unwrap();
+            stream.write_all(&body).await.unwrap();
+            stream.flush().await.unwrap();
+            stream
+        };
+
+        let (outcome, _stream) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, client) })
+                .await
+                .expect("run_headless_until did not return after :qa!");
+
+        assert!(matches!(outcome.unwrap(), InteractionOutcome::Interrupted));
+        assert!(
+            std::fs::symlink_metadata(&path).is_err(),
+            "socket file must not remain after run_headless_until returns"
+        );
     }
 }

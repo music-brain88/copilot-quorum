@@ -26,6 +26,7 @@ mod progress;
 mod remote;
 mod remote_view;
 mod route;
+mod shutdown;
 mod state;
 mod surface;
 pub mod tab;
