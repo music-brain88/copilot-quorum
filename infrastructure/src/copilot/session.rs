@@ -28,7 +28,7 @@
 use crate::copilot::error::{CopilotError, Result};
 use crate::copilot::protocol::{
     CopilotToolDefinition, CreateSessionParams, JsonRpcRequest, JsonRpcResponseOut, SendParams,
-    SystemMessageConfig, ToolCallResult,
+    SystemMessageConfig, SystemMessageMode, ToolCallResult,
 };
 use crate::copilot::router::{MessageRouter, SessionChannel};
 use crate::copilot::transport::StreamingOutcome;
@@ -114,6 +114,45 @@ pub struct CopilotSession {
     stream_observer: Option<StreamObserver>,
 }
 
+/// The kind of session a constructor creates, which decides the
+/// `session.create` parameters that [`session_params`] builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionKind {
+    /// [`CopilotSession::new_with_system_prompt`]: built-in tools available.
+    BuiltInTools,
+    /// [`CopilotSession::new_with_observer`]: built-in tools disabled, but
+    /// `send_with_tools()` may still pass tools (e.g. `create_plan` in
+    /// Ensemble Planning), so the system prompt is appended to the default.
+    Streaming,
+    /// [`CopilotSession::new_text_only`]: no tools at all, so the system prompt
+    /// replaces the default one that encourages tool use (#349).
+    TextOnly,
+}
+
+/// Build the `session.create` parameters for a session constructor.
+fn session_params(
+    model: &Model,
+    system_prompt: Option<&str>,
+    kind: SessionKind,
+) -> CreateSessionParams {
+    let (mode, available_tools) = match kind {
+        SessionKind::BuiltInTools => (SystemMessageMode::Append, None),
+        SessionKind::Streaming => (SystemMessageMode::Append, Some(vec![])),
+        SessionKind::TextOnly => (SystemMessageMode::Replace, Some(vec![])),
+    };
+
+    CreateSessionParams {
+        model: Some(model.to_string()),
+        system_prompt: system_prompt.map(str::to_string),
+        system_message: system_prompt.map(|content| SystemMessageConfig {
+            mode,
+            content: content.to_string(),
+        }),
+        tools: None,
+        available_tools,
+    }
+}
+
 impl CopilotSession {
     /// Create a new session with the specified model.
     ///
@@ -131,18 +170,7 @@ impl CopilotSession {
     ) -> Result<Self> {
         info!("Creating session with model: {}", model);
 
-        let system_message = system_prompt.as_ref().map(|content| SystemMessageConfig {
-            mode: "append".to_string(),
-            content: content.clone(),
-        });
-
-        let params = CreateSessionParams {
-            model: Some(model.to_string()),
-            system_prompt: system_prompt.clone(),
-            system_message,
-            tools: None,
-            available_tools: None,
-        };
+        let params = session_params(&model, system_prompt.as_deref(), SessionKind::BuiltInTools);
 
         let (session_id, channel) = router.create_session(params).await?;
         debug!("Session created: {}", session_id);
@@ -166,7 +194,8 @@ impl CopilotSession {
     /// Sends `availableTools: []` to disable Copilot CLI built-in tools,
     /// preventing the model from executing commands during streaming sessions
     /// (e.g., Ensemble Planning, Quorum Discussion). User-defined tools
-    /// passed via `send_with_tools()` still work normally.
+    /// passed via `send_with_tools()` still work normally, which is why the
+    /// system prompt is still appended to the CLI's default one.
     pub async fn new_with_observer(
         router: Arc<MessageRouter>,
         model: Model,
@@ -175,18 +204,7 @@ impl CopilotSession {
     ) -> Result<Self> {
         info!("Creating streaming session with model: {}", model);
 
-        let system_message = system_prompt.as_ref().map(|content| SystemMessageConfig {
-            mode: "append".to_string(),
-            content: content.clone(),
-        });
-
-        let params = CreateSessionParams {
-            model: Some(model.to_string()),
-            system_prompt: system_prompt.clone(),
-            system_message,
-            tools: None,
-            available_tools: Some(vec![]),
-        };
+        let params = session_params(&model, system_prompt.as_deref(), SessionKind::Streaming);
 
         let (session_id, channel) = router.create_session(params).await?;
         debug!("Streaming session created: {}", session_id);
@@ -207,6 +225,10 @@ impl CopilotSession {
     /// Sends `availableTools: []` to the CLI, preventing the model from
     /// executing any tools (file operations, `gh` commands, subagents, etc.).
     /// Used for review sessions where the model should only produce text.
+    ///
+    /// The system prompt is sent with `mode: "replace"`, so the CLI's default
+    /// system prompt (which encourages tool use and carries the user's custom
+    /// instructions) is not part of the session (#349).
     pub async fn new_text_only(
         router: Arc<MessageRouter>,
         model: Model,
@@ -214,18 +236,7 @@ impl CopilotSession {
     ) -> Result<Self> {
         info!("Creating text-only session with model: {}", model);
 
-        let system_message = system_prompt.as_ref().map(|content| SystemMessageConfig {
-            mode: "append".to_string(),
-            content: content.clone(),
-        });
-
-        let params = CreateSessionParams {
-            model: Some(model.to_string()),
-            system_prompt: system_prompt.clone(),
-            system_message,
-            tools: None,
-            available_tools: Some(vec![]),
-        };
+        let params = session_params(&model, system_prompt.as_deref(), SessionKind::TextOnly);
 
         let (session_id, channel) = router.create_session(params).await?;
         debug!("Text-only session created: {}", session_id);
@@ -403,7 +414,7 @@ impl CopilotSession {
             .system_prompt
             .as_ref()
             .map(|content| SystemMessageConfig {
-                mode: "append".to_string(),
+                mode: SystemMessageMode::Append,
                 content: content.clone(),
             });
 
@@ -786,6 +797,62 @@ mod tests {
             is_error,
             is_rejected,
         }
+    }
+
+    #[test]
+    fn text_only_session_replaces_default_system_prompt() {
+        // #349: the CLI's default system prompt encourages tool use and carries
+        // the user's custom instructions; a session without tools must not
+        // inherit it.
+        let params = session_params(
+            &Model::ClaudeSonnet55,
+            Some("review prompt"),
+            SessionKind::TextOnly,
+        );
+
+        let json = serde_json::to_value(&params).unwrap();
+        assert_eq!(json["model"], "claude-sonnet-5.5");
+        assert_eq!(json["systemMessage"]["mode"], "replace");
+        assert_eq!(json["systemMessage"]["content"], "review prompt");
+        assert_eq!(json["availableTools"], serde_json::json!([]));
+        assert!(json.get("tools").is_none());
+    }
+
+    #[test]
+    fn streaming_session_keeps_appending_to_default_system_prompt() {
+        // Streaming sessions may receive tools through send_with_tools()
+        // (create_plan in Ensemble Planning), so they keep the default prompt.
+        let params = session_params(
+            &Model::ClaudeSonnet55,
+            Some("planning prompt"),
+            SessionKind::Streaming,
+        );
+
+        let json = serde_json::to_value(&params).unwrap();
+        assert_eq!(json["systemMessage"]["mode"], "append");
+        assert_eq!(json["availableTools"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn built_in_tools_session_appends_and_keeps_cli_tools() {
+        let params = session_params(
+            &Model::ClaudeSonnet55,
+            Some("agent prompt"),
+            SessionKind::BuiltInTools,
+        );
+
+        let json = serde_json::to_value(&params).unwrap();
+        assert_eq!(json["systemMessage"]["mode"], "append");
+        assert!(json.get("availableTools").is_none());
+    }
+
+    #[test]
+    fn session_without_system_prompt_omits_system_message() {
+        let params = session_params(&Model::ClaudeSonnet55, None, SessionKind::TextOnly);
+
+        let json = serde_json::to_value(&params).unwrap();
+        assert!(json.get("systemMessage").is_none());
+        assert!(json.get("systemPrompt").is_none());
     }
 
     #[test]
