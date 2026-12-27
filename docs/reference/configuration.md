@@ -193,10 +193,10 @@ copilot-quorum はセッションを作るたびにこの値を読むので、Lu
 copilot-quorum は、利用者の文字列の後ろに決まった英語の文を足す。決まった文は、モデルに次の 2 つを求める。
 1 つ目は、書き方の指示を文章の言語と口調だけに効かせ、評価や結論を変えないことである。2 つ目は、課題の指示が
 指定した語・ラベル・見出し・区切り・構造を、翻訳も変形もせずに、指示どおりの形と位置で書くことである。
-copilot-quorum が応答から機械的に読む語（`review` の判定行 `VERDICT: APPROVE` / `VERDICT: REJECT`、
-Agent の審査の `APPROVE` / `REJECT`、最終審査の `SUCCESS` / `FAILURE`、計画の投票の点数、Debate の裁定と反論の
+copilot-quorum が応答から機械的に読む語（`review` と Agent の計画審査・行動審査の判定行 `VERDICT: APPROVE` /
+`VERDICT: REJECT`、最終審査の `SUCCESS` / `FAILURE`、計画の投票の点数、Debate の裁定と反論の
 ラベル）と、JSON と道具の呼び出しがこれに当たる。モデルがこの指示に従わずに判定行を訳すと、`review` はその応答を
-`no_verdict` の票として扱う。
+`no_verdict` の票として扱い、Agent の計画審査と行動審査はその応答を否認の票として扱う（#358）。
 
 ```lua
 -- 審査と統合の応答を、日本語のくだけた口調にする
