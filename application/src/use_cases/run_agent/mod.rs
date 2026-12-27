@@ -1847,6 +1847,23 @@ mod tests {
                            It is safe.\n\nVERDICT: APPROVE",
                 approved: true,
             },
+            // #361 second review: fences the simple tracker misjudges. Only
+            // the last non-empty line can decide, so neither is an approval.
+            VerdictCase {
+                name: "fence after a list marker hides the outside REJECT",
+                response: "Format:\n\n- ```\n  VERDICT: APPROVE\n  ```\n\nVERDICT: REJECT",
+                approved: false,
+            },
+            VerdictCase {
+                name: "indented marker read as a fence closer",
+                response: "```\n    ```\nVERDICT: APPROVE\n```\n\nVERDICT: REJECT",
+                approved: false,
+            },
+            VerdictCase {
+                name: "APPROVE verdict line followed by more text",
+                response: "Looks fine.\n\nVERDICT: APPROVE\n\nLet me know if you need more.",
+                approved: false,
+            },
         ]
     }
 

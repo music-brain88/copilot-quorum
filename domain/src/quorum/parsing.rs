@@ -122,20 +122,28 @@ fn verdict_line(line: &str) -> Option<ReviewVerdict> {
 /// approval, and a plan review that says "I would APPROVE once the tests are
 /// added" without a verdict line is not.
 ///
-/// Lines inside a fenced code block are never verdict lines, so an example
-/// quoted from the prompt (` ``` ` … `VERDICT: APPROVE` … ` ``` `) is not a
-/// vote. A fence opens on a line starting with three or more backticks or
-/// tildes and closes on a line of only the same marker, at least as long; a
-/// fence that is never closed runs to the end of the response. A one-line
-/// code span (`` `VERDICT: APPROVE` ``) outside a fence is still read.
+/// The prompts ask for the verdict line as the very last line, so only the
+/// last non-empty line of the response can decide the vote (#361). A verdict
+/// line in the middle of the response — an example, or a verdict followed by
+/// more text — is never the vote. Lines inside a fenced code block are never
+/// verdict lines either, so an example quoted from the prompt
+/// (` ``` ` … `VERDICT: APPROVE` … ` ``` `) does not count. A fence opens on
+/// a line starting with three or more backticks or tildes and closes on a
+/// line of only the same marker, at least as long; a fence that is never
+/// closed runs to the end of the response. The fence tracking is
+/// deliberately simple: when it misjudges a fence, the last line's verdict is
+/// lost (no verdict), never gained. A one-line code span
+/// (`` `VERDICT: APPROVE` ``) outside a fence is still read.
 ///
 /// # Returns
 ///
-/// - [`ReviewVerdict::Approve`] / [`ReviewVerdict::Reject`] when every
-///   verdict line in the response declares the same verdict
-/// - [`ReviewVerdict::NoVerdict`] when the response has no verdict line
-///   (e.g. a preamble followed by tool calls written out as text), or has
-///   verdict lines that disagree
+/// - [`ReviewVerdict::Approve`] / [`ReviewVerdict::Reject`] when the last
+///   non-empty line is a verdict line outside any fence, and no verdict line
+///   outside a fence disagrees with it
+/// - [`ReviewVerdict::NoVerdict`] otherwise: no verdict line on the last
+///   non-empty line (e.g. a preamble followed by tool calls written out as
+///   text, or a verdict followed by more text), the last line inside a
+///   fence, or verdict lines that disagree
 ///
 /// # Examples
 ///
@@ -154,7 +162,14 @@ fn verdict_line(line: &str) -> Option<ReviewVerdict> {
 pub fn parse_review_verdict(response: &str) -> ReviewVerdict {
     let mut declared: Option<ReviewVerdict> = None;
     let mut open_fence: Option<CodeFence> = None;
+    // The verdict of the last non-empty line, when that line is a verdict
+    // line outside any fence (#361). Every later non-empty line clears it.
+    let mut last_line_verdict: Option<ReviewVerdict> = None;
     for line in response.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        last_line_verdict = None;
         if let Some(fence) = open_fence {
             if fence.is_closed_by(line) {
                 open_fence = None;
@@ -173,8 +188,9 @@ pub fn parse_review_verdict(response: &str) -> ReviewVerdict {
             Some(previous) if previous == verdict => {}
             Some(_) => return ReviewVerdict::NoVerdict,
         }
+        last_line_verdict = Some(verdict);
     }
-    declared.unwrap_or(ReviewVerdict::NoVerdict)
+    last_line_verdict.unwrap_or(ReviewVerdict::NoVerdict)
 }
 
 /// An open Markdown fenced code block: its marker (`` ` `` or `~`) and the
@@ -1001,6 +1017,63 @@ Here is my evaluation:
             parse_review_verdict("Looks fine.\n\n```VERDICT: REJECT```"),
             ReviewVerdict::Reject
         );
+    }
+
+    // ==================== parse_review_verdict: last line only (#361) ====================
+
+    /// The two responses from the second #361 review: a fence the simple
+    /// tracker misjudges lets a quoted `VERDICT: APPROVE` count and hides the
+    /// real `VERDICT: REJECT`.
+    const FENCE_TRACKER_MISJUDGED: [&str; 2] = [
+        // A fence opened after a list marker is not recognized; its closer
+        // then opens a fence that hides the outside rejection.
+        "Format:\n\n- ```\n  VERDICT: APPROVE\n  ```\n\nVERDICT: REJECT",
+        // A four-space-indented marker inside a fence is read as its closer.
+        "```\n    ```\nVERDICT: APPROVE\n```\n\nVERDICT: REJECT",
+    ];
+
+    #[test]
+    fn test_review_verdict_misjudged_fences_are_not_approvals() {
+        for response in FENCE_TRACKER_MISJUDGED {
+            assert_eq!(
+                parse_review_verdict(response),
+                ReviewVerdict::NoVerdict,
+                "{response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_review_verdict_last_non_empty_line_decides() {
+        assert_eq!(
+            parse_review_verdict("Looks fine.\n\nVERDICT: APPROVE\n\n  \n"),
+            ReviewVerdict::Approve
+        );
+        assert_eq!(
+            parse_review_verdict("Step 2 is risky.\n\nVERDICT: REJECT\n"),
+            ReviewVerdict::Reject
+        );
+    }
+
+    #[test]
+    fn test_review_verdict_followed_by_text_is_no_verdict() {
+        let response = "Looks fine.\n\nVERDICT: APPROVE\n\nLet me know if you need more.";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+    }
+
+    #[test]
+    fn test_review_verdict_mid_response_example_disagreeing_with_last_line_is_no_verdict() {
+        let response = "The format is:\nVERDICT: APPROVE\n\nThe path is wrong.\n\nVERDICT: REJECT";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+    }
+
+    #[test]
+    fn test_review_verdict_last_line_inside_unclosed_fence_is_no_verdict() {
+        let response = "Safe to run.\n\n```\nVERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+        // A closing fence as the last line is not a verdict line either.
+        let response = "Format:\n\n```\nVERDICT: APPROVE\n```";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
     }
 
     // ==================== parse_final_review_response Tests ====================

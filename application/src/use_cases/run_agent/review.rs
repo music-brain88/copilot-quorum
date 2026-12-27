@@ -38,6 +38,7 @@ End every response with exactly one verdict line, on a line of its own:
 VERDICT: APPROVE
 or
 VERDICT: REJECT
+Write nothing after the verdict line.
 Write VERDICT: REJECT whenever the plan or action needs any change, and say in your response what must change.
 A response without a verdict line is counted as a rejection."#;
 
@@ -516,6 +517,7 @@ mod tests {
              VERDICT: APPROVE\n\
              or\n\
              VERDICT: REJECT\n\
+             Write nothing after the verdict line.\n\
              Write VERDICT: REJECT whenever the plan or action needs any change, \
              and say in your response what must change.\n\
              A response without a verdict line is counted as a rejection."

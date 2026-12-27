@@ -48,6 +48,7 @@ End every response with exactly one verdict line, on a line of its own:
 VERDICT: APPROVE
 or
 VERDICT: REJECT
+Write nothing after the verdict line.
 A response without a verdict line is not counted as a vote."#
     }
 
@@ -85,6 +86,7 @@ VERDICT: APPROVE
 
 VERDICT: REJECT
 
+The verdict line must be the last line of your response: write nothing after it.
 A response without a verdict line is not counted as a vote."#,
             material = material
         )
@@ -206,6 +208,8 @@ mod tests {
                 vec![ReviewVerdict::Approve, ReviewVerdict::Reject],
                 "each prompt shows one APPROVE and one REJECT example line"
             );
+            // #361: only the last non-empty line is read, so nothing may follow it.
+            assert!(text.to_lowercase().contains("write nothing after"));
         }
     }
 

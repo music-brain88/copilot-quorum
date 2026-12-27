@@ -312,6 +312,7 @@ VERDICT: APPROVE
 
 VERDICT: REJECT
 
+The verdict line must be the last line of your response: write nothing after it.
 Write VERDICT: APPROVE only if the plan can be carried out as written.
 Write VERDICT: REJECT if the plan needs any change, and say in your feedback
 what must change. A response without a verdict line is counted as a rejection."#,
@@ -539,6 +540,7 @@ VERDICT: APPROVE
 
 VERDICT: REJECT
 
+The verdict line must be the last line of your response: write nothing after it.
 Write VERDICT: APPROVE only if the action can run exactly as proposed.
 Write VERDICT: REJECT if the action needs any change, and say in your response
 what must change. A response without a verdict line is counted as a rejection."#,
@@ -974,6 +976,8 @@ mod tests {
                 vec![ReviewVerdict::Approve, ReviewVerdict::Reject],
                 "each prompt shows one APPROVE and one REJECT example line"
             );
+            // #361: only the last non-empty line is read, so nothing may follow it.
+            assert!(text.contains("write nothing after it"));
             // The prompt as a whole shows both lines, so a model that echoes
             // it back does not cast an approval.
             assert_eq!(parse_review_verdict(&text), ReviewVerdict::NoVerdict);
