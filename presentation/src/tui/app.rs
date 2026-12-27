@@ -208,6 +208,11 @@ pub struct TuiApp {
     // -- Remote control socket path (--listen) --
     listen_path: Option<std::path::PathBuf>,
 
+    // -- First request (CLI positional QUESTION under --headless) --
+    // Held here, not sent, until the entry point has opened the --listen
+    // socket: see `with_initial_request` / `send_initial_request`. (#348)
+    initial_request: Option<String>,
+
     // -- Shared config, for the Remote Control API's config.* methods (#302) --
     // The same `Arc<Mutex<QuorumConfig>>` handed to `AgentController` below —
     // cloned before the move so `dispatch()` can reach `ConfigAccessorPort`
@@ -311,6 +316,7 @@ impl TuiApp {
             tui_accessor: None,
             clipboard: Arc::new(NoClipboard),
             listen_path: None,
+            initial_request: None,
             shared_config,
         }
     }
@@ -366,23 +372,50 @@ impl TuiApp {
         self
     }
 
-    /// Feed `request` to the root interaction as if it had been typed into
-    /// the active pane, right after construction.
+    /// Feed `request` to the root interaction as its first request, as if it
+    /// had been typed into the active pane.
     ///
     /// Used to run the CLI's positional `QUESTION` as the first request in
     /// `--headless` mode (`copilot-quorum --headless --listen SOCK "..."`)
     /// instead of silently discarding it — with a real terminal, a `QUESTION`
     /// always takes the single-request path instead of the TUI, so this is
     /// only reachable in practice when `--headless` forced the TUI branch.
-    /// Safe to queue before `run`/`run_headless` starts: the welcome message
-    /// is already enqueued by the controller task at construction time, so
-    /// it is always displayed first regardless of when this is sent.
-    pub fn with_initial_request(self, request: impl Into<String>) -> Self {
-        let _ = self.cmd_tx.send(TuiCommand::ProcessRequest {
-            interaction_id: None,
-            request: request.into(),
-        });
+    ///
+    /// This only *holds* the request. The entry point (`run`, `run_headless`
+    /// or `run_headless_until`) sends it to the controller once the
+    /// `--listen` socket is open, and before its event loop reads the first
+    /// request from that socket — so a startup that fails (socket path too
+    /// long, path in use by another instance, …) never lets the agent start
+    /// on it, and a request that arrives over the socket can't overtake it.
+    /// (#348) If the controller task is already gone by then, the entry
+    /// point returns an error instead of dropping the request.
+    ///
+    /// The welcome message is still displayed first: the controller task
+    /// emits it (`controller.send_welcome()`) before it reads its first
+    /// command, so it always precedes this request's output.
+    pub fn with_initial_request(mut self, request: impl Into<String>) -> Self {
+        self.initial_request = Some(request.into());
         self
+    }
+
+    /// Send the request held by [`Self::with_initial_request`], if any, to
+    /// the controller. Called by each entry point after the `--listen`
+    /// socket is open and before its event loop starts. (#348)
+    fn send_initial_request(&mut self) -> io::Result<()> {
+        let Some(request) = self.initial_request.take() else {
+            return Ok(());
+        };
+        self.cmd_tx
+            .send(TuiCommand::ProcessRequest {
+                interaction_id: None,
+                request,
+            })
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "コントローラーのタスクが終了しているため、最初の質問をエージェントへ渡せませんでした。",
+                )
+            })
     }
 
     /// Spawn a brand new root-level interaction (no parent) and return its id
@@ -490,6 +523,12 @@ impl TuiApp {
                 None
             }
         };
+
+        // Only now that the socket is open, hand the held first request to
+        // the controller — and before raw mode, so a failure here also
+        // surfaces on a clean terminal. Anything that arrived over the socket
+        // is still queued in `remote_rx`, so it can't overtake this. (#348)
+        self.send_initial_request()?;
 
         // Setup terminal
         enable_raw_mode()?;
@@ -685,6 +724,11 @@ impl TuiApp {
             command: "__welcome".into(),
         });
 
+        // The socket is open: hand the held first request (the CLI's
+        // QUESTION) to the controller, before the loop below reads the first
+        // request from `remote_rx`. (#348)
+        self.send_initial_request()?;
+
         loop {
             // Apply pending Lua scripting changes (same as `run()`, minus the draw)
             self.apply_tui_changes(&mut state);
@@ -792,6 +836,12 @@ impl TuiApp {
                 None
             }
         };
+
+        // Same place as the other entry points: after the socket is open,
+        // before the loop reads from `remote_rx`. No caller holds a first
+        // request here today, but one that does must not have it dropped
+        // silently. (#348)
+        self.send_initial_request()?;
 
         loop {
             self.apply_tui_changes(&mut state);
@@ -1103,5 +1153,222 @@ mod tests {
             std::fs::symlink_metadata(&path).is_err(),
             "socket file must not remain after run_headless_until returns"
         );
+    }
+
+    // -- First request held until the socket is open (#348) --
+
+    const QUESTION: &str = "q348-initial-question";
+
+    /// A short directory under /tmp: socket paths have a length limit.
+    fn short_tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("q348")
+            .tempdir_in("/tmp")
+            .unwrap()
+    }
+
+    /// Replace the app's command channel with one the test holds, so the
+    /// test sees every `TuiCommand` the app sends to the controller. What the
+    /// test observes is what was *sent*, so it does not depend on whether
+    /// the controller task has run yet. Call it before `with_initial_request`
+    /// so that a request sent from there would be seen too.
+    fn tap_commands(mut app: TuiApp) -> (TuiApp, mpsc::UnboundedReceiver<TuiCommand>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        app.cmd_tx = tx;
+        (app, rx)
+    }
+
+    /// Every command sent so far. Sends on an unbounded channel complete
+    /// synchronously, so once the entry point has returned, `try_recv` sees
+    /// all of them.
+    fn drain(rx: &mut mpsc::UnboundedReceiver<TuiCommand>) -> Vec<TuiCommand> {
+        let mut commands = Vec::new();
+        while let Ok(command) = rx.try_recv() {
+            commands.push(command);
+        }
+        commands
+    }
+
+    fn sent_process_request(commands: &[TuiCommand]) -> bool {
+        commands
+            .iter()
+            .any(|c| matches!(c, TuiCommand::ProcessRequest { .. }))
+    }
+
+    /// Keep `path` served by another listener, as a running instance would.
+    /// Hold on to both return values for the whole test: the guard keeps the
+    /// socket file, the receiver keeps the listener's channel open.
+    fn occupy(
+        path: &Path,
+    ) -> (
+        super::super::remote::SocketGuard,
+        mpsc::UnboundedReceiver<super::super::remote::RemoteRequest>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let guard = super::super::remote::spawn_listener(path.to_path_buf(), tx)
+            .expect("first instance binds");
+        (guard, rx)
+    }
+
+    #[tokio::test]
+    async fn run_headless_does_not_send_initial_request_when_socket_in_use() {
+        let dir = short_tempdir();
+        let path = dir.path().join("q.sock");
+        let _first = occupy(&path);
+
+        let (app, mut rx) = tap_commands(test_app());
+        let mut app = app.with_listen(path.clone()).with_initial_request(QUESTION);
+        let err = app.run_headless().await.unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{err}");
+        let commands = drain(&mut rx);
+        assert!(
+            !sent_process_request(&commands),
+            "the question reached the controller although startup failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_headless_does_not_send_initial_request_when_path_is_rejected() {
+        let path = std::path::PathBuf::from(format!("/tmp/{}", "a".repeat(200)));
+
+        let (app, mut rx) = tap_commands(test_app());
+        let mut app = app.with_listen(path).with_initial_request(QUESTION);
+        let err = app.run_headless().await.unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        assert!(!sent_process_request(&drain(&mut rx)));
+    }
+
+    #[tokio::test]
+    async fn run_does_not_send_initial_request_when_socket_in_use() {
+        let dir = short_tempdir();
+        let path = dir.path().join("q.sock");
+        let _first = occupy(&path);
+
+        let (app, mut rx) = tap_commands(test_app());
+        let mut app = app.with_listen(path.clone()).with_initial_request(QUESTION);
+        // `run` fails at `spawn_listener`, before it touches the terminal.
+        let err = app.run().await.unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{err}");
+        assert!(!sent_process_request(&drain(&mut rx)));
+    }
+
+    #[tokio::test]
+    async fn run_headless_until_does_not_send_initial_request_when_socket_in_use() {
+        let dir = short_tempdir();
+        let path = dir.path().join("q.sock");
+        let _first = occupy(&path);
+
+        let (app, mut rx) = tap_commands(test_app());
+        let mut app = app.with_listen(path.clone()).with_initial_request(QUESTION);
+        let err = app
+            .run_headless_until(InteractionId(usize::MAX))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{err}");
+        assert!(!sent_process_request(&drain(&mut rx)));
+    }
+
+    /// The controller task is gone, so the held question cannot be handed
+    /// over: the entry point must say so instead of dropping it.
+    #[tokio::test]
+    async fn run_headless_fails_when_initial_request_cannot_be_sent() {
+        let dir = short_tempdir();
+        let path = dir.path().join("q.sock");
+
+        let (app, rx) = tap_commands(test_app());
+        drop(rx);
+        let mut app = app.with_listen(path.clone()).with_initial_request(QUESTION);
+        let err = tokio::time::timeout(Duration::from_secs(10), app.run_headless())
+            .await
+            .expect("run_headless did not return")
+            .unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
+        assert!(
+            std::fs::symlink_metadata(&path).is_err(),
+            "socket file must not remain after run_headless returns"
+        );
+    }
+
+    async fn write_rpc(stream: &mut tokio::net::UnixStream, msg: serde_json::Value) {
+        let body = serde_json::to_vec(&msg).unwrap();
+        stream
+            .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    /// On a successful startup the question is the first request the
+    /// controller gets — ahead of a request that arrived over the socket
+    /// right after it was bound.
+    #[tokio::test]
+    async fn run_headless_sends_initial_request_before_socket_requests() {
+        const FROM_SOCKET: &str = "q348-from-socket";
+        let dir = short_tempdir();
+        let path = dir.path().join("q.sock");
+
+        let (app, mut rx) = tap_commands(test_app());
+        let mut app = app.with_listen(path.clone()).with_initial_request(QUESTION);
+
+        let run = app.run_headless();
+        let client = async {
+            let mut appeared = false;
+            for _ in 0..500 {
+                if std::fs::symlink_metadata(&path).is_ok() {
+                    appeared = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(appeared, "socket never appeared at {}", path.display());
+
+            // One connection is read request by request, so `input.send` is
+            // handled before `qa!` ends the loop.
+            let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+            write_rpc(
+                &mut stream,
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "input.send",
+                    "params": {"text": FROM_SOCKET},
+                }),
+            )
+            .await;
+            write_rpc(
+                &mut stream,
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "command.exec",
+                    "params": {"command": "qa!"},
+                }),
+            )
+            .await;
+            stream
+        };
+
+        let (result, _stream) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, client) })
+                .await
+                .expect("run_headless did not return after :qa!");
+        result.unwrap();
+
+        // `input.send` becomes `ProcessRequest` on a pane already bound to an
+        // interaction, `SpawnInteraction` on a placeholder pane: which one
+        // depends on whether the controller's `InteractionSpawned` got
+        // there first, so both count as "the socket's request".
+        let commands = drain(&mut rx);
+        let requests: Vec<&str> = commands
+            .iter()
+            .filter_map(|c| match c {
+                TuiCommand::ProcessRequest { request, .. } => Some(request.as_str()),
+                TuiCommand::SpawnInteraction { query, .. } => Some(query.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests, vec![QUESTION, FROM_SOCKET]);
     }
 }
