@@ -114,31 +114,32 @@ pub struct CopilotSession {
     stream_observer: Option<StreamObserver>,
 }
 
-/// The kind of session a constructor creates, which decides the
-/// `session.create` parameters that [`session_params`] builds.
+/// The kind of session a constructor creates, with its system prompt, which
+/// decides the `session.create` parameters that [`session_params`] builds.
+///
+/// A text-only session always carries a system prompt: without one there would
+/// be no `systemMessage` to replace the CLI's default system prompt with, and a
+/// session without tools would inherit the default prompt that encourages tool
+/// use (#349).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionKind {
+enum SessionKind<'a> {
     /// [`CopilotSession::new_with_system_prompt`]: built-in tools available.
-    BuiltInTools,
+    BuiltInTools(Option<&'a str>),
     /// [`CopilotSession::new_with_observer`]: built-in tools disabled, but
     /// `send_with_tools()` may still pass tools (e.g. `create_plan` in
     /// Ensemble Planning), so the system prompt is appended to the default.
-    Streaming,
+    Streaming(Option<&'a str>),
     /// [`CopilotSession::new_text_only`]: no tools at all, so the system prompt
     /// replaces the default one that encourages tool use (#349).
-    TextOnly,
+    TextOnly(&'a str),
 }
 
 /// Build the `session.create` parameters for a session constructor.
-fn session_params(
-    model: &Model,
-    system_prompt: Option<&str>,
-    kind: SessionKind,
-) -> CreateSessionParams {
-    let (mode, available_tools) = match kind {
-        SessionKind::BuiltInTools => (SystemMessageMode::Append, None),
-        SessionKind::Streaming => (SystemMessageMode::Append, Some(vec![])),
-        SessionKind::TextOnly => (SystemMessageMode::Replace, Some(vec![])),
+fn session_params(model: &Model, kind: SessionKind<'_>) -> CreateSessionParams {
+    let (system_prompt, mode, available_tools) = match kind {
+        SessionKind::BuiltInTools(prompt) => (prompt, SystemMessageMode::Append, None),
+        SessionKind::Streaming(prompt) => (prompt, SystemMessageMode::Append, Some(vec![])),
+        SessionKind::TextOnly(prompt) => (Some(prompt), SystemMessageMode::Replace, Some(vec![])),
     };
 
     CreateSessionParams {
@@ -170,7 +171,7 @@ impl CopilotSession {
     ) -> Result<Self> {
         info!("Creating session with model: {}", model);
 
-        let params = session_params(&model, system_prompt.as_deref(), SessionKind::BuiltInTools);
+        let params = session_params(&model, SessionKind::BuiltInTools(system_prompt.as_deref()));
 
         let (session_id, channel) = router.create_session(params).await?;
         debug!("Session created: {}", session_id);
@@ -204,7 +205,7 @@ impl CopilotSession {
     ) -> Result<Self> {
         info!("Creating streaming session with model: {}", model);
 
-        let params = session_params(&model, system_prompt.as_deref(), SessionKind::Streaming);
+        let params = session_params(&model, SessionKind::Streaming(system_prompt.as_deref()));
 
         let (session_id, channel) = router.create_session(params).await?;
         debug!("Streaming session created: {}", session_id);
@@ -232,11 +233,11 @@ impl CopilotSession {
     pub async fn new_text_only(
         router: Arc<MessageRouter>,
         model: Model,
-        system_prompt: Option<String>,
+        system_prompt: String,
     ) -> Result<Self> {
         info!("Creating text-only session with model: {}", model);
 
-        let params = session_params(&model, system_prompt.as_deref(), SessionKind::TextOnly);
+        let params = session_params(&model, SessionKind::TextOnly(&system_prompt));
 
         let (session_id, channel) = router.create_session(params).await?;
         debug!("Text-only session created: {}", session_id);
@@ -246,7 +247,7 @@ impl CopilotSession {
             session_id,
             channel: Mutex::new(channel),
             model,
-            system_prompt,
+            system_prompt: Some(system_prompt),
             tool_session: Mutex::new(None),
             stream_observer: None,
         })
@@ -806,8 +807,7 @@ mod tests {
         // inherit it.
         let params = session_params(
             &Model::ClaudeSonnet55,
-            Some("review prompt"),
-            SessionKind::TextOnly,
+            SessionKind::TextOnly("review prompt"),
         );
 
         let json = serde_json::to_value(&params).unwrap();
@@ -824,8 +824,7 @@ mod tests {
         // (create_plan in Ensemble Planning), so they keep the default prompt.
         let params = session_params(
             &Model::ClaudeSonnet55,
-            Some("planning prompt"),
-            SessionKind::Streaming,
+            SessionKind::Streaming(Some("planning prompt")),
         );
 
         let json = serde_json::to_value(&params).unwrap();
@@ -837,8 +836,7 @@ mod tests {
     fn built_in_tools_session_appends_and_keeps_cli_tools() {
         let params = session_params(
             &Model::ClaudeSonnet55,
-            Some("agent prompt"),
-            SessionKind::BuiltInTools,
+            SessionKind::BuiltInTools(Some("agent prompt")),
         );
 
         let json = serde_json::to_value(&params).unwrap();
@@ -848,11 +846,19 @@ mod tests {
 
     #[test]
     fn session_without_system_prompt_omits_system_message() {
-        let params = session_params(&Model::ClaudeSonnet55, None, SessionKind::TextOnly);
+        // Only the kinds that may omit the system prompt are covered here:
+        // SessionKind::TextOnly requires one, so a text-only session always
+        // sends a "replace" systemMessage (#349).
+        for kind in [
+            SessionKind::BuiltInTools(None),
+            SessionKind::Streaming(None),
+        ] {
+            let params = session_params(&Model::ClaudeSonnet55, kind);
 
-        let json = serde_json::to_value(&params).unwrap();
-        assert!(json.get("systemMessage").is_none());
-        assert!(json.get("systemPrompt").is_none());
+            let json = serde_json::to_value(&params).unwrap();
+            assert!(json.get("systemMessage").is_none(), "{kind:?}");
+            assert!(json.get("systemPrompt").is_none(), "{kind:?}");
+        }
     }
 
     #[test]
