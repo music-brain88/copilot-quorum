@@ -156,7 +156,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::human_intervention::TuiHumanIntervention;
-use super::shutdown::{ShutdownGuard, ShutdownSignals, ShutdownState};
+use super::shutdown::ShutdownSignals;
 
 /// Terminal size assumed for `screen.capture` / `layout.get` when there is
 /// no real terminal to query — the historical TTY-lookup-failure fallback
@@ -468,11 +468,8 @@ impl TuiApp {
         // SIGTERM/SIGINT as soon as it sees the socket must reach our handler,
         // not the default action. Raw mode turns the Ctrl+C keystroke into a
         // key event (handled as Quit); these handle signals sent by other
-        // processes. `_shutdown_guard` removes the socket file when this
-        // function returns, whichever way it returns. (#335)
-        let shutdown = Arc::new(ShutdownState::default());
-        let _shutdown_guard = ShutdownGuard::new(shutdown.clone());
-        let mut signals = ShutdownSignals::install(shutdown.clone())?;
+        // processes. (#335)
+        let mut signals = ShutdownSignals::install()?;
 
         // Open the remote-control socket (--listen) up front, before touching
         // the terminal. `spawn_listener` validates the path length (#272) and
@@ -482,13 +479,17 @@ impl TuiApp {
         // terminal. Requests that arrive before the loop starts just queue up
         // in `remote_rx`. Without a listener the channel simply never yields
         // (all senders dropped → branch disabled).
+        //
+        // `_socket_guard` removes the socket file when this function returns,
+        // whichever way it returns. (#335)
         let (remote_tx, mut remote_rx) = mpsc::unbounded_channel::<super::remote::RemoteRequest>();
-        match &self.listen_path {
-            Some(path) => {
-                shutdown.set_socket(super::remote::spawn_listener(path.clone(), remote_tx)?)
+        let _socket_guard = match &self.listen_path {
+            Some(path) => Some(super::remote::spawn_listener(path.clone(), remote_tx)?),
+            None => {
+                drop(remote_tx);
+                None
             }
-            None => drop(remote_tx),
-        }
+        };
 
         // Setup terminal
         enable_raw_mode()?;
@@ -502,8 +503,6 @@ impl TuiApp {
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )
         .is_ok();
-
-        shutdown.terminal_entered(keyboard_enhanced);
 
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
@@ -564,12 +563,7 @@ impl TuiApp {
                     if let Some(side_effect) = self.handle_terminal_event(&mut state, term_event) {
                         match side_effect {
                             SideEffect::LaunchEditor => {
-                                Self::run_editor(
-                                    &mut terminal,
-                                    &mut state,
-                                    keyboard_enhanced,
-                                    &shutdown,
-                                )?;
+                                Self::run_editor(&mut terminal, &mut state, keyboard_enhanced)?;
                             }
                         }
                     }
@@ -623,19 +617,17 @@ impl TuiApp {
             }
         }
 
-        // Restore terminal (unless the shutdown watchdog already did)
-        if shutdown.terminal_left() {
-            disable_raw_mode()?;
-            if keyboard_enhanced {
-                let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
-            }
-            execute!(
-                terminal.backend_mut(),
-                LeaveAlternateScreen,
-                DisableMouseCapture
-            )?;
-            terminal.show_cursor()?;
+        // Restore terminal
+        disable_raw_mode()?;
+        if keyboard_enhanced {
+            let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
         }
+        execute!(
+            terminal.backend_mut(),
+            LeaveAlternateScreen,
+            DisableMouseCapture
+        )?;
+        terminal.show_cursor()?;
 
         Ok(())
     }
@@ -676,18 +668,16 @@ impl TuiApp {
 
         // No terminal to catch Ctrl+C as a raw-mode key event, so listen for
         // the process signals directly — registered before the socket exists,
-        // and once, outside the loop. `_shutdown_guard` removes the socket
-        // file when this function returns (`:qa`, SIGINT, SIGTERM, or an
-        // error). (#335)
-        let shutdown = Arc::new(ShutdownState::default());
-        let _shutdown_guard = ShutdownGuard::new(shutdown.clone());
-        let mut signals = ShutdownSignals::install(shutdown.clone())?;
+        // and once, outside the loop. (#335)
+        let mut signals = ShutdownSignals::install()?;
 
         // Remote control socket (--listen). Unlike `run()`, this is not
         // optional here — headless with no listener would be unoperable,
         // which is why `--headless` requires `--listen` up front.
+        // `_socket_guard` removes the socket file when this function returns
+        // (`:qa`, SIGINT, SIGTERM, or an error). (#335)
         let (remote_tx, mut remote_rx) = mpsc::unbounded_channel::<super::remote::RemoteRequest>();
-        shutdown.set_socket(super::remote::spawn_listener(path, remote_tx)?);
+        let _socket_guard = super::remote::spawn_listener(path, remote_tx)?;
 
         // Send welcome
         let _ = self.cmd_tx.send(TuiCommand::HandleCommand {
@@ -789,18 +779,19 @@ impl TuiApp {
 
         let mut tick = tokio::time::interval(Duration::from_millis(250));
 
-        // Signals before the socket, once, outside the loop.
-        // `_shutdown_guard` removes the socket file when this function
-        // returns, whichever way it returns. (#335)
-        let shutdown = Arc::new(ShutdownState::default());
-        let _shutdown_guard = ShutdownGuard::new(shutdown.clone());
-        let mut signals = ShutdownSignals::install(shutdown.clone())?;
+        // Signals before the socket, once, outside the loop. (#335)
+        let mut signals = ShutdownSignals::install()?;
 
+        // `_socket_guard` removes the socket file when this function returns,
+        // whichever way it returns. (#335)
         let (remote_tx, mut remote_rx) = mpsc::unbounded_channel::<super::remote::RemoteRequest>();
-        match self.listen_path.clone() {
-            Some(path) => shutdown.set_socket(super::remote::spawn_listener(path, remote_tx)?),
-            None => drop(remote_tx),
-        }
+        let _socket_guard = match self.listen_path.clone() {
+            Some(path) => Some(super::remote::spawn_listener(path, remote_tx)?),
+            None => {
+                drop(remote_tx);
+                None
+            }
+        };
 
         loop {
             self.apply_tui_changes(&mut state);
@@ -877,7 +868,6 @@ impl TuiApp {
         terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
         state: &mut TuiState,
         keyboard_enhanced: bool,
-        shutdown: &ShutdownState,
     ) -> io::Result<()> {
         let initial_text = state.tabs.active_pane().input.clone();
 
@@ -887,9 +877,7 @@ impl TuiApp {
             strategy: "Quorum".to_string(),
         };
 
-        // Suspend TUI. While the editor owns the terminal, the shutdown
-        // watchdog must not touch it (#335).
-        shutdown.terminal_left();
+        // Suspend TUI
         disable_raw_mode()?;
         if keyboard_enhanced {
             let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
@@ -922,7 +910,6 @@ impl TuiApp {
             );
         }
         terminal.clear()?;
-        shutdown.terminal_entered(keyboard_enhanced);
 
         // Apply result
         match result {

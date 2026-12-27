@@ -97,25 +97,28 @@ copilot-quorum rpc --socket /tmp/quorum.sock command.exec '{"command": "q!"}'
 - 終了時の削除は、TUI が起動時に作ったソケットと同じファイル(デバイス番号と
   inode が一致するもの)にだけ行います。実行中に誰かが同じパスへ別のファイルを
   置いた場合、TUI はそのファイルを削除しません
-- 同じパスでほぼ同時に 2 つのインスタンスを起動しても、起動に成功するのは 1 つだけです。
-  TUI は、既存のファイルを調べてから bind と listen を終えるまで、ソケットを置く
-  ディレクトリに排他ロック(`flock`)をかけます。終了時の削除も同じロックの中で行います。
-  ロックはディレクトリそのものにかけるので、ソケットの隣に新しいファイルは増えません
+- 前回の実行が残したソケットを削除する直前に、TUI はそのパスが今もソケットで、接続を
+  試したときと同じファイル(デバイス番号と inode が一致するもの)かを確かめ直します。
+  別のファイルに変わっていれば、TUI はファイルを削除せずにエラーで止まります
 - 使用中かどうかを確かめる接続は 2 秒で打ち切ります。時間内に接続が終わらないとき
   (相手が接続を受け付けずに待ち行列が埋まっているときなど)、TUI は使用中とみなし、
   ファイルを削除せずにエラーで止まります
 - TUI は、ソケットを開く前に SIGINT と SIGTERM の受け口を登録します。ソケットが見えた
   直後に送られたシグナルでも、TUI は通常の終了処理でソケットを削除します
-- シグナルを受けてから 1.5 秒たっても終了処理が終わらないとき、TUI は自分で端末を戻し、
-  ソケットを削除してから、終了コード 128 + シグナル番号(SIGTERM なら 143)で終了します。
-  外部エディタを開いているあいだと、ツールやコマンドが同期で待っているあいだが、
-  この場合に当たります。このとき外部エディタ用の一時ファイル(`/tmp/.quorum-prompt-*.md`)は
-  残ります
 - `kill -9`(SIGKILL)やクラッシュで終了したときは、ソケットファイルが残ります。
   次に同じパスで起動したときに、表の最後の行の規則で片付けます
 - 通常の TUI は raw mode に入る前にソケットを開くので、上のエラーは崩れていない
   端末に表示されます
 - ソケットのパーミッションは `0600` です(作成したユーザーだけが接続できます)
+
+TUI は、次の 3 つの場合を防げません(既知の限界)。
+
+1. 同じパスでほぼ同時に 2 つのインスタンスを起動すると、片方がもう片方のソケットを
+   消すことがあります。TUI は、既存のファイルの検査から bind までを排他にしていません
+2. 外部エディタを開いているあいだや、`run_command` ツールがコマンドの終了を待っている
+   あいだに SIGTERM を受けると、TUI の終了はその処理が終わった後になります
+3. quorum 以外のプロセスが、確かめ直しと削除のあいだにパスを差し替える場合は防げません。
+   bind の直後の確認と、終了時の確認と削除のあいだも同じです
 
 エラーの例:
 
@@ -127,7 +130,7 @@ $ copilot-quorum --headless --listen /tmp/q/q.sock   # 別のインスタンス�
 Error: --listen に指定したソケット /tmp/q/q.sock は、別のインスタンスが使用中です(接続に応答がありました)。先に動いているインスタンスを終了するか、別のパスを指定してください。
 ```
 
-実装: `spawn_listener` / `prepare_socket_path` / `SocketGuard`(`presentation/src/tui/remote.rs`)、`ShutdownSignals`(`presentation/src/tui/shutdown.rs`)。
+実装: `spawn_listener` / `prepare_socket_path` / `remove_stale_socket` / `SocketGuard`(`presentation/src/tui/remote.rs`)、`ShutdownSignals`(`presentation/src/tui/shutdown.rs`)。
 
 ---
 
@@ -213,4 +216,4 @@ AI エージェントが「見る → 変更する → 結果を確認する」�
 - [How to Use the TUI](../how-to/use-the-tui.md) - キーボードでの操作方法
 - [CLI Reference](./cli.md) - `--listen` / `--headless` / `rpc` サブコマンド
 
-<!-- LLM Context: Remote Control API。--listen <socket> で JSON-RPC 2.0 (LSP Content-Length フレーミング)。Methods: state.get, panes.list, pane.read, input.send, command.exec, interaction.spawn(form: agent|ask|discuss|review), interaction.activate, hil.respond, screen.capture(TestBackend オフスクリーン描画), layout.get/set, route.set, keys.feed(キーボードと同一ディスパッチ、$EDITOR 抑制), rpc.discover(全メソッド一覧+params_schema+api_version), commands.list(builtin+Lua quorum.command.register), config.keys/get/set(ConfigAccessorPort経由、Lua/`:config`と挙動同一), keymaps.list(builtin+Lua quorum.keymap.set)。socket 0600、TCP なし。ソケットファイル（#335）: 正常終了(:q!/:qa/SIGINT/SIGTERM)で自分が作ったファイルだけ削除(SocketGuard、dev/inode 一致時のみ)。起動時、ソケット以外の既存ファイルはエラーで停止し削除しない。既存ソケットは connect で判定し、接続できれば使用中としてエラー、拒否なら残骸として削除して bind。検査〜bind+listen と終了時の削除は親ディレクトリの flock で排他。接続の確認は 2 秒で打ち切り、時間切れは使用中扱い。SIGINT/SIGTERM の受け口はソケットより前に 1 回だけ登録し、1.5 秒で終わらなければ watchdog が端末復帰・ソケット削除・exit(128+signo)。実装: presentation/src/tui/remote.rs(METHODS テーブルが dispatch と rpc.discover の single source of truth)、command_registry.rs、keymap_registry.rs。クライアント: `copilot-quorum rpc --socket PATH method [params]`(ビルトイン、#302)。scripts/tui-rpc.py はプロトコル参照実装として引き続き存在(同じワイヤ形式)。--headless（#303）: raw mode/alternate screen/EventStream/terminal.draw なしで同じイベントループ・TuiState を --listen 経由のみで提供。--listen 必須（clap requires）。screen.capture 既定 80x24。:q!/:qa/SIGINT/SIGTERM で終了。実装: TuiApp::run_headless (presentation/src/tui/app.rs)。TuiApp::run_headless_until(interaction_id)（#300）: --listen 任意、特定の interaction の完了(InteractionCompletedEvent.result)または失敗(*Error UiEvent)を待って InteractionOutcome を返す。copilot-quorum review サブコマンド（cli/src/review.rs）が使用。 -->
+<!-- LLM Context: Remote Control API。--listen <socket> で JSON-RPC 2.0 (LSP Content-Length フレーミング)。Methods: state.get, panes.list, pane.read, input.send, command.exec, interaction.spawn(form: agent|ask|discuss|review), interaction.activate, hil.respond, screen.capture(TestBackend オフスクリーン描画), layout.get/set, route.set, keys.feed(キーボードと同一ディスパッチ、$EDITOR 抑制), rpc.discover(全メソッド一覧+params_schema+api_version), commands.list(builtin+Lua quorum.command.register), config.keys/get/set(ConfigAccessorPort経由、Lua/`:config`と挙動同一), keymaps.list(builtin+Lua quorum.keymap.set)。socket 0600、TCP なし。ソケットファイル（#335）: 正常終了(:q!/:qa/SIGINT/SIGTERM)で自分が作ったファイルだけ削除(SocketGuard、dev/inode 一致時のみ)。起動時、ソケット以外の既存ファイルはエラーで停止し削除しない。既存ソケットは connect で判定し、接続できれば使用中としてエラー、拒否なら残骸として、ソケットであることと dev/inode を確かめ直してから削除して bind。接続の確認は 2 秒で打ち切り、時間切れは使用中扱い。SIGINT/SIGTERM の受け口はソケットより前に 1 回だけ登録(ShutdownSignals、タスクなし)。既知の限界: 同時起動は排他なし、エディタ/run_command 中の SIGTERM は処理の後に終了、外部プロセスによる差し替えの窓。実装: presentation/src/tui/remote.rs(METHODS テーブルが dispatch と rpc.discover の single source of truth)、command_registry.rs、keymap_registry.rs。クライアント: `copilot-quorum rpc --socket PATH method [params]`(ビルトイン、#302)。scripts/tui-rpc.py はプロトコル参照実装として引き続き存在(同じワイヤ形式)。--headless（#303）: raw mode/alternate screen/EventStream/terminal.draw なしで同じイベントループ・TuiState を --listen 経由のみで提供。--listen 必須（clap requires）。screen.capture 既定 80x24。:q!/:qa/SIGINT/SIGTERM で終了。実装: TuiApp::run_headless (presentation/src/tui/app.rs)。TuiApp::run_headless_until(interaction_id)（#300）: --listen 任意、特定の interaction の完了(InteractionCompletedEvent.result)または失敗(*Error UiEvent)を待って InteractionOutcome を返す。copilot-quorum review サブコマンド（cli/src/review.rs）が使用。 -->
