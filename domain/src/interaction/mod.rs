@@ -376,13 +376,18 @@ pub enum InteractionResult {
         success: bool,
     },
     /// Result from a Review interaction — quorum vote + synthesized review.
+    ///
+    /// `approved` is only `true` when `quorum_met` is `true`, and `synthesis`
+    /// is present exactly when `quorum_met` is `true` (#339).
     ReviewResult {
-        /// Whether the quorum approved (majority of cast votes).
+        /// Whether the quorum approved (quorum met and majority of cast votes approve).
         approved: bool,
+        /// Whether enough configured review models cast a vote (`review.quorum`, #339).
+        quorum_met: bool,
         /// All individual votes (including abstain / model_error).
         votes: Vec<Vote>,
-        /// The moderator's synthesized review.
-        synthesis: SynthesisResult,
+        /// The moderator's synthesized review (`None` when the quorum was not met).
+        synthesis: Option<SynthesisResult>,
     },
 }
 
@@ -412,11 +417,16 @@ impl InteractionResult {
             }
             InteractionResult::ReviewResult {
                 approved,
+                quorum_met,
+                votes,
                 synthesis,
-                ..
             } => {
-                let status = if *approved { "approved" } else { "rejected" };
-                format!("[Review Result ({})]: {}", status, synthesis.conclusion)
+                let status = review_status(*approved, *quorum_met);
+                format!(
+                    "[Review Result ({})]: {}",
+                    status,
+                    review_summary(votes, synthesis.as_ref())
+                )
             }
         }
     }
@@ -448,16 +458,46 @@ impl InteractionResult {
             }
             InteractionResult::ReviewResult {
                 approved,
+                quorum_met,
+                votes,
                 synthesis,
-                ..
             } => {
-                let status = if *approved { "approved" } else { "rejected" };
+                let status = review_status(*approved, *quorum_met);
                 format!(
                     "[Review ({})] \"{}\" → {}",
-                    status, query_summary, synthesis.conclusion
+                    status,
+                    query_summary,
+                    review_summary(votes, synthesis.as_ref())
                 )
             }
         }
+    }
+}
+
+/// Status label of a Review result: a review below its quorum floor is
+/// neither approved nor rejected (#339).
+fn review_status(approved: bool, quorum_met: bool) -> &'static str {
+    match (quorum_met, approved) {
+        (false, _) => "quorum not met",
+        (true, true) => "approved",
+        (true, false) => "rejected",
+    }
+}
+
+/// One-line body of a Review result: the moderator's conclusion, or — when
+/// the quorum was not met and no synthesis exists — how many votes were cast.
+///
+/// `votes` holds one vote per distinct configured review model (models that
+/// failed or crashed are recorded as `model_error`), so `votes.len()` is the
+/// configured model count.
+fn review_summary(votes: &[Vote], synthesis: Option<&SynthesisResult>) -> String {
+    match synthesis {
+        Some(s) => s.conclusion.clone(),
+        None => format!(
+            "{} of {} review models cast a vote",
+            votes.iter().filter(|v| v.is_cast()).count(),
+            votes.len()
+        ),
     }
 }
 
@@ -834,8 +874,12 @@ mod tests {
     fn test_review_result_to_context_injection() {
         let result = InteractionResult::ReviewResult {
             approved: true,
+            quorum_met: true,
             votes: vec![Vote::approve("claude-opus-4.5", "Looks safe")],
-            synthesis: SynthesisResult::new("claude-opus-4.5", "Overall the change is sound."),
+            synthesis: Some(SynthesisResult::new(
+                "claude-opus-4.5",
+                "Overall the change is sound.",
+            )),
         };
         assert_eq!(
             result.to_context_injection(),
@@ -847,12 +891,37 @@ mod tests {
     fn test_review_result_to_parent_notification() {
         let result = InteractionResult::ReviewResult {
             approved: false,
+            quorum_met: true,
             votes: vec![Vote::reject("gpt-5.3-codex", "Missing tests")],
-            synthesis: SynthesisResult::new("claude-opus-4.5", "Needs more test coverage."),
+            synthesis: Some(SynthesisResult::new(
+                "claude-opus-4.5",
+                "Needs more test coverage.",
+            )),
         };
         assert_eq!(
             result.to_parent_notification("Review PR #123"),
             "[Review (rejected)] \"Review PR #123\" → Needs more test coverage."
+        );
+    }
+
+    #[test]
+    fn test_review_result_quorum_not_met_has_no_synthesis() {
+        let result = InteractionResult::ReviewResult {
+            approved: false,
+            quorum_met: false,
+            votes: vec![
+                Vote::approve("claude-opus-4.5", "Looks safe"),
+                Vote::model_error("unknown-model", "unavailable"),
+            ],
+            synthesis: None,
+        };
+        assert_eq!(
+            result.to_context_injection(),
+            "[Review Result (quorum not met)]: 1 of 2 review models cast a vote"
+        );
+        assert_eq!(
+            result.to_parent_notification("Review PR #123"),
+            "[Review (quorum not met)] \"Review PR #123\" → 1 of 2 review models cast a vote"
         );
     }
 }

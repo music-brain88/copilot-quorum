@@ -122,7 +122,7 @@ User config via `~/.config/copilot-quorum/init.lua`, loaded at startup. Feature-
 - `ToolCallAfter` — tool_name, success, duration_ms, output_preview/error
 - `PhaseChanged` — phase name as string
 - `PlanCreated` — objective, task_count
-- `QuorumResult` — topic, approved, approve_count, reject_count, api_version, rule, task_id?, tool?, feedback?, votes_json（`EventPublisher` 継ぎ目経由。progress bridge ではない）
+- `QuorumResult` — topic, approved, approve_count, reject_count, api_version, rule, task_id?, tool?, feedback?, quorum_met?, votes_json（`EventPublisher` 継ぎ目経由。progress bridge ではない）
 - `CompositeProgressNotifier<'a>` — borrowed refs, delegates to TUI + ScriptProgressBridge
 - `ScriptProgressBridge` — maps AgentProgressNotifier → ScriptingEnginePort::emit_event()
 - ToolCallBefore: Vim BufWritePre timing + BufWriteCmd cancel = hybrid design
@@ -136,6 +136,7 @@ User config via `~/.config/copilot-quorum/init.lua`, loaded at startup. Feature-
 - `repl.*` — show_progress, history_file
 - `context_budget.*` — max_entry_bytes, max_total_bytes, recent_full_count
 - `supervisor.*` — reporter (`auto`/`none` — #309)
+- `review.*` — quorum (`majority`/`all` — headless `review` の定足数。`models.review` のうち票を投じる必要があるモデルの数で、満たさなければ終了コード 2 と `quorum_met: false` — #339)
 
 **Key Components**:
 - `domain/scripting/`: ScriptEventType (12 events), ScriptEventData, ScriptValue

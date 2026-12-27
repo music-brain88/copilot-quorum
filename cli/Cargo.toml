@@ -47,3 +47,7 @@ default = ["web-tools", "scripting"]
 web-tools = ["quorum-infrastructure/web-tools"]
 scripting = ["quorum-infrastructure/scripting"]
 bedrock = ["quorum-infrastructure/bedrock"]
+
+[dev-dependencies]
+# Scripted LlmGateway double for `review::run` end-to-end exit-code tests (#339)
+async-trait = { workspace = true }

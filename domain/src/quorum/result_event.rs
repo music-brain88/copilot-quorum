@@ -123,6 +123,12 @@ pub struct QuorumResultPayload {
     /// Moderator's synthesized review (pr_review; additive to v1, #300)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub synthesis: Option<SynthesisResult>,
+    /// Whether enough configured models cast a vote for the outcome to count
+    /// (pr_review; additive to v1, #339). `Some(false)` forces `approved` to
+    /// `false` — see [`Self::with_quorum_met`]. Omitted for topics that have
+    /// no quorum floor (plan / action / final review, debate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quorum_met: Option<bool>,
 }
 
 impl QuorumResultPayload {
@@ -137,12 +143,27 @@ impl QuorumResultPayload {
             votes: result.votes.clone(),
             feedback: result.aggregated_feedback.clone(),
             synthesis: None,
+            quorum_met: None,
         }
     }
 
     /// Attach the moderator's synthesized review (pr_review, #300).
     pub fn with_synthesis(mut self, synthesis: SynthesisResult) -> Self {
         self.synthesis = Some(synthesis);
+        self
+    }
+
+    /// Record whether the review quorum floor was met (pr_review, #339).
+    ///
+    /// A review that falls short of its quorum is neither approved nor
+    /// rejected, so `met == false` also forces `approved` to `false`: a
+    /// consumer that reads only `approved` then fails closed instead of
+    /// accepting a decision made by too few models.
+    pub fn with_quorum_met(mut self, met: bool) -> Self {
+        self.quorum_met = Some(met);
+        if !met {
+            self.approved = false;
+        }
         self
     }
 
@@ -218,6 +239,57 @@ mod tests {
         assert!(json.get("target").is_none());
         assert!(json.get("feedback").is_none());
         assert!(json.get("synthesis").is_none());
+        assert!(json.get("quorum_met").is_none());
+    }
+
+    #[test]
+    fn test_with_quorum_met_true_keeps_vote_outcome() {
+        let result = VoteResult::from_votes(vec![
+            Vote::approve("a", "ok"),
+            Vote::approve("b", "ok"),
+            Vote::model_error("c", "timeout"),
+        ]);
+        let payload =
+            QuorumResultPayload::new(QuorumTopic::PrReview, None, &result).with_quorum_met(true);
+        let json = serde_json::to_value(&payload).unwrap();
+
+        assert_eq!(json["quorum_met"], true);
+        assert_eq!(json["approved"], true);
+    }
+
+    #[test]
+    fn test_with_quorum_met_false_forces_not_approved() {
+        // One approve out of three configured models: the cast-vote majority
+        // says "passed", but the quorum floor was not met, so `approved`
+        // must not report a decision.
+        let result = VoteResult::from_votes(vec![
+            Vote::approve("a", "ok"),
+            Vote::model_error("b", "timeout"),
+            Vote::model_error("c", "timeout"),
+        ]);
+        assert!(result.passed);
+        let payload =
+            QuorumResultPayload::new(QuorumTopic::PrReview, None, &result).with_quorum_met(false);
+        let json = serde_json::to_value(&payload).unwrap();
+
+        assert_eq!(json["quorum_met"], false);
+        assert_eq!(json["approved"], false);
+        assert_eq!(json["votes"].as_array().unwrap().len(), 3);
+        assert!(json.get("synthesis").is_none());
+    }
+
+    #[test]
+    fn test_payload_without_quorum_met_still_deserializes() {
+        // Records written before #339 have no `quorum_met` key.
+        let json = serde_json::json!({
+            "api_version": 1,
+            "topic": "pr_review",
+            "approved": true,
+            "rule": "majority",
+            "votes": []
+        });
+        let payload: QuorumResultPayload = serde_json::from_value(json).unwrap();
+        assert_eq!(payload.quorum_met, None);
     }
 
     #[test]

@@ -23,6 +23,11 @@ use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
 
 /// Exit codes per Issue #300: 0 = approved, 1 = rejected, 2 = execution error.
+///
+/// A review whose quorum was not met (fewer configured `models.review` cast a
+/// vote than `review.quorum` requires, #339) is neither approved nor rejected
+/// and also exits with 2. `--output json` still prints the record, with
+/// `"quorum_met": false`, so the caller can see which votes are missing.
 const EXIT_APPROVED: i32 = 0;
 const EXIT_REJECTED: i32 = 1;
 const EXIT_ERROR: i32 = 2;
@@ -97,15 +102,25 @@ pub async fn run(
     match tui_app.run_headless_until(interaction_id).await? {
         InteractionOutcome::Completed(InteractionResult::ReviewResult {
             approved,
+            quorum_met,
             votes,
             synthesis,
         }) => {
-            print_output(args.output, pr, title, votes, synthesis)?;
-            Ok(if approved {
-                EXIT_APPROVED
-            } else {
-                EXIT_REJECTED
-            })
+            if !quorum_met {
+                // `RunReviewUseCase` leaves exactly one vote per distinct
+                // configured review model (a failed or crashed model becomes
+                // `model_error`), so `votes.len()` is the configured model
+                // count, not just the number of models that answered.
+                let cast = votes.iter().filter(|v| v.is_cast()).count();
+                eprintln!(
+                    "Review quorum not met: {} of {} review models cast a vote \
+                     (see `review.quorum`); the review is neither approved nor rejected",
+                    cast,
+                    votes.len()
+                );
+            }
+            print_output(args.output, pr, title, votes, quorum_met, synthesis)?;
+            Ok(exit_code(approved, quorum_met))
         }
         InteractionOutcome::Completed(other) => {
             anyhow::bail!("unexpected interaction result for review: {:?}", other);
@@ -121,20 +136,35 @@ pub async fn run(
     }
 }
 
+/// Map a completed review to its exit code. The quorum check comes first:
+/// below the floor the vote outcome is not a decision at all.
+fn exit_code(approved: bool, quorum_met: bool) -> i32 {
+    match (quorum_met, approved) {
+        (false, _) => EXIT_ERROR,
+        (true, true) => EXIT_APPROVED,
+        (true, false) => EXIT_REJECTED,
+    }
+}
+
 fn print_output(
     output: ReviewOutputFormat,
     pr: Option<u64>,
     title: Option<String>,
     votes: Vec<Vote>,
-    synthesis: SynthesisResult,
+    quorum_met: bool,
+    synthesis: Option<SynthesisResult>,
 ) -> Result<()> {
     match output {
         ReviewOutputFormat::Synthesis => {
-            println!("{}", synthesis.conclusion);
+            // No synthesis when the quorum was not met: nothing on stdout,
+            // the reason already went to stderr.
+            if let Some(synthesis) = synthesis {
+                println!("{}", synthesis.conclusion);
+            }
         }
         ReviewOutputFormat::Json => {
             let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let record = build_json_record(pr, title, votes, synthesis, timestamp);
+            let record = build_json_record(pr, title, votes, quorum_met, synthesis, timestamp);
             println!("{}", serde_json::to_string_pretty(&record)?);
         }
     }
@@ -147,17 +177,24 @@ fn print_output(
 /// `title` is known (e.g. a bare stdin diff) — pass it straight through
 /// rather than wrapping it in `Some(..)`, so `target` is omitted from the
 /// record entirely instead of serializing as `"target": {}`.
+///
+/// `quorum_met` is always emitted for `pr_review` (#339); when it is `false`,
+/// `approved` is forced to `false` and `synthesis` is omitted.
 fn build_json_record(
     pr: Option<u64>,
     title: Option<String>,
     votes: Vec<Vote>,
-    synthesis: SynthesisResult,
+    quorum_met: bool,
+    synthesis: Option<SynthesisResult>,
     timestamp: String,
 ) -> serde_json::Value {
     let vote_result = VoteResult::from_votes(votes);
     let target = QuorumTarget::pr_review(pr, title);
-    let payload = QuorumResultPayload::new(QuorumTopic::PrReview, target, &vote_result)
-        .with_synthesis(synthesis);
+    let mut payload = QuorumResultPayload::new(QuorumTopic::PrReview, target, &vote_result)
+        .with_quorum_met(quorum_met);
+    if let Some(synthesis) = synthesis {
+        payload = payload.with_synthesis(synthesis);
+    }
     payload.to_record(timestamp)
 }
 
@@ -223,7 +260,8 @@ mod tests {
             None,
             None,
             sample_votes(),
-            sample_synthesis(),
+            true,
+            Some(sample_synthesis()),
             "2026-07-04T00:00:00.000Z".to_string(),
         );
         assert!(
@@ -239,10 +277,188 @@ mod tests {
             Some(123),
             Some("Fix the bug".to_string()),
             sample_votes(),
-            sample_synthesis(),
+            true,
+            Some(sample_synthesis()),
             "2026-07-04T00:00:00.000Z".to_string(),
         );
         assert_eq!(record["target"]["pr"], 123);
         assert_eq!(record["target"]["title"], "Fix the bug");
+        assert_eq!(record["quorum_met"], true);
+        assert_eq!(record["approved"], true);
+    }
+
+    #[test]
+    fn exit_code_follows_quorum_then_vote() {
+        assert_eq!(exit_code(true, true), EXIT_APPROVED);
+        assert_eq!(exit_code(false, true), EXIT_REJECTED);
+        assert_eq!(exit_code(false, false), EXIT_ERROR);
+        // Defensive: even if `approved` were somehow true, a review below its
+        // quorum floor must not exit as approved.
+        assert_eq!(exit_code(true, false), EXIT_ERROR);
+    }
+
+    // #339 (5): a review below its quorum floor exits with 2 and its JSON
+    // record says `"quorum_met": false`, keeps every vote (so the caller can
+    // see which model is missing) and carries no synthesis.
+    #[test]
+    fn quorum_not_met_exits_2_and_json_reports_quorum_met_false() {
+        let votes = vec![
+            Vote::approve("claude-sonnet-4.5", "Looks safe"),
+            Vote::model_error("unavailable-model", "model unavailable"),
+        ];
+        assert_eq!(exit_code(false, false), 2);
+
+        let record = build_json_record(
+            Some(123),
+            None,
+            votes,
+            false,
+            None,
+            "2026-12-27T00:00:00.000Z".to_string(),
+        );
+        assert_eq!(record["quorum_met"], false);
+        assert_eq!(record["approved"], false);
+        assert_eq!(record["topic"], "pr_review");
+        let votes = record["votes"].as_array().unwrap();
+        assert_eq!(votes.len(), 2);
+        assert_eq!(votes[1]["model"], "unavailable-model");
+        assert_eq!(votes[1]["verdict"], "model_error");
+        assert!(record.get("synthesis").is_none());
+    }
+
+    // ---- `review::run` end to end (#339) ----
+    //
+    // These drive the real headless path — `TuiApp` → Review interaction →
+    // `RunReviewUseCase` → exit code — with a scripted gateway, so the exit
+    // code is checked where the CLI actually picks it, not just via
+    // `exit_code`.
+
+    use async_trait::async_trait;
+    use quorum_application::ports::llm_gateway::{GatewayError, LlmSession};
+    use quorum_application::{
+        ConfigAccessorPort, ConfigValue, NoConversationLogger, NoScriptingEngine,
+    };
+    use quorum_domain::Model;
+    use quorum_infrastructure::{JsonSchemaToolConverter, LocalContextLoader, LocalToolExecutor};
+
+    const UNAVAILABLE: &str = "unavailable-model-339";
+
+    struct ApproveSession {
+        model: Model,
+    }
+
+    #[async_trait]
+    impl LlmSession for ApproveSession {
+        fn model(&self) -> &Model {
+            &self.model
+        }
+
+        async fn send(&self, _content: &str) -> Result<String, GatewayError> {
+            Ok("APPROVE. Looks safe.".to_string())
+        }
+    }
+
+    /// Every model approves (and the moderator echoes an approval), except
+    /// `UNAVAILABLE`, whose session creation fails like an unknown model.
+    struct ScriptedGateway;
+
+    #[async_trait]
+    impl LlmGateway for ScriptedGateway {
+        async fn create_session(&self, model: &Model) -> Result<Box<dyn LlmSession>, GatewayError> {
+            if model.to_string() == UNAVAILABLE {
+                return Err(GatewayError::Other(format!("model unavailable: {}", model)));
+            }
+            Ok(Box::new(ApproveSession {
+                model: model.clone(),
+            }))
+        }
+
+        async fn create_session_with_system_prompt(
+            &self,
+            model: &Model,
+            _system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.create_session(model).await
+        }
+
+        async fn available_models(&self) -> Result<Vec<Model>, GatewayError> {
+            Ok(vec![Model::default()])
+        }
+    }
+
+    async fn run_review_exit_code(review_models: &[&str], quorum: &str, test_name: &str) -> i32 {
+        let diff_path = std::env::temp_dir().join(format!(
+            "copilot-quorum-review-{}-{}.diff",
+            std::process::id(),
+            test_name
+        ));
+        std::fs::write(
+            &diff_path,
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1,2 @@\n+// doc\n fn a() {}\n",
+        )
+        .unwrap();
+
+        let mut config = QuorumConfig::default();
+        config
+            .config_set(
+                "models.review",
+                ConfigValue::StringList(review_models.iter().map(|m| m.to_string()).collect()),
+            )
+            .unwrap();
+        config
+            .config_set("review.quorum", ConfigValue::String(quorum.to_string()))
+            .unwrap();
+
+        let args = ReviewArgs {
+            pr: None,
+            diff: Some(diff_path.clone()),
+            focus: None,
+            output: ReviewOutputFormat::Json,
+        };
+        let exit = run(
+            args,
+            Arc::new(ScriptedGateway),
+            Arc::new(LocalToolExecutor::new()),
+            Arc::new(JsonSchemaToolConverter),
+            Arc::new(LocalContextLoader::new()),
+            Arc::new(Mutex::new(config)),
+            Arc::new(NoConversationLogger),
+            Arc::new(NoScriptingEngine),
+            None,
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_file(&diff_path);
+        exit
+    }
+
+    #[tokio::test]
+    async fn run_exits_0_when_quorum_met_and_approved() {
+        let exit = run_review_exit_code(
+            &["claude-sonnet-4.5", "gpt-5.3-codex", UNAVAILABLE],
+            "majority",
+            "met",
+        )
+        .await;
+        assert_eq!(exit, EXIT_APPROVED);
+    }
+
+    #[tokio::test]
+    async fn run_exits_2_when_quorum_not_met() {
+        // 2 configured models, 1 cast vote (an approve) → below the floor.
+        let exit =
+            run_review_exit_code(&["claude-sonnet-4.5", UNAVAILABLE], "majority", "not-met").await;
+        assert_eq!(exit, EXIT_ERROR);
+    }
+
+    #[tokio::test]
+    async fn run_exits_2_when_quorum_all_not_met() {
+        let exit = run_review_exit_code(
+            &["claude-sonnet-4.5", "gpt-5.3-codex", UNAVAILABLE],
+            "all",
+            "all-not-met",
+        )
+        .await;
+        assert_eq!(exit, EXIT_ERROR);
     }
 }

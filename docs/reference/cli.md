@@ -60,9 +60,9 @@ copilot-quorum review --pr 123 --output json              # quorum_result v1 JSO
 | `--pr <NUMBER>` | PR 番号（`gh pr diff` / `gh pr view --json title` で diff + title を取得。`--diff` と排他） |
 | `--diff <PATH>` | diff/patch ファイルのパス（`--pr` も `--diff` も省略すると stdin から読む） |
 | `--focus <TEXT>` | レビューの観点をモデルに指示（例: `"並行処理の安全性"`） |
-| `--output <FORMAT>` | `synthesis`（デフォルト。moderator の統合レビュー Markdown をそのまま出力）または `json`（`quorum_result` v1 の構造化 JSON。`votes` / `synthesis` / `target: {pr, title}` を含む） |
+| `--output <FORMAT>` | `synthesis`（デフォルト。moderator の統合レビュー Markdown をそのまま出力）または `json`（`quorum_result` v1 の構造化 JSON。`votes` / `synthesis` / `quorum_met` / `target: {pr, title}` を含む） |
 
-**終了コード**: `0` = 合議承認 / `1` = 合議否認 / `2` = 実行エラー（diff 取得失敗、全モデル不達など）。CI ゲートとして使えます。
+**終了コード**: `0` = 合議承認 / `1` = 合議否認 / `2` = 実行エラー（diff 取得失敗、定足数に満たない合議など）。CI ゲートとして使えます。定足数は、設定した `models.review` のうち票（`approve` か `reject`）を投じる必要があるモデルの数で、既定は過半数です（設定キー `review.quorum`、#339）。定足数に満たないとき、`--output json` は `"quorum_met": false` と全モデルの `votes` を含む JSON を出力し、`synthesis` を省きます。合否は票だけで決まり、統合役の結論（`synthesis.conclusion`）とは食い違うことがあります（[How to: PR をレビューする](../how-to/review-a-pr.md)）。
 
 実行結果は既存の JSONL 会話ログにも `quorum_result`（`topic: "pr_review"`）として記録され、Lua の `quorum.on("QuorumResult", fn)` でも観測できます（`--log-dir` / `--no-log-file` は他のモードと共通）。
 

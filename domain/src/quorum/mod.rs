@@ -59,6 +59,7 @@ pub mod consensus;
 pub mod objection;
 pub mod parsing;
 pub mod result_event;
+pub mod review_quorum;
 pub mod rule;
 pub mod vote;
 
@@ -70,5 +71,6 @@ pub use result_event::{
     QUORUM_RESULT_API_VERSION, QUORUM_RESULT_EVENT_TYPE, QuorumResultPayload, QuorumTarget,
     QuorumTopic,
 };
+pub use review_quorum::ReviewQuorum;
 pub use rule::QuorumRule;
 pub use vote::{Vote, VoteResult, VoteVerdict};

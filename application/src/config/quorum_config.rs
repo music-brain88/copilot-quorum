@@ -27,6 +27,7 @@ use crate::use_cases::run_ask::RunAskInput;
 use crate::use_cases::run_quorum::RunQuorumInput;
 use quorum_domain::agent::validation::{ConfigIssue, Severity};
 use quorum_domain::config::config_key::lookup_key;
+use quorum_domain::quorum::ReviewQuorum;
 use quorum_domain::{
     AgentPolicy, ConsensusLevel, DebateConfig, DebateIntensity, HilMode, Model, ModelConfig,
     OrchestrationStrategy, OutputFormat, PhaseScope, ProviderConfig, SessionMode,
@@ -66,6 +67,8 @@ pub struct QuorumConfig {
     tui_flex_threshold: u16,
     // Supervisor reporting (Issue #309)
     supervisor_reporter: SupervisorReporterMode,
+    // Headless `review` quorum floor (Issue #339)
+    review_quorum: ReviewQuorum,
 }
 
 impl Default for QuorumConfig {
@@ -91,6 +94,7 @@ impl Default for QuorumConfig {
             tui_layout_preset: "default".to_string(),
             tui_flex_threshold: 120,
             supervisor_reporter: SupervisorReporterMode::default(),
+            review_quorum: ReviewQuorum::default(),
         }
     }
 }
@@ -124,6 +128,7 @@ impl QuorumConfig {
             tui_layout_preset: "default".to_string(),
             tui_flex_threshold: 120,
             supervisor_reporter: SupervisorReporterMode::default(),
+            review_quorum: ReviewQuorum::default(),
         }
     }
 
@@ -232,6 +237,12 @@ impl QuorumConfig {
     /// the concrete adapter (e.g. it may require a supervisor env var).
     pub fn supervisor_reporter(&self) -> SupervisorReporterMode {
         self.supervisor_reporter
+    }
+
+    /// Quorum floor for the headless `review` subcommand (`majority` | `all`;
+    /// see Issue #339). Agent plan/action reviews do not use it.
+    pub fn review_quorum(&self) -> ReviewQuorum {
+        self.review_quorum
     }
 
     /// Provider configuration (mutable).
@@ -464,6 +475,8 @@ impl ConfigAccessorPort for QuorumConfig {
             "tui.layout.flex_threshold" => Ok(ConfigValue::Integer(self.tui_flex_threshold as i64)),
             // ---- supervisor.* ----
             "supervisor.reporter" => Ok(ConfigValue::String(self.supervisor_reporter.to_string())),
+            // ---- review.* ----
+            "review.quorum" => Ok(ConfigValue::String(self.review_quorum.to_string())),
             _ => Err(ConfigAccessError::UnknownKey {
                 key: key.to_string(),
             }),
@@ -766,6 +779,18 @@ impl ConfigAccessorPort for QuorumConfig {
                     }
                 })?;
                 self.supervisor_reporter = mode;
+                Ok(vec![])
+            }
+            // ---- review.* ----
+            "review.quorum" => {
+                let s = extract_string(key, value)?;
+                let quorum =
+                    s.parse::<ReviewQuorum>()
+                        .map_err(|e| ConfigAccessError::InvalidValue {
+                            key: key.to_string(),
+                            message: e,
+                        })?;
+                self.review_quorum = quorum;
                 Ok(vec![])
             }
             _ => Err(ConfigAccessError::UnknownKey {
@@ -1251,6 +1276,42 @@ mod tests {
     }
 
     #[test]
+    fn test_config_default_review_quorum_is_majority() {
+        let config = QuorumConfig::default();
+        assert_eq!(config.review_quorum(), ReviewQuorum::Majority);
+        assert_eq!(
+            config.config_get("review.quorum").unwrap(),
+            ConfigValue::String("majority".to_string())
+        );
+    }
+
+    #[test]
+    fn test_config_set_review_quorum_all() {
+        let mut config = QuorumConfig::default();
+        config
+            .config_set("review.quorum", ConfigValue::String("all".to_string()))
+            .unwrap();
+        assert_eq!(config.review_quorum(), ReviewQuorum::All);
+        assert_eq!(
+            config.config_get("review.quorum").unwrap(),
+            ConfigValue::String("all".to_string())
+        );
+    }
+
+    #[test]
+    fn test_config_set_review_quorum_rejects_invalid_value() {
+        let mut config = QuorumConfig::default();
+        let err = config
+            .config_set(
+                "review.quorum",
+                ConfigValue::String("unanimous".to_string()),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ConfigAccessError::InvalidValue { .. }));
+        assert_eq!(config.review_quorum(), ReviewQuorum::Majority);
+    }
+
+    #[test]
     fn test_config_set_supervisor_reporter_rejects_invalid_value() {
         let mut config = QuorumConfig::default();
         let err = config
@@ -1371,10 +1432,10 @@ mod tests {
     }
 
     #[test]
-    fn test_config_keys_returns_all_34() {
+    fn test_config_keys_returns_all_35() {
         let config = QuorumConfig::default();
         let keys = config.config_keys();
-        assert_eq!(keys.len(), 34);
+        assert_eq!(keys.len(), 35);
         // Spot-check existing keys
         assert!(keys.contains(&"models.participants".to_string()));
         assert!(keys.contains(&"output.format".to_string()));
@@ -1387,6 +1448,8 @@ mod tests {
         assert!(keys.contains(&"tui.layout.flex_threshold".to_string()));
         // Spot-check supervisor key
         assert!(keys.contains(&"supervisor.reporter".to_string()));
+        // Spot-check review key (#339)
+        assert!(keys.contains(&"review.quorum".to_string()));
         // Spot-check debate keys (#325)
         assert!(keys.contains(&"debate.models".to_string()));
         assert!(keys.contains(&"debate.max_rounds".to_string()));

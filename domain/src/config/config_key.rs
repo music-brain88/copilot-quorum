@@ -36,7 +36,7 @@ pub fn lookup_key(key: &str) -> Option<&'static ConfigKeyInfo> {
     KNOWN_KEYS.iter().find(|k| k.key == key)
 }
 
-static KNOWN_KEYS: [ConfigKeyInfo; 34] = [
+static KNOWN_KEYS: [ConfigKeyInfo; 35] = [
     // ==================== agent.* (SessionMode + AgentPolicy) ====================
     ConfigKeyInfo {
         key: "agent.consensus_level",
@@ -251,6 +251,13 @@ static KNOWN_KEYS: [ConfigKeyInfo; 34] = [
         mutability: Mutability::Mutable,
         valid_values: &["auto", "none"],
     },
+    // ==================== review.* ====================
+    ConfigKeyInfo {
+        key: "review.quorum",
+        description: "Headless review quorum floor: majority (more than half of models.review must cast a vote) or all",
+        mutability: Mutability::Mutable,
+        valid_values: &["majority", "all"],
+    },
 ];
 
 #[cfg(test)]
@@ -279,12 +286,12 @@ mod tests {
 
     #[test]
     fn test_all_keys_mutable() {
-        // All 34 keys are mutable
+        // All 35 keys are mutable
         let mutable: Vec<_> = known_keys()
             .iter()
             .filter(|k| k.mutability == Mutability::Mutable)
             .collect();
-        assert_eq!(mutable.len(), 34);
+        assert_eq!(mutable.len(), 35);
     }
 
     #[test]
@@ -355,5 +362,12 @@ mod tests {
         let reporter = lookup_key("supervisor.reporter").unwrap();
         assert!(reporter.valid_values.contains(&"auto"));
         assert!(reporter.valid_values.contains(&"none"));
+    }
+
+    #[test]
+    fn test_review_quorum_key() {
+        let quorum = lookup_key("review.quorum").unwrap();
+        assert_eq!(quorum.mutability, Mutability::Mutable);
+        assert_eq!(quorum.valid_values, &["majority", "all"]);
     }
 }
