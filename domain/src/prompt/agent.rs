@@ -241,6 +241,10 @@ Use the `create_plan` tool to submit your plan. Be thorough but focused. Don't i
     }
 
     /// Prompt for plan review (used in quorum)
+    ///
+    /// The response must end with a `VERDICT: APPROVE` or `VERDICT: REJECT`
+    /// line, read by [`parse_review_verdict`](crate::quorum::parse_review_verdict).
+    /// A response without one counts as a rejection (#358).
     pub fn plan_review(request: &str, plan: &Plan, context: &AgentContext) -> String {
         let context_info = context.to_prompt_context();
         let tasks_description = plan
@@ -266,7 +270,7 @@ Use the `create_plan` tool to submit your plan. Be thorough but focused. Don't i
         format!(
             r#"## Task
 
-Review the following plan and provide feedback.
+Review the following plan, provide feedback, and vote APPROVE or REJECT.
 
 ## User Request
 
@@ -295,9 +299,22 @@ Evaluate the plan for:
 5. **Potential Issues**: What could go wrong?
 
 Provide your assessment with:
-- Overall recommendation: APPROVE or REVISE
 - Specific feedback and suggestions
-- Any concerns about safety or correctness"#,
+- Any concerns about safety or correctness
+- A verdict line as the very last line of your response
+
+## Verdict Line
+
+End your response with exactly one of these two lines, written exactly as
+shown, with nothing else on that line:
+
+VERDICT: APPROVE
+
+VERDICT: REJECT
+
+Write VERDICT: APPROVE only if the plan can be carried out as written.
+Write VERDICT: REJECT if the plan needs any change, and say in your feedback
+what must change. A response without a verdict line is counted as a rejection."#,
             request = request,
             context_info = context_info,
             objective = plan.objective,
@@ -474,6 +491,10 @@ Use tools if you need to gather additional data, or respond with your analysis d
     }
 
     /// Prompt for action review (used in quorum for high-risk operations)
+    ///
+    /// The response must end with a `VERDICT: APPROVE` or `VERDICT: REJECT`
+    /// line, read by [`parse_review_verdict`](crate::quorum::parse_review_verdict).
+    /// A response without one counts as a rejection (#358).
     pub fn action_review(task: &Task, tool_call: &str, context: &AgentContext) -> String {
         let context_info = context.to_prompt_context();
 
@@ -505,9 +526,22 @@ This is a high-risk operation. Evaluate:
 4. **Alternatives**: Is there a safer approach?
 
 Provide your assessment with:
-- Recommendation: APPROVE or REJECT
 - Specific concerns (if any)
-- Suggested modifications (if applicable)"#,
+- Suggested modifications (if applicable)
+- A verdict line as the very last line of your response
+
+## Verdict Line
+
+End your response with exactly one of these two lines, written exactly as
+shown, with nothing else on that line:
+
+VERDICT: APPROVE
+
+VERDICT: REJECT
+
+Write VERDICT: APPROVE only if the action can run exactly as proposed.
+Write VERDICT: REJECT if the action needs any change, and say in your response
+what must change. A response without a verdict line is counted as a rejection."#,
             context_info = context_info,
             description = task.description,
             tool_call = tool_call
@@ -847,7 +881,11 @@ mod tests {
 
         assert!(prompt.contains("Test objective"));
         assert!(prompt.contains("First task"));
-        assert!(prompt.contains("APPROVE or REVISE"));
+        // #358: a change request is VERDICT: REJECT; REVISE is no longer asked for
+        assert!(prompt.contains("VERDICT: APPROVE"));
+        assert!(prompt.contains("VERDICT: REJECT"));
+        assert!(!prompt.contains("REVISE"));
+        assert!(prompt.contains("counted as a rejection"));
     }
 
     #[test]
@@ -903,7 +941,43 @@ mod tests {
 
         assert!(prompt.contains("Write to important file"));
         assert!(prompt.contains("high-risk operation"));
-        assert!(prompt.contains("APPROVE or REJECT"));
+        // #358: the verdict comes from a VERDICT line
+        assert!(prompt.contains("VERDICT: APPROVE"));
+        assert!(prompt.contains("VERDICT: REJECT"));
+        assert!(!prompt.contains("REVISE"));
+        assert!(prompt.contains("counted as a rejection"));
+    }
+
+    // #358: the verdict lines the plan and action review prompts show as
+    // examples must be exactly the lines `parse_review_verdict` reads, so a
+    // model that copies an example line verbatim casts the vote it means.
+    #[test]
+    fn test_agent_review_prompts_example_verdict_lines_parse() {
+        use crate::quorum::{ReviewVerdict, parse_review_verdict};
+
+        let context = AgentContext::new();
+        let plan = Plan::new("Test objective", "Test reasoning")
+            .with_task(Task::new("1", "First task").with_tool("read_file"));
+        let task = Task::new("1", "Write to important file");
+
+        for text in [
+            AgentPromptTemplate::plan_review("Original request", &plan, &context),
+            AgentPromptTemplate::action_review(&task, r#"{"tool": "write_file"}"#, &context),
+        ] {
+            let examples: Vec<ReviewVerdict> = text
+                .lines()
+                .filter(|line| line.trim_start().starts_with("VERDICT:"))
+                .map(parse_review_verdict)
+                .collect();
+            assert_eq!(
+                examples,
+                vec![ReviewVerdict::Approve, ReviewVerdict::Reject],
+                "each prompt shows one APPROVE and one REJECT example line"
+            );
+            // The prompt as a whole shows both lines, so a model that echoes
+            // it back does not cast an approval.
+            assert_eq!(parse_review_verdict(&text), ReviewVerdict::NoVerdict);
+        }
     }
 
     #[test]

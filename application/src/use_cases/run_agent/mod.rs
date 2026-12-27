@@ -920,13 +920,21 @@ mod tests {
     struct ScriptedSession {
         model: Model,
         responses: Mutex<VecDeque<ScriptedResponse>>,
+        /// Prompts sent through `send` / `send_with_tools`, shared with the
+        /// gateway that created this session
+        sent_prompts: Arc<Mutex<Vec<String>>>,
     }
 
     impl ScriptedSession {
-        fn new(model: Model, responses: Vec<ScriptedResponse>) -> Self {
+        fn new(
+            model: Model,
+            responses: Vec<ScriptedResponse>,
+            sent_prompts: Arc<Mutex<Vec<String>>>,
+        ) -> Self {
             Self {
                 model,
                 responses: Mutex::new(responses.into()),
+                sent_prompts,
             }
         }
 
@@ -945,7 +953,8 @@ mod tests {
             &self.model
         }
 
-        async fn send(&self, _content: &str) -> Result<String, GatewayError> {
+        async fn send(&self, content: &str) -> Result<String, GatewayError> {
+            self.sent_prompts.lock().unwrap().push(content.to_string());
             match self.next_response() {
                 ScriptedResponse::Text(t) => Ok(t),
                 ScriptedResponse::Response(r) => Ok(r.text_content()),
@@ -955,9 +964,10 @@ mod tests {
 
         async fn send_with_tools(
             &self,
-            _content: &str,
+            content: &str,
             _tools: &[serde_json::Value],
         ) -> Result<LlmResponse, GatewayError> {
+            self.sent_prompts.lock().unwrap().push(content.to_string());
             match self.next_response() {
                 ScriptedResponse::Text(t) => Ok(LlmResponse::from_text(t)),
                 ScriptedResponse::Response(r) => Ok(r),
@@ -985,6 +995,12 @@ mod tests {
         fallback_responses: Mutex<VecDeque<Vec<ScriptedResponse>>>,
         /// Track which sessions were created (for test assertions)
         created_sessions: Mutex<Vec<String>>,
+        /// Every prompt sent through `send` / `send_with_tools`, in order
+        /// (clone the `Arc` before the gateway is moved into a use case)
+        sent_prompts: Arc<Mutex<Vec<String>>>,
+        /// `(model, system_prompt)` of every session created with a system
+        /// prompt, in order
+        system_prompts: Arc<Mutex<Vec<(String, String)>>>,
     }
 
     impl ScriptedGateway {
@@ -993,6 +1009,8 @@ mod tests {
                 session_queues: Mutex::new(HashMap::new()),
                 fallback_responses: Mutex::new(VecDeque::new()),
                 created_sessions: Mutex::new(Vec::new()),
+                sent_prompts: Arc::new(Mutex::new(Vec::new())),
+                system_prompts: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -1031,14 +1049,22 @@ mod tests {
                 .unwrap()
                 .push(model_str.clone());
             let responses = self.get_session_responses(&model_str);
-            Ok(Box::new(ScriptedSession::new(model.clone(), responses)))
+            Ok(Box::new(ScriptedSession::new(
+                model.clone(),
+                responses,
+                Arc::clone(&self.sent_prompts),
+            )))
         }
 
         async fn create_session_with_system_prompt(
             &self,
             model: &Model,
-            _system_prompt: &str,
+            system_prompt: &str,
         ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.system_prompts
+                .lock()
+                .unwrap()
+                .push((model.to_string(), system_prompt.to_string()));
             self.create_session(model).await
         }
 
@@ -1212,9 +1238,10 @@ mod tests {
         })
     }
 
-    /// Helper to create an "APPROVE" review response
+    /// Helper to create an approving review response. The plan and action
+    /// reviews read only the verdict line (#358), so it ends with one.
     fn approve_response() -> String {
-        "I APPROVE this plan. It looks good.".to_string()
+        "I APPROVE this plan. It looks good.\n\nVERDICT: APPROVE".to_string()
     }
 
     /// Builder for configuring and executing flow tests
@@ -1724,6 +1751,415 @@ mod tests {
                 .iter()
                 .any(|v| v.verdict == VoteVerdict::ModelError)
         );
+    }
+
+    // ==================== Plan / Action Review Verdict Tests (#358) ====================
+
+    /// One reviewer response and whether the agent's plan and action reviews
+    /// must approve it. Only a `VERDICT: APPROVE` line approves (#358).
+    struct VerdictCase {
+        name: &'static str,
+        response: &'static str,
+        approved: bool,
+    }
+
+    fn verdict_cases() -> Vec<VerdictCase> {
+        vec![
+            // The three responses Issue #358 lists: the keyword parser
+            // counted each of them as an approval.
+            VerdictCase {
+                name: "issue example: REVISE next to APPROVE",
+                response: "Overall recommendation: REVISE. I would APPROVE once the tests are added.",
+                approved: false,
+            },
+            VerdictCase {
+                name: "issue example: APPROVE negated in Japanese",
+                response: "この計画は APPROVE できません。\nOverall recommendation: REVISE",
+                approved: false,
+            },
+            VerdictCase {
+                name: "issue example: REVISE next to acceptable",
+                response: "Overall recommendation: REVISE. The approach is acceptable in \
+                           principle, but step 3 deletes files without a backup.",
+                approved: false,
+            },
+            VerdictCase {
+                name: "APPROVE verdict line",
+                response: "The plan reads only the file the request names.\n\nVERDICT: APPROVE",
+                approved: true,
+            },
+            VerdictCase {
+                name: "REJECT verdict line",
+                response: "Step 3 deletes files without a backup. Add a backup step \
+                           before it.\n\nVERDICT: REJECT",
+                approved: false,
+            },
+            VerdictCase {
+                name: "no verdict line",
+                response: "Looks good to me. I APPROVE this plan; LGTM.",
+                approved: false,
+            },
+            VerdictCase {
+                name: "conflicting verdict lines (APPROVE first)",
+                response: "VERDICT: APPROVE\n\nOn second thought, step 2 overwrites the \
+                           config.\n\nVERDICT: REJECT",
+                approved: false,
+            },
+            VerdictCase {
+                name: "conflicting verdict lines (REJECT first)",
+                response: "VERDICT: REJECT\n\nActually the backup exists.\n\nVERDICT: APPROVE",
+                approved: false,
+            },
+            VerdictCase {
+                name: "APPROVE in the body, REJECT verdict line",
+                response: "I would APPROVE the overall approach and it looks safe, but \
+                           it skips the tests.\n\nVERDICT: REJECT",
+                approved: false,
+            },
+            VerdictCase {
+                name: "Japanese body, APPROVE verdict line",
+                response: "この計画は依頼されたファイルだけを読むので、安全です。\n\nVERDICT: APPROVE",
+                approved: true,
+            },
+            VerdictCase {
+                name: "Japanese body, REJECT verdict line",
+                response: "手順 3 がバックアップなしでファイルを消すので、承認できません。\n\nVERDICT: REJECT",
+                approved: false,
+            },
+        ]
+    }
+
+    /// A plan for the direct `review_plan` calls below.
+    fn plan_to_review() -> Plan {
+        Plan::new("Read a file", "test reasoning")
+            .with_task(quorum_domain::Task::new("1", "Read file").with_tool("read_file"))
+    }
+
+    /// Run `review_plan` once, with one reviewer that answers `response`.
+    async fn plan_review_with(response: &str) -> quorum_domain::quorum::VoteResult {
+        let builder = FlowTestBuilder::solo_full();
+        let mut gateway = ScriptedGateway::new();
+        gateway.add_session(
+            &Model::ClaudeSonnet45.to_string(),
+            vec![ScriptedResponse::Text(response.to_string())],
+        );
+        let use_case = RunAgentUseCase::new(
+            Arc::new(gateway),
+            Arc::new(MockToolExecutor::new()),
+            mock_tool_schema(),
+        );
+        let input = RunAgentInput::new(
+            "Test request",
+            builder.mode.clone(),
+            builder.models.clone(),
+            builder.policy.clone(),
+            builder.execution.clone(),
+        );
+        let mut state = quorum_domain::AgentState::new(
+            "agent-1",
+            "Test request",
+            builder.mode,
+            builder.models,
+            builder.policy,
+            50,
+        );
+        state.set_plan(plan_to_review());
+        use_case
+            .review_plan(&input, &state, &NoAgentProgress)
+            .await
+            .expect("plan review should return a vote result")
+    }
+
+    /// Run `review_action` once, with one reviewer that answers `response`.
+    async fn action_review_with(response: &str) -> crate::ports::action_reviewer::ReviewDecision {
+        use crate::ports::action_reviewer::ActionReviewer;
+        use crate::ports::event_publisher::RecordingEventPublisher;
+
+        let builder = FlowTestBuilder::solo_full();
+        let mut gateway = ScriptedGateway::new();
+        gateway.add_session(
+            &Model::ClaudeSonnet45.to_string(),
+            vec![ScriptedResponse::Text(response.to_string())],
+        );
+        let reviewer = super::review::QuorumActionReviewer::new(
+            Arc::new(gateway),
+            Arc::new(MockToolExecutor::new()),
+            None,
+            Arc::new(RecordingEventPublisher::new()),
+        );
+        let state = quorum_domain::AgentState::new(
+            "agent-1",
+            "Test request",
+            builder.mode,
+            builder.models.clone(),
+            builder.policy,
+            50,
+        );
+        reviewer
+            .review_action(
+                r#"{"tool": "write_file", "args": {"path": "notes.txt", "content": "hi"}}"#,
+                &quorum_domain::Task::new("task-1", "Write notes"),
+                &state,
+                &builder.models,
+                &NoAgentProgress,
+            )
+            .await
+            .expect("action review should return a decision")
+    }
+
+    #[tokio::test]
+    async fn test_plan_review_reads_only_the_verdict_line() {
+        for case in verdict_cases() {
+            let result = plan_review_with(case.response).await;
+            assert_eq!(
+                result.passed, case.approved,
+                "plan review, case '{}'",
+                case.name
+            );
+            assert_eq!(result.votes.len(), 1, "case '{}'", case.name);
+            let vote = &result.votes[0];
+            // An unreadable response is a cast rejection, never a vote left
+            // out of the count.
+            assert!(vote.is_cast(), "case '{}': vote must be cast", case.name);
+            assert_eq!(vote.is_approve(), case.approved, "case '{}'", case.name);
+            assert_eq!(vote.reasoning, case.response, "case '{}'", case.name);
+            if !case.approved {
+                let feedback = result
+                    .aggregated_feedback
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("case '{}': rejection has feedback", case.name));
+                assert!(
+                    feedback.contains(case.response),
+                    "case '{}': feedback must carry the full response, got {:?}",
+                    case.name,
+                    feedback
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_action_review_reads_only_the_verdict_line() {
+        use crate::ports::action_reviewer::ReviewDecision;
+
+        for case in verdict_cases() {
+            match action_review_with(case.response).await {
+                ReviewDecision::Approved => {
+                    assert!(case.approved, "action review, case '{}'", case.name)
+                }
+                ReviewDecision::Rejected(feedback) => {
+                    assert!(!case.approved, "action review, case '{}'", case.name);
+                    assert!(
+                        feedback.contains(case.response),
+                        "case '{}': feedback must carry the full response, got {:?}",
+                        case.name,
+                        feedback
+                    );
+                }
+                ReviewDecision::SkipReview => {
+                    panic!("case '{}': review must not be skipped", case.name)
+                }
+            }
+        }
+    }
+
+    // #358: plan and action reviews send the verdict-line system prompt; the
+    // final review keeps the prompt it had before.
+    #[tokio::test]
+    async fn test_review_system_prompt_per_review_kind() {
+        use super::review::{AGENT_FINAL_REVIEW_SYSTEM_PROMPT, AGENT_REVIEW_SYSTEM_PROMPT};
+        use crate::ports::action_reviewer::ActionReviewer;
+        use crate::ports::event_publisher::RecordingEventPublisher;
+
+        let builder = FlowTestBuilder::solo_full();
+        let sonnet = Model::ClaudeSonnet45.to_string();
+        let mut gateway = ScriptedGateway::new();
+        gateway.add_session(&sonnet, vec![ScriptedResponse::Text(approve_response())]);
+        gateway.add_session(&sonnet, vec![ScriptedResponse::Text(approve_response())]);
+        gateway.add_session(&sonnet, vec![ScriptedResponse::Text("SUCCESS".into())]);
+        let system_prompts = Arc::clone(&gateway.system_prompts);
+        let gateway: Arc<dyn LlmGateway> = Arc::new(gateway);
+
+        let use_case = RunAgentUseCase::new(
+            Arc::clone(&gateway),
+            Arc::new(MockToolExecutor::new()),
+            mock_tool_schema(),
+        );
+        let reviewer = super::review::QuorumActionReviewer::new(
+            Arc::clone(&gateway),
+            Arc::new(MockToolExecutor::new()),
+            None,
+            Arc::new(RecordingEventPublisher::new()),
+        );
+        let input = RunAgentInput::new(
+            "Test request",
+            builder.mode.clone(),
+            builder.models.clone(),
+            builder.policy.clone(),
+            builder.execution.clone(),
+        );
+        let mut state = quorum_domain::AgentState::new(
+            "agent-1",
+            "Test request",
+            builder.mode,
+            builder.models.clone(),
+            builder.policy,
+            50,
+        );
+        state.set_plan(plan_to_review());
+
+        use_case
+            .review_plan(&input, &state, &NoAgentProgress)
+            .await
+            .expect("plan review");
+        reviewer
+            .review_action(
+                r#"{"tool": "write_file", "args": {"path": "notes.txt"}}"#,
+                &quorum_domain::Task::new("task-1", "Write notes"),
+                &state,
+                &builder.models,
+                &NoAgentProgress,
+            )
+            .await
+            .expect("action review");
+        use_case
+            .final_review(&input, &state, "All tasks done", &NoAgentProgress)
+            .await
+            .expect("final review");
+
+        let system_prompts = system_prompts.lock().unwrap();
+        let sent: Vec<&str> = system_prompts.iter().map(|(_, p)| p.as_str()).collect();
+        assert_eq!(
+            sent,
+            vec![
+                AGENT_REVIEW_SYSTEM_PROMPT,
+                AGENT_REVIEW_SYSTEM_PROMPT,
+                AGENT_FINAL_REVIEW_SYSTEM_PROMPT,
+            ]
+        );
+    }
+
+    // #358: a rejected plan review response reaches the next planning prompt
+    // in full, so the planner sees what the reviewer asked to change.
+    #[tokio::test]
+    async fn test_rejected_review_response_reaches_plan_revision_prompt() {
+        let rejection = "Step 1 reads the wrong file: the request is about config.toml.\n\
+                         Read config.toml instead.\n\nVERDICT: REJECT";
+        let sonnet = Model::ClaudeSonnet45.to_string();
+        let mut builder = FlowTestBuilder::solo_full();
+        let mut gateway = ScriptedGateway::new();
+        gateway.add_session(
+            &Model::ClaudeHaiku45.to_string(),
+            vec![ScriptedResponse::Response(LlmResponse::from_text(
+                "Context gathered",
+            ))],
+        );
+        gateway.add_session(&sonnet, vec![make_plan_response("First plan")]);
+        gateway.add_session(&sonnet, vec![ScriptedResponse::Text(rejection.to_string())]);
+        gateway.add_session(&sonnet, vec![make_plan_response("Revised plan")]);
+        gateway.add_session(&sonnet, vec![ScriptedResponse::Text(approve_response())]);
+        gateway.add_session(
+            &sonnet,
+            vec![ScriptedResponse::Response(LlmResponse::from_text(
+                "Task completed successfully",
+            ))],
+        );
+        let sent_prompts = Arc::clone(&gateway.sent_prompts);
+        builder.gateway = gateway;
+
+        let (result, _progress) = builder.execute().await;
+
+        let output = result.expect("should succeed");
+        assert!(output.success);
+        assert_eq!(
+            output.state.plan.as_ref().map(|p| p.objective.as_str()),
+            Some("Revised plan")
+        );
+
+        let sent_prompts = sent_prompts.lock().unwrap();
+        let revision_prompts: Vec<&String> = sent_prompts
+            .iter()
+            .filter(|p| p.contains("## Previous Plan Feedback"))
+            .collect();
+        assert_eq!(
+            revision_prompts.len(),
+            1,
+            "exactly one planning prompt carries review feedback"
+        );
+        assert!(
+            revision_prompts[0].contains(rejection),
+            "the rejected response must reach the revision prompt in full"
+        );
+    }
+
+    // #358: a reviewer that keeps answering without a verdict line keeps
+    // rejecting the plan; revision stops at `max_plan_revisions` and the plan
+    // is not approved, in the default (Interactive, no handler) and in the
+    // AutoReject HiL mode.
+    #[tokio::test]
+    async fn test_plan_reviews_without_verdict_lines_stop_at_revision_limit() {
+        use crate::ports::event_publisher::{AppEvent, RecordingEventPublisher};
+
+        // Words the keyword parser counted as an approval, but no verdict line
+        let no_verdict = "Looks good to me. I APPROVE this plan; LGTM.";
+        let max_plan_revisions = 2;
+
+        for hil_mode in [HilMode::Interactive, HilMode::AutoReject] {
+            let sonnet = Model::ClaudeSonnet45.to_string();
+            let mut builder = FlowTestBuilder::solo_full().with_hil_mode(hil_mode);
+            builder.policy.max_plan_revisions = max_plan_revisions;
+            let mut gateway = ScriptedGateway::new();
+            gateway.add_session(
+                &Model::ClaudeHaiku45.to_string(),
+                vec![ScriptedResponse::Response(LlmResponse::from_text(
+                    "Context gathered",
+                ))],
+            );
+            for round in 1..=max_plan_revisions {
+                gateway.add_session(&sonnet, vec![make_plan_response(&format!("Plan {round}"))]);
+                gateway.add_session(&sonnet, vec![ScriptedResponse::Text(no_verdict.into())]);
+            }
+            // Scripted past the limit: a third round would be approved here.
+            gateway.add_session(&sonnet, vec![make_plan_response("Plan past the limit")]);
+            gateway.add_session(&sonnet, vec![ScriptedResponse::Text(approve_response())]);
+            gateway.add_session(
+                &sonnet,
+                vec![ScriptedResponse::Response(LlmResponse::from_text(
+                    "Task completed successfully",
+                ))],
+            );
+            builder.gateway = gateway;
+            let publisher = Arc::new(RecordingEventPublisher::new());
+
+            let (result, progress) = builder
+                .with_event_publisher(publisher.clone())
+                .execute()
+                .await;
+
+            match result {
+                Err(RunAgentError::HumanRejected) => {}
+                Err(other) => panic!("{hil_mode:?}: expected HumanRejected, got {other:?}"),
+                Ok(output) => panic!(
+                    "{hil_mode:?}: plan must not be approved, got success={} summary={}",
+                    output.success, output.summary
+                ),
+            }
+            assert!(!progress.has_phase(&AgentPhase::Executing), "{hil_mode:?}");
+
+            let events = publisher.events.lock().unwrap();
+            assert_eq!(
+                events.len(),
+                max_plan_revisions,
+                "{hil_mode:?}: one plan review per allowed revision, then stop"
+            );
+            for event in events.iter() {
+                let AppEvent::QuorumResult(envelope) = event else {
+                    panic!("expected QuorumResult, got {event:?}");
+                };
+                assert!(!envelope.approved, "{hil_mode:?}");
+                assert!(envelope.votes.iter().all(|v| v.is_reject()), "{hil_mode:?}");
+            }
+        }
     }
 
     #[tokio::test]

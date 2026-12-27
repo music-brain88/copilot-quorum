@@ -8,8 +8,7 @@
 //!
 //! | Function | Use Case | Keywords |
 //! |----------|----------|----------|
-//! | [`parse_review_response`] | Plan/action review | APPROVE / REJECT |
-//! | [`parse_review_verdict`] | Headless `review` vote | VERDICT: APPROVE / REJECT |
+//! | [`parse_review_verdict`] | Agent plan/action review, headless `review` vote | VERDICT: APPROVE / REJECT |
 //! | [`parse_final_review_response`] | Final outcome review | SUCCESS / FAILURE |
 //! | [`parse_vote_score`] | Ensemble plan voting | Numeric score 1-10 |
 //! | [`parse_debate_verdict`] | Debate moderator checkpoint | VERDICT: SETTLED / CONTINUE |
@@ -41,76 +40,15 @@ fn label_rest<'a>(line: &'a str, label: &str) -> Option<&'a str> {
     }
 }
 
-/// Parse a review response to extract approval status and feedback.
+/// The verdict a reviewer declared on its verdict line.
 ///
-/// Checks for explicit APPROVE/REJECT keywords in the response text.
-/// Conservative: defaults to rejection when ambiguous.
+/// [`ReviewVerdict::NoVerdict`] means the model answered but did not declare
+/// a verdict. What that means is the caller's rule:
 ///
-/// # Approval Keywords
-///
-/// `APPROVE`, `PROCEED`, `LGTM`, `LOOKS SAFE`, `ACCEPTABLE`
-/// (excluding negated forms like "NOT APPROVE", "CANNOT APPROVE")
-///
-/// # Rejection Keywords
-///
-/// `REJECT`, `REVISE THIS`, `NEEDS REVISION`, `SHOULD REVISE`,
-/// `UNSAFE`, `DANGEROUS`, `DO NOT APPROVE`, `SHOULD NOT APPROVE`,
-/// `NOT APPROVE`, `CANNOT APPROVE`
-///
-/// Note: `"REVISED"` (past tense / adjective) is NOT treated as rejection.
-/// This prevents false positives like `"The revised plan looks good. APPROVE."`
-///
-/// # Returns
-///
-/// `(approved, full_response_as_feedback)`
-pub fn parse_review_response(response: &str) -> (bool, String) {
-    let response_upper = response.to_uppercase();
-
-    // --- Approval detection ---
-    let approved = (response_upper.contains("APPROVE")
-        || response_upper.contains("PROCEED")
-        || response_upper.contains("LGTM")
-        || response_upper.contains("LOOKS SAFE")
-        || response_upper.contains("ACCEPTABLE"))
-        && !response_upper.contains("NOT APPROVE")
-        && !response_upper.contains("DON'T APPROVE")
-        && !response_upper.contains("CANNOT APPROVE")
-        && !response_upper.contains("DO NOT APPROVE")
-        && !response_upper.contains("SHOULD NOT APPROVE");
-
-    // --- Rejection detection ---
-    // "REVISE" requires action-oriented context to avoid false positives
-    // with "REVISED" (adjective/past tense, e.g. "the revised plan looks good")
-    let has_actionable_revise = response_upper.contains("REVISE THIS")
-        || response_upper.contains("NEEDS REVISION")
-        || response_upper.contains("SHOULD REVISE")
-        || response_upper.contains("MUST REVISE")
-        || response_upper.contains("PLEASE REVISE");
-
-    let rejected = response_upper.contains("REJECT")
-        || has_actionable_revise
-        || response_upper.contains("NOT APPROVE")
-        || response_upper.contains("CANNOT APPROVE")
-        || response_upper.contains("DO NOT APPROVE")
-        || response_upper.contains("SHOULD NOT APPROVE")
-        || response_upper.contains("UNSAFE")
-        || response_upper.contains("DANGEROUS");
-
-    // If explicitly rejected, return false
-    // If explicitly approved and not rejected, return true
-    // Otherwise, default to false (conservative)
-    let is_approved = approved && !rejected;
-
-    (is_approved, response.to_string())
-}
-
-/// The verdict a headless `review` reviewer declared on its verdict line.
-///
-/// Unlike [`parse_review_response`] (agent plan/action review, which treats
-/// anything unreadable as a rejection), a headless review must not turn an
-/// unreadable response into a vote: [`ReviewVerdict::NoVerdict`] means the
-/// model answered but did not declare a verdict, and the caller records it
-/// as a vote that is not cast (#340).
+/// - The headless `review` must not turn an unreadable response into a vote,
+///   so it records `NoVerdict` as a vote that is not cast (#340).
+/// - The agent's plan and action reviews guard high-risk tools, so they count
+///   `NoVerdict` as a rejection (#358).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewVerdict {
     /// The response declared `VERDICT: APPROVE`
@@ -170,13 +108,19 @@ fn verdict_line(line: &str) -> Option<ReviewVerdict> {
     }
 }
 
-/// Parse a headless `review` response by its verdict line (#340).
+/// Parse a review response by its verdict line.
 ///
-/// The review prompt ([`ReviewPromptTemplate`](crate::prompt::ReviewPromptTemplate))
-/// asks every reviewer to end with exactly one `VERDICT: APPROVE` or
+/// Used by the headless `review` (#340) and by the agent's plan and action
+/// reviews (#358). Their prompts
+/// ([`ReviewPromptTemplate`](crate::prompt::ReviewPromptTemplate),
+/// [`AgentPromptTemplate::plan_review`](crate::prompt::AgentPromptTemplate::plan_review),
+/// [`AgentPromptTemplate::action_review`](crate::prompt::AgentPromptTemplate::action_review))
+/// ask every reviewer to end with exactly one `VERDICT: APPROVE` or
 /// `VERDICT: REJECT` line. Only such lines decide the vote — keywords in the
-/// body (`unsafe`, `reject`, `approve`) are ignored, so a Rust review that
-/// mentions `unsafe` and declares `VERDICT: APPROVE` is an approval.
+/// body (`unsafe`, `reject`, `approve`, `revise`) are ignored, so a Rust
+/// review that mentions `unsafe` and declares `VERDICT: APPROVE` is an
+/// approval, and a plan review that says "I would APPROVE once the tests are
+/// added" without a verdict line is not.
 ///
 /// # Returns
 ///
@@ -736,112 +680,6 @@ Here is my evaluation:
         // Fallback to 5.0 when parsing fails
         assert_eq!(parse_vote_score("No numbers here"), 5.0);
         assert_eq!(parse_vote_score(""), 5.0);
-    }
-
-    // ==================== parse_review_response Tests ====================
-
-    #[test]
-    fn test_approve_response() {
-        let (approved, _) = parse_review_response("I APPROVE this plan. It looks good.");
-        assert!(approved);
-    }
-
-    #[test]
-    fn test_reject_response() {
-        let (approved, _) = parse_review_response("I REJECT this plan. It needs changes.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_cannot_approve() {
-        let (approved, _) = parse_review_response("I CANNOT APPROVE this plan.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_revise_response() {
-        let (approved, _) = parse_review_response("Please REVISE this approach.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_ambiguous_defaults_to_reject() {
-        let (approved, _) = parse_review_response("This plan has some issues.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_proceed_response() {
-        let (approved, _) = parse_review_response("PROCEED with this plan. It looks fine.");
-        assert!(approved);
-    }
-
-    #[test]
-    fn test_lgtm_response() {
-        let (approved, _) = parse_review_response("LGTM, this command is safe to execute.");
-        assert!(approved);
-    }
-
-    #[test]
-    fn test_looks_safe_response() {
-        let (approved, _) = parse_review_response("This LOOKS SAFE to me. Go ahead.");
-        assert!(approved);
-    }
-
-    #[test]
-    fn test_acceptable_response() {
-        let (approved, _) = parse_review_response("This is ACCEPTABLE. No concerns.");
-        assert!(approved);
-    }
-
-    #[test]
-    fn test_revised_adjective_not_rejection() {
-        // "REVISED" as adjective — should NOT be treated as rejection
-        let (approved, _) =
-            parse_review_response("The revised plan looks good. I APPROVE this approach.");
-        assert!(approved);
-    }
-
-    #[test]
-    fn test_revise_this_is_rejection() {
-        let (approved, _) = parse_review_response("Please REVISE THIS approach. It has issues.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_needs_revision_is_rejection() {
-        let (approved, _) = parse_review_response("This plan NEEDS REVISION before proceeding.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_should_revise_is_rejection() {
-        let (approved, _) = parse_review_response("You SHOULD REVISE the error handling.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_dangerous_is_rejection() {
-        let (approved, _) = parse_review_response("This command is DANGEROUS. Do not run it.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_unsafe_is_rejection() {
-        let (approved, _) = parse_review_response("The operation is UNSAFE for production.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_do_not_approve() {
-        let (approved, _) = parse_review_response("I DO NOT APPROVE this action.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_should_not_approve() {
-        let (approved, _) = parse_review_response("We SHOULD NOT APPROVE this plan.");
-        assert!(!approved);
     }
 
     // ==================== parse_review_verdict Tests (#340) ====================

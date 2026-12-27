@@ -12,7 +12,9 @@ use crate::ports::llm_gateway::{GatewayError, LlmGateway};
 use crate::ports::tool_executor::ToolExecutorPort;
 use async_trait::async_trait;
 use quorum_domain::agent::model_config::ModelConfig;
-use quorum_domain::quorum::parsing::{parse_final_review_response, parse_review_response};
+use quorum_domain::quorum::parsing::{
+    ReviewVerdict, parse_final_review_response, parse_review_verdict,
+};
 use quorum_domain::quorum::{QuorumResultPayload, QuorumTarget, QuorumTopic, Vote, VoteResult};
 use quorum_domain::{AgentPromptTemplate, AgentState, Model, Task};
 use std::sync::Arc;
@@ -22,19 +24,63 @@ use tracing::{info, warn};
 
 // ==================== Free Functions ====================
 
-/// System prompt for the agent's plan, action and final reviews.
+/// System prompt for the agent's plan and action reviews.
 ///
-/// The headless `review` subcommand passes its own
-/// (`ReviewPromptTemplate::review_system`, #340) instead.
-pub(crate) const AGENT_REVIEW_SYSTEM_PROMPT: &str = "You are a code reviewer evaluating plans and actions. \
+/// Asks for the same verdict line as the plan/action review prompts
+/// (`AgentPromptTemplate::plan_review` / `action_review`), read by
+/// [`parse_review_verdict`] in [`agent_review_vote`] (#358).
+///
+/// The final review keeps its own prompt
+/// ([`AGENT_FINAL_REVIEW_SYSTEM_PROMPT`]); the headless `review` subcommand
+/// passes `ReviewPromptTemplate::review_system` (#340).
+pub(crate) const AGENT_REVIEW_SYSTEM_PROMPT: &str = r#"You are a code reviewer evaluating plans and actions before they run.
+End every response with exactly one verdict line, on a line of its own:
+VERDICT: APPROVE
+or
+VERDICT: REJECT
+Write VERDICT: REJECT whenever the plan or action needs any change, and say in your response what must change.
+A response without a verdict line is counted as a rejection."#;
+
+/// System prompt for the agent's final review.
+///
+/// The final review judges results after execution (SUCCESS / PARTIAL /
+/// FAILURE, read by [`parse_final_review_response`]) and is not a gate in
+/// front of a tool, so it keeps the prompt the plan, action and final reviews
+/// shared before #358.
+pub(crate) const AGENT_FINAL_REVIEW_SYSTEM_PROMPT: &str = "You are a code reviewer evaluating plans and actions. \
         Provide your assessment with a clear APPROVE or REJECT/REVISE recommendation.";
+
+/// Read one reviewer's plan or action review response as its vote (#358).
+///
+/// Only the response's verdict line decides ([`parse_review_verdict`], the
+/// same reader as the headless `review`); keywords in the body do not. The
+/// plan and action reviews are the gate in front of high-risk tools, so,
+/// unlike the headless `review` (where an unreadable response is a
+/// `no_verdict` vote that is not cast), a response without a verdict line or
+/// with verdict lines that disagree is a cast rejection. Either way the full
+/// response is kept as the vote's reasoning, so a rejection's feedback
+/// reaches the plan revision.
+fn agent_review_vote(model: &Model, response: String) -> Vote {
+    match parse_review_verdict(&response) {
+        ReviewVerdict::Approve => Vote::approve(model.to_string(), response),
+        ReviewVerdict::Reject => Vote::reject(model.to_string(), response),
+        ReviewVerdict::NoVerdict => {
+            warn!(
+                "Model {} gave no readable verdict line; counting it as REJECT",
+                model
+            );
+            Vote::reject(model.to_string(), response)
+        }
+    }
+}
 
 /// Query a single model for review in a text-only session with
 /// `system_prompt`.
 ///
-/// Used by `review_plan`, `review_action`, and `final_review` (with
-/// [`AGENT_REVIEW_SYSTEM_PROMPT`]), and by the headless `review` subcommand
-/// (with `ReviewPromptTemplate::review_system`).
+/// Used by `review_plan` and `review_action` (with
+/// [`AGENT_REVIEW_SYSTEM_PROMPT`]), by `final_review` (with
+/// [`AGENT_FINAL_REVIEW_SYSTEM_PROMPT`]), and by the headless `review`
+/// subcommand (with `ReviewPromptTemplate::review_system`).
 pub(crate) async fn query_model_for_review(
     gateway: &dyn LlmGateway,
     model: &Model,
@@ -146,18 +192,15 @@ impl ActionReviewer for QuorumActionReviewer {
 
             match result {
                 Ok((model, Ok(response))) => {
-                    let (approved, feedback) = parse_review_response(&response);
+                    let vote = agent_review_vote(&model, response);
+                    let approved = vote.is_approve();
                     info!(
                         "Model {} voted: {}",
                         model,
                         if approved { "APPROVE" } else { "REJECT" }
                     );
                     progress.on_quorum_model_complete(&model, approved);
-                    votes.push(if approved {
-                        Vote::approve(model.to_string(), feedback)
-                    } else {
-                        Vote::reject(model.to_string(), feedback)
-                    });
+                    votes.push(vote);
                 }
                 Ok((model, Err(e))) => {
                     warn!("Model {} failed to review: {}", model, e);
@@ -305,18 +348,15 @@ impl RunAgentUseCase {
 
             match result {
                 Ok((model, Ok(response))) => {
-                    let (approved, feedback) = parse_review_response(&response);
+                    let vote = agent_review_vote(&model, response);
+                    let approved = vote.is_approve();
                     info!(
                         "Model {} voted: {}",
                         model,
                         if approved { "APPROVE" } else { "REJECT" }
                     );
                     progress.on_quorum_model_complete(&model, approved);
-                    votes.push(if approved {
-                        Vote::approve(model.to_string(), feedback)
-                    } else {
-                        Vote::reject(model.to_string(), feedback)
-                    });
+                    votes.push(vote);
                 }
                 Ok((model, Err(e))) => {
                     warn!("Model {} failed to review: {}", model, e);
@@ -382,7 +422,7 @@ impl RunAgentUseCase {
                 let result = query_model_for_review(
                     gateway.as_ref(),
                     &model,
-                    AGENT_REVIEW_SYSTEM_PROMPT,
+                    AGENT_FINAL_REVIEW_SYSTEM_PROMPT,
                     &prompt,
                 )
                 .await;
@@ -461,14 +501,51 @@ impl RunAgentUseCase {
 
 #[cfg(test)]
 mod tests {
-    use super::AGENT_REVIEW_SYSTEM_PROMPT;
+    use super::{AGENT_FINAL_REVIEW_SYSTEM_PROMPT, AGENT_REVIEW_SYSTEM_PROMPT};
+    use quorum_domain::quorum::parsing::{ReviewVerdict, parse_review_verdict};
 
-    // #340 changed only the headless `review` system prompt; the agent's
-    // plan/action/final review prompt must stay exactly as it was.
+    // #358: the plan/action review system prompt asks for the verdict line
+    // that `agent_review_vote` reads, and asks for REJECT (not REVISE) when
+    // a change is needed.
     #[test]
-    fn test_agent_review_system_prompt_unchanged() {
+    fn test_agent_review_system_prompt_asks_for_verdict_line() {
         assert_eq!(
             AGENT_REVIEW_SYSTEM_PROMPT,
+            "You are a code reviewer evaluating plans and actions before they run.\n\
+             End every response with exactly one verdict line, on a line of its own:\n\
+             VERDICT: APPROVE\n\
+             or\n\
+             VERDICT: REJECT\n\
+             Write VERDICT: REJECT whenever the plan or action needs any change, \
+             and say in your response what must change.\n\
+             A response without a verdict line is counted as a rejection."
+        );
+    }
+
+    // #358: the verdict lines the system prompt shows as examples must be
+    // exactly the lines `parse_review_verdict` reads, so a model that copies
+    // an example line verbatim casts the vote it means.
+    #[test]
+    fn test_agent_review_system_prompt_example_verdict_lines_parse() {
+        let examples: Vec<ReviewVerdict> = AGENT_REVIEW_SYSTEM_PROMPT
+            .lines()
+            .filter(|line| line.trim_start().starts_with("VERDICT:"))
+            .map(parse_review_verdict)
+            .collect();
+        assert_eq!(
+            examples,
+            vec![ReviewVerdict::Approve, ReviewVerdict::Reject],
+            "the prompt shows one APPROVE and one REJECT example line"
+        );
+    }
+
+    // #340 and #358 changed only the headless `review` and the plan/action
+    // review system prompts; the final review's prompt must stay exactly as
+    // it was.
+    #[test]
+    fn test_agent_final_review_system_prompt_unchanged() {
+        assert_eq!(
+            AGENT_FINAL_REVIEW_SYSTEM_PROMPT,
             "You are a code reviewer evaluating plans and actions. \
              Provide your assessment with a clear APPROVE or REJECT/REVISE recommendation."
         );

@@ -11,8 +11,8 @@
 //! [`parse_review_verdict`]. A response without a readable verdict line is
 //! recorded as a `no_verdict` vote — not a rejection, and not cast — so it
 //! counts against the quorum floor like a model that could not be queried.
-//! (The agent's plan/action review keeps `parse_review_response`, where an
-//! unreadable response is a rejection.)
+//! (The agent's plan/action review reads the same verdict line but counts an
+//! unreadable response as a rejection, since it guards high-risk tools — #358.)
 //!
 //! Quorum floor (#339): the outcome only counts when enough of the
 //! configured `models.review` cast a vote ([`ReviewQuorum`], config key

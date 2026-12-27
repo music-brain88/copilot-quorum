@@ -112,11 +112,15 @@ User Request
 計画レビューは `PhaseScope::Full` で実行されます（Fast/PlanOnly ではスキップ）。
 
 1. 全ての review_models に計画を並列送信（`JoinSet` で並行実行）
-2. 各モデルが APPROVE / REJECT を投票
+2. 各モデルが、応答の最後の判定行（`VERDICT: APPROVE` か `VERDICT: REJECT`）で APPROVE / REJECT を投票
 3. QuorumRule（デフォルト: 過半数）で判定
 4. 却下時は全モデルのフィードバックを集約し、計画を修正 → 再投票
 
-実装: `application/src/use_cases/run_agent/review.rs` — `review_plan()`, `query_model_for_review()`
+票は判定行だけから読みます（#358）。本文の語（`approve`・`revise`・`acceptable` など）は票に影響しません。
+修正を求める審査役は `VERDICT: REJECT` を書き、何を直すかを本文に書きます。判定行が無い応答と、
+判定行が食い違う応答は、REJECT の票として数えます。REJECT の票には応答の全文が残り、計画の修正のフィードバックに入ります。
+
+実装: `application/src/use_cases/run_agent/review.rs` — `review_plan()`, `agent_review_vote()`, `query_model_for_review()`
 
 ## Action Review Details / アクションレビューの詳細
 
@@ -127,6 +131,9 @@ User Request
 - 操作は必要か？
 - 引数は正しいか？
 - より安全な代替手段はないか？
+
+票の読み方は計画レビューと同じです。判定行（`VERDICT: APPROVE` か `VERDICT: REJECT`）だけから読み、
+判定行が無い応答と判定行が食い違う応答は REJECT の票として数えます（#358）。
 
 却下されたアクションはスキップされます（エラーではない）。
 

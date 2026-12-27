@@ -234,8 +234,10 @@ JSONL の監査ログと stdout の最終契約とで `target` の有無が異�
 （モデル不達や判定行の無い応答が否決に化けない）。`no_verdict` は pr_review だけが出す。
 pr_review の票は応答の判定行（`VERDICT: APPROVE` / `VERDICT: REJECT`）だけから読み、
 判定行が無い応答と判定行が食い違う応答は `no_verdict` になり、`reasoning` に応答の全文が残る。
-plan / action / final review の票の読み方は変えていない（plan / action review は判定行を使わず、
-判定できない応答を `reject` にする）。
+plan / action review の票も、応答の判定行（`VERDICT: APPROVE` / `VERDICT: REJECT`）だけから読む（#358）。
+ただし plan / action review は high-risk の道具の前の関門なので、判定行が無い応答と判定行が食い違う応答を
+`no_verdict` でなく `reject` にし、`reasoning` に応答の全文を残す。final review の票は判定行を使わず、
+応答に `SUCCESS` の語が在り、`PARTIAL` と `FAILURE` の語が無いときだけ `approve` にする（読み方は変えていない）。
 cast 票を数える利用者は `approve` と `reject` だけを数える（除外する値を並べて数えると、
 値が足されたときに非 cast の票を数えてしまう）。plan / action / final review では、全票が非 cast の場合は
 レビュー自体がエラー（`QuorumFailed`）になる。pr_review では、cast 票の数を設定した
