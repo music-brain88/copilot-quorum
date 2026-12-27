@@ -65,6 +65,9 @@ alternate screen / crossterm `EventStream` / `terminal.draw`）を丸ごと外�
   (`width`/`height` を渡せば任意サイズで描画可能)
 - **終了**: `:q!` / `:qa`（`command.exec` 経由）に加え、SIGINT / SIGTERM でも
   graceful shutdown します（キーボードがないため、外部からの唯一の中断経路）
+- **最初の質問**: `copilot-quorum --headless --listen <PATH> <QUESTION>` のように `QUESTION` を渡すと、
+  copilot-quorum は `--listen` のパスの検査とソケットの bind が成功した後に、`QUESTION` を最初のリクエストとしてエージェントへ渡します。
+  起動が失敗した場合(パスが長すぎる、別のインスタンスが使用中など)、エージェントは `QUESTION` を処理しません(#348)
 - **端末前提機能の degrade**: clipboard は `NoClipboard` にフォールバックし、
   kitty keyboard enhancement 等は呼び出し自体をスキップします
 
