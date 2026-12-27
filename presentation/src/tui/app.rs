@@ -558,6 +558,11 @@ impl TuiApp {
             tokio::select! {
                 biased;
 
+                // Graceful shutdown on SIGINT/SIGTERM from other processes (#335)
+                Some(_) = signals.recv() => {
+                    break;
+                }
+
                 // Terminal events (keyboard, mouse, resize)
                 Some(Ok(term_event)) = event_stream.next() => {
                     if let Some(side_effect) = self.handle_terminal_event(&mut state, term_event) {
@@ -608,11 +613,6 @@ impl TuiApp {
                 // Tick for flash expiry, spinner animation, etc.
                 _ = tick.tick() => {
                     state.expire_flash(Duration::from_secs(5));
-                }
-
-                // Graceful shutdown on SIGINT/SIGTERM from other processes (#335)
-                Some(_) = signals.recv() => {
-                    break;
                 }
             }
         }
@@ -696,6 +696,12 @@ impl TuiApp {
             tokio::select! {
                 biased;
 
+                // Graceful shutdown — no keyboard, so SIGINT/SIGTERM are the
+                // only out-of-band ways to stop a headless process.
+                Some(_) = signals.recv() => {
+                    break;
+                }
+
                 // UiEvents from controller (via AgentController → ui_tx)
                 Some(ui_event) = self.ui_rx.recv() => {
                     self.presenter.apply(&mut state, &ui_event);
@@ -732,12 +738,6 @@ impl TuiApp {
                 // Tick for flash expiry
                 _ = tick.tick() => {
                     state.expire_flash(Duration::from_secs(5));
-                }
-
-                // Graceful shutdown — no keyboard, so SIGINT/SIGTERM are the
-                // only out-of-band ways to stop a headless process.
-                Some(_) = signals.recv() => {
-                    break;
                 }
             }
         }
@@ -803,6 +803,10 @@ impl TuiApp {
             tokio::select! {
                 biased;
 
+                Some(_) = signals.recv() => {
+                    return Ok(InteractionOutcome::Interrupted);
+                }
+
                 Some(ui_event) = self.ui_rx.recv() => {
                     let outcome = match &ui_event {
                         UiEvent::InteractionCompleted(event) if event.id == interaction_id => {
@@ -850,10 +854,6 @@ impl TuiApp {
 
                 _ = tick.tick() => {
                     state.expire_flash(Duration::from_secs(5));
-                }
-
-                Some(_) = signals.recv() => {
-                    return Ok(InteractionOutcome::Interrupted);
                 }
             }
         }
