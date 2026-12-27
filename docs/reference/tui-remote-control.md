@@ -76,7 +76,7 @@ copilot-quorum rpc --socket /tmp/quorum.sock command.exec '{"command": "q!"}'
 ```
 
 実装: `TuiApp::run_headless`（`presentation/src/tui/app.rs`）。
-デバッグ手順としての使い方は [CLAUDE.md](../../CLAUDE.md) の「Debugging the TUI」を参照。
+デバッグ手順としての使い方は [`.claude/skills/tui-debug/SKILL.md`](../../.claude/skills/tui-debug/SKILL.md) を参照。
 
 ---
 
