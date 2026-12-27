@@ -33,7 +33,7 @@ Lua からの変更は runtime でエージェントに伝播します。
 
 ## Configuration Keys / 設定キー一覧
 
-`quorum.config.set(key, value)` / `quorum.config.get(key)` で読み書きできる全 35 キー。
+`quorum.config.set(key, value)` / `quorum.config.get(key)` で読み書きできる全 36 キー。
 すべて runtime で変更可能です。
 
 ### `agent.*` — エージェント動作
@@ -175,6 +175,32 @@ working/blocked/idle を上位コックピット（herdr 等）へ自己申告�
 ```lua
 -- 3 モデルの全部が票を投じたときだけ合否を出す
 quorum.config.set("review.quorum", "all")
+```
+
+### `response.*` — モデルの応答の書き方（#353）
+
+| キー | 型 | 説明 | デフォルト |
+|------|-----|------|-----------|
+| `response.style` | String | モデルの応答の書き方（言語と口調）を書いた自由な文字列。空なら指示を足さない。前後の空白を取り除いた後で 500 字まで | `""` |
+
+`response.style` に文字列を設定すると、copilot-quorum は自分が作るすべてのセッションの system prompt の末尾に、
+その書き方で応答するよう求める指示を足す。対象は `review` の審査役と統合役、Agent の計画・実行・審査、
+Quorum Discussion、Debate など、copilot-quorum がモデルに問い合わせるすべてのセッションである。
+copilot-quorum はセッションを作るたびにこの値を読むので、Lua が実行中に値を変えると、次に作るセッションから
+新しい値が使われる。値は前後の空白を取り除いて保存し、空になった値は設定なしとして扱う。取り除いた後の値が
+500 字を超えると、`quorum.config.set` は誤りを返し、前の値を保つ。
+
+copilot-quorum は、利用者の文字列の後ろに決まった英語の文を足す。決まった文は、モデルに次の 2 つを求める。
+1 つ目は、書き方の指示を文章の言語と口調だけに効かせ、評価や結論を変えないことである。2 つ目は、課題の指示が
+指定した語・ラベル・見出し・区切り・構造を、翻訳も変形もせずに、指示どおりの形と位置で書くことである。
+copilot-quorum が応答から機械的に読む語（`review` の判定行 `VERDICT: APPROVE` / `VERDICT: REJECT`、
+Agent の審査の `APPROVE` / `REJECT`、最終審査の `SUCCESS` / `FAILURE`、計画の投票の点数、Debate の裁定と反論の
+ラベル）と、JSON と道具の呼び出しがこれに当たる。モデルがこの指示に従わずに判定行を訳すと、`review` はその応答を
+`no_verdict` の票として扱う。
+
+```lua
+-- 審査と統合の応答を、日本語のくだけた口調にする
+quorum.config.set("response.style", "日本語で、くだけた口調で答える")
 ```
 
 ---
@@ -348,6 +374,8 @@ quorum.tui.content.slots()
 |------|-------------|
 | `quorum.example.lua` | 全設定のテンプレート（リポジトリ直下） |
 | `application/src/config/quorum_config.rs` | `QuorumConfig`（4型コンテナ）+ 全キーの get/set 実装 |
+| `application/src/response_style.rs` | `ResponseStyleGateway`（`response.style` の指示を全セッションの system prompt に足す `LlmGateway` の包み） |
+| `domain/src/prompt/response_style.rs` | `response.style` の指示の文（利用者の文字列 + 決まった文）と上限の字数 |
 | `application/src/ports/config_accessor.rs` | `ConfigAccessorPort` trait |
 | `infrastructure/src/scripting/lua_engine.rs` | `LuaScriptingEngine`（mlua, Lua 5.4） |
 | `infrastructure/src/scripting/config_api.rs` | `quorum.config` API |
@@ -369,4 +397,4 @@ quorum.tui.content.slots()
 - [How to Write Lua Plugins](../how-to/write-lua-plugins.md) - プラグイン作成手順
 - [Tutorial: Customizing with Lua](../tutorials/customizing-with-lua.md) - 入門チュートリアル
 
-<!-- LLM Context: 設定は Lua (init.lua + plugins/*.lua) のみ。TOML (quorum.toml) 基盤は撤去済み。Boot: Rust defaults → init.lua → plugins → CLI flags。全35キー runtime 変更可能: agent.*(5), debate.*(4), models.*(6), execution.*(2), output.*(2), repl.*(2), context_budget.*(3), tui.input.*(7), tui.layout.*(2), supervisor.*(1), review.*(1)。QuorumConfig(application/src/config/quorum_config.rs) が SessionMode/ModelConfig/AgentPolicy/ExecutionParams に加え DebateConfig を保持(agent.strategy の quorum⇔debate 往復でも debate.* を保持するため、#325)。AgentController と LuaScriptingEngine が Arc<Mutex<QuorumConfig>> を共有し runtime 伝播。Lua API: quorum.config/{get,set,keys}+metatable proxy, quorum.providers.{set_default,route,bedrock,anthropic,openai}, quorum.tools.register, quorum.keymap.set, quorum.command.register, quorum.on, quorum.tui.{routes,layout,content}。 -->
+<!-- LLM Context: 設定は Lua (init.lua + plugins/*.lua) のみ。TOML (quorum.toml) 基盤は撤去済み。Boot: Rust defaults → init.lua → plugins → CLI flags。全36キー runtime 変更可能: agent.*(5), debate.*(4), models.*(6), execution.*(2), output.*(2), repl.*(2), context_budget.*(3), tui.input.*(7), tui.layout.*(2), supervisor.*(1), review.*(1), response.*(1)。QuorumConfig(application/src/config/quorum_config.rs) が SessionMode/ModelConfig/AgentPolicy/ExecutionParams に加え DebateConfig を保持(agent.strategy の quorum⇔debate 往復でも debate.* を保持するため、#325)。AgentController と LuaScriptingEngine が Arc<Mutex<QuorumConfig>> を共有し runtime 伝播。Lua API: quorum.config/{get,set,keys}+metatable proxy, quorum.providers.{set_default,route,bedrock,anthropic,openai}, quorum.tools.register, quorum.keymap.set, quorum.command.register, quorum.on, quorum.tui.{routes,layout,content}。 -->

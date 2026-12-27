@@ -110,6 +110,8 @@ quorum.config.set("models.review", { "claude-opus-5.5", "gpt-6.1-sol", "gemini-4
 quorum.config.set("models.moderator", "claude-opus-5.5")
 ```
 
+審査役と統合役の応答の言語と口調は、`response.style` で変えられます。たとえば `quorum.config.set("response.style", "日本語で、くだけた口調で答える")` と書くと、copilot-quorum は全セッションの system prompt にその書き方の指示を足し、判定行 `VERDICT: APPROVE` / `VERDICT: REJECT` は指定の形のまま書くようにも求めます。値が空のとき、copilot-quorum は何も足しません（[Configuration Reference の `response.*`](../reference/configuration.md)）。
+
 全設定キーは [Configuration Reference](../reference/configuration.md) を参照してください。
 
 ---

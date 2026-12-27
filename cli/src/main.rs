@@ -16,7 +16,7 @@ use quorum_application::LlmGateway;
 use quorum_application::ScriptingEnginePort;
 use quorum_application::ToolExecutorPort;
 use quorum_application::{ConfigAccessorPort, ConfigValue};
-use quorum_application::{QuorumConfig, RunAgentUseCase};
+use quorum_application::{QuorumConfig, ResponseStyleGateway, RunAgentUseCase};
 use quorum_domain::ConsensusLevel;
 use quorum_domain::OutputFormat;
 #[cfg(feature = "bedrock")]
@@ -480,6 +480,14 @@ async fn main() -> Result<()> {
     }
 
     let gateway: Arc<dyn LlmGateway> = Arc::new(RoutingGateway::new(providers, &provider_config));
+    // Append `response.style` (how models write: language and tone) to the
+    // system prompt of every session — review, TUI and single-request mode
+    // all use this gateway. The style is read from `shared_config` at each
+    // session creation, so a Lua change applies from the next session (#353).
+    let gateway: Arc<dyn LlmGateway> = Arc::new(ResponseStyleGateway::new(
+        gateway,
+        Arc::clone(&shared_config),
+    ));
 
     // 6. Build tool executor (custom tools from Lua)
     let mut tool_executor = LocalToolExecutor::new();

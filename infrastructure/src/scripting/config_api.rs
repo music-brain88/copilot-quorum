@@ -351,6 +351,59 @@ mod tests {
         assert!(keys.contains(&"agent.consensus_level".to_string()));
     }
 
+    /// `response.style` (#353) through the real `QuorumConfig`: Lua can read,
+    /// write and list it, and an over-long value is a Lua error.
+    #[test]
+    fn test_response_style_with_quorum_config() {
+        let lua = Lua::new();
+        let quorum = lua.create_table().unwrap();
+        let config: Arc<Mutex<dyn ConfigAccessorPort>> =
+            Arc::new(Mutex::new(quorum_application::QuorumConfig::default()));
+        let event_bus = Arc::new(Mutex::new(EventBus::new()));
+
+        register_config_api(&lua, &quorum, config, event_bus).unwrap();
+        lua.globals().set("quorum", &quorum).unwrap();
+
+        let initial: String = lua
+            .load(r#"quorum.config.get("response.style")"#)
+            .eval()
+            .unwrap();
+        assert_eq!(initial, "");
+
+        lua.load(r#"quorum.config.set("response.style", "日本語で、くだけた口調で答える")"#)
+            .exec()
+            .unwrap();
+        let style: String = lua
+            .load(r#"quorum.config.get("response.style")"#)
+            .eval()
+            .unwrap();
+        assert_eq!(style, "日本語で、くだけた口調で答える");
+
+        let listed: bool = lua
+            .load(
+                r#"
+            for _, k in ipairs(quorum.config.keys()) do
+                if k == "response.style" then return true end
+            end
+            return false
+        "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(listed);
+
+        // 501 characters (Lua's string.rep repeats the 3-byte "あ")
+        let too_long = lua
+            .load(r#"quorum.config.set("response.style", string.rep("あ", 501))"#)
+            .exec();
+        assert!(too_long.is_err());
+        let kept: String = lua
+            .load(r#"quorum.config.get("response.style")"#)
+            .eval()
+            .unwrap();
+        assert_eq!(kept, "日本語で、くだけた口調で答える");
+    }
+
     #[test]
     fn test_config_set_fires_event() {
         let lua = Lua::new();

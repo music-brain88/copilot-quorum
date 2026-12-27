@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod ports;
+pub mod response_style;
 pub mod status_tracker;
 pub mod use_cases;
 
@@ -39,6 +40,7 @@ pub use ports::{
     tool_executor::ToolExecutorPort,
     tool_schema::ToolSchemaPort,
 };
+pub use response_style::ResponseStyleGateway;
 pub use status_tracker::{BlockedGuard, StatusTracker, WorkingGuard};
 pub use use_cases::init_context::{
     InitContextError, InitContextInput, InitContextOutput, InitContextProgressNotifier,
