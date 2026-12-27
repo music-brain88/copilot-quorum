@@ -164,19 +164,270 @@ pub(super) fn validate_socket_path(path: &Path) -> std::io::Result<()> {
 // Socket listener
 // ---------------------------------------------------------------------------
 
+/// How long the "is this socket in use?" probe may take. On Linux a blocking
+/// `connect` to a listener whose accept queue is full waits until the server
+/// accepts, so the probe runs on a helper thread and gives up after this
+/// long. A timeout counts as "in use": the file is kept. (#335)
+const SOCKET_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Owns the socket file created by [`spawn_listener`] and removes it on drop.
+///
+/// Callers keep the guard alive for the whole event loop, so the file is
+/// removed on every normal exit path (`:qa`, SIGINT, SIGTERM, and errors
+/// propagated with `?`). The guard remembers the device/inode of the socket
+/// it bound and only removes the path if it still points at that same
+/// socket, so it never deletes a file someone else put there afterwards.
+/// (#335)
+///
+/// Known limits: if another process replaces the path between `bind` and
+/// the single `stat` right after it, or between the identity check and the
+/// unlink in `Drop`, the guard cannot tell. Two instances started on the
+/// same path at almost the same moment are not serialized either, so one
+/// may remove the other's socket.
+#[derive(Debug)]
+pub struct SocketGuard {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.dev() == self.dev && meta.ino() == self.ino => {
+                if let Err(e) = std::fs::remove_file(&self.path) {
+                    warn!(
+                        "Failed to remove remote control socket {}: {}",
+                        self.path.display(),
+                        e
+                    );
+                } else {
+                    debug!("Removed remote control socket {}", self.path.display());
+                }
+            }
+            // Already gone, or replaced by a different file: leave it alone.
+            _ => {}
+        }
+    }
+}
+
+/// Result of trying to connect to an existing socket file.
+enum SocketProbe {
+    /// Something accepted the connection: another instance is serving it.
+    InUse,
+    /// The connection was refused: nobody listens, the file is a leftover.
+    Stale,
+    /// The file disappeared while probing.
+    Gone,
+    /// The connect did not finish within the time limit.
+    TimedOut,
+    /// Any other error (e.g. permission denied).
+    Failed(std::io::Error),
+}
+
+/// Try to connect to `path`, giving up after `timeout`.
+///
+/// The blocking connect runs on a helper thread. On timeout the thread is
+/// left behind until its connect returns; that only happens on the error
+/// path, right before the process exits.
+fn probe_socket(path: &Path, timeout: std::time::Duration) -> SocketProbe {
+    use std::io::ErrorKind;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let probe_path = path.to_path_buf();
+    let spawned = std::thread::Builder::new()
+        .name("quorum-socket-probe".into())
+        .spawn(move || {
+            let _ = tx.send(std::os::unix::net::UnixStream::connect(&probe_path));
+        });
+    if let Err(e) = spawned {
+        return SocketProbe::Failed(e);
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(_stream)) => SocketProbe::InUse,
+        Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => SocketProbe::Stale,
+        Ok(Err(e)) if e.kind() == ErrorKind::NotFound => SocketProbe::Gone,
+        Ok(Err(e)) => SocketProbe::Failed(e),
+        Err(_) => SocketProbe::TimedOut,
+    }
+}
+
+/// Remove the stale socket at `path`, but only if it is still the socket
+/// that was probed: still a socket, with the same device and inode. If the
+/// path was replaced in the meantime (e.g. by a regular file, which also
+/// refuses connections), refuse and leave it alone. (#335)
+///
+/// Known limit: a process that replaces the path between this re-check and
+/// the unlink is not detected.
+fn remove_stale_socket(path: &Path, dev: u64, ino: u64) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    match std::fs::symlink_metadata(path) {
+        Ok(now) if now.file_type().is_socket() && now.dev() == dev && now.ino() == ino => {}
+        Ok(_) => {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                format!(
+                    "--listen に指定したパス {} のファイルが、使用中かを確かめているあいだに別のファイルに変わりました。\
+                     このファイルは削除していません。別のパスを指定してください。",
+                    path.display()
+                ),
+            ));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(Error::new(
+                e.kind(),
+                format!(
+                    "--listen に指定したパス {} の状態を確認できません: {e}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+
+    debug!(
+        "Removing stale remote control socket {} (connection refused)",
+        path.display()
+    );
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::new(
+            e.kind(),
+            format!(
+                "前回の実行が残したソケット {} を削除できません: {e}",
+                path.display()
+            ),
+        )),
+    }
+}
+
+/// Decide what to do with whatever already exists at `path` before binding.
+///
+/// - Nothing there: proceed.
+/// - Not a socket (regular file, directory, symlink, …): refuse and leave
+///   the file untouched.
+/// - A socket that accepts a connection: another instance is using it —
+///   refuse.
+/// - A socket whose connect does not finish within `probe_timeout`: treated
+///   as in use — refuse and keep the file.
+/// - A socket that refuses connections: a leftover from a previous run —
+///   remove it (after [`remove_stale_socket`] re-checks it) and proceed.
+///
+/// (#335)
+fn prepare_socket_path(path: &Path, probe_timeout: std::time::Duration) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::FileTypeExt;
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(Error::new(
+                e.kind(),
+                format!(
+                    "--listen に指定したパス {} の状態を確認できません: {e}",
+                    path.display()
+                ),
+            ));
+        }
+    };
+
+    let file_type = meta.file_type();
+    if !file_type.is_socket() {
+        let kind = if file_type.is_dir() {
+            "ディレクトリ"
+        } else if file_type.is_symlink() {
+            "シンボリックリンク"
+        } else if file_type.is_file() {
+            "通常ファイル"
+        } else {
+            "ソケット以外のファイル"
+        };
+        return Err(Error::new(
+            ErrorKind::AlreadyExists,
+            format!(
+                "--listen に指定したパス {} には既に{kind}があるため、ソケットを作れません。\
+                 このファイルは削除していません。別のパスを指定してください。",
+                path.display()
+            ),
+        ));
+    }
+
+    match probe_socket(path, probe_timeout) {
+        SocketProbe::InUse => Err(Error::new(
+            ErrorKind::AddrInUse,
+            format!(
+                "--listen に指定したソケット {} は、別のインスタンスが使用中です(接続に応答がありました)。\
+                 先に動いているインスタンスを終了するか、別のパスを指定してください。",
+                path.display()
+            ),
+        )),
+        SocketProbe::TimedOut => Err(Error::new(
+            ErrorKind::AddrInUse,
+            format!(
+                "--listen に指定したソケット {} への接続が {} 秒以内に終わらなかったため、\
+                 別のインスタンスが使用中とみなしました。このファイルは削除していません。\
+                 先に動いているインスタンスを終了するか、別のパスを指定してください。",
+                path.display(),
+                probe_timeout.as_secs_f32()
+            ),
+        )),
+        SocketProbe::Stale => {
+            // Nobody is listening: stale file left behind by a previous run.
+            use std::os::unix::fs::MetadataExt;
+            remove_stale_socket(path, meta.dev(), meta.ino())
+        }
+        SocketProbe::Gone => Ok(()),
+        SocketProbe::Failed(e) => Err(Error::new(
+            e.kind(),
+            format!(
+                "--listen に指定したソケット {} が使用中かどうかを確かめられません: {e}。\
+                 このファイルは削除していません。",
+                path.display()
+            ),
+        )),
+    }
+}
+
 /// Bind the Unix socket and spawn the accept loop.
 ///
-/// A stale socket file from a previous run is removed before binding.
+/// Whatever already exists at `path` is handled by [`prepare_socket_path`]:
+/// a stale socket from a previous run is removed, but a non-socket file or a
+/// socket another instance is still serving makes this fail without touching
+/// it. Concurrent starts on the same path are not serialized (known limit).
 /// The socket is chmod'ed to `0600` so only the owning user can connect.
+///
+/// The returned [`SocketGuard`] removes the socket file when dropped; keep it
+/// alive for as long as the listener should be reachable. (#335)
+#[must_use = "dropping the SocketGuard removes the socket file immediately"]
 pub fn spawn_listener(
     path: PathBuf,
     tx: mpsc::UnboundedSender<RemoteRequest>,
-) -> std::io::Result<()> {
+) -> std::io::Result<SocketGuard> {
+    spawn_listener_with(path, tx, SOCKET_PROBE_TIMEOUT)
+}
+
+/// [`spawn_listener`] with an explicit probe timeout (tests use a short one).
+fn spawn_listener_with(
+    path: PathBuf,
+    tx: mpsc::UnboundedSender<RemoteRequest>,
+    probe_timeout: std::time::Duration,
+) -> std::io::Result<SocketGuard> {
     validate_socket_path(&path)?;
-    if path.exists() {
-        std::fs::remove_file(&path)?;
-    }
+    prepare_socket_path(&path, probe_timeout)?;
     let listener = UnixListener::bind(&path)?;
+    let guard = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(&path)?;
+        SocketGuard {
+            path: path.clone(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    };
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
@@ -201,7 +452,7 @@ pub fn spawn_listener(
             }
         }
     });
-    Ok(())
+    Ok(guard)
 }
 
 /// Serve one client connection: read framed requests, forward each into
@@ -1587,6 +1838,271 @@ mod tests {
         assert!(msg.contains(&(MAX_SOCKET_PATH_LEN + 1).to_string()));
         assert!(msg.contains(&MAX_SOCKET_PATH_LEN.to_string()));
         assert!(msg.contains("--listen"));
+    }
+
+    // -- Socket file handling (#335) ----------------------------------------
+
+    /// A short-pathed temp dir (Unix socket paths are limited to ~104 bytes,
+    /// and `$TMPDIR` can be long), removed when the returned guard drops.
+    fn short_tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("q335")
+            .tempdir_in("/tmp")
+            .expect("create temp dir")
+    }
+
+    /// Send one JSON-RPC request over `path` and return the method name the
+    /// listener forwarded on `rx`, answering it so the client gets a reply.
+    async fn round_trip(path: &Path, rx: &mut mpsc::UnboundedReceiver<RemoteRequest>) -> Value {
+        let stream = UnixStream::connect(path).await.expect("connect");
+        let (read_half, mut write_half) = stream.into_split();
+        write_frame(
+            &mut write_half,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "state.get", "params": {}}),
+        )
+        .await
+        .unwrap();
+
+        let request = rx.recv().await.expect("listener forwarded the request");
+        assert_eq!(request.method, "state.get");
+        request
+            .reply
+            .expect("request has an id, so it expects a reply")
+            .send(Ok(json!({"alive": true})))
+            .unwrap();
+
+        let mut reader = BufReader::new(read_half);
+        let body = read_frame(&mut reader).await.unwrap().expect("response");
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn spawn_listener_refuses_regular_file_and_keeps_it() {
+        let dir = short_tempdir();
+        let path = dir.path().join("regular.txt");
+        std::fs::write(&path, "precious content\n").unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let err = spawn_listener(path.clone(), tx).unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        let msg = err.to_string();
+        assert!(msg.contains(&path.display().to_string()), "{msg}");
+        assert!(msg.contains("通常ファイル"), "{msg}");
+        // The file is still there, still a regular file, content unchanged.
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "precious content\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_listener_refuses_directory_and_symlink() {
+        let dir = short_tempdir();
+
+        let sub = dir.path().join("subdir");
+        std::fs::create_dir(&sub).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let err = spawn_listener(sub.clone(), tx).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(err.to_string().contains("ディレクトリ"), "{err}");
+        assert!(sub.is_dir());
+
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "x").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let err = spawn_listener(link.clone(), tx).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(err.to_string().contains("シンボリックリンク"), "{err}");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "x");
+    }
+
+    #[tokio::test]
+    async fn spawn_listener_refuses_socket_in_use_and_first_keeps_serving() {
+        let dir = short_tempdir();
+        let path = dir.path().join("q.sock");
+
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let _first = spawn_listener(path.clone(), tx1).expect("first instance binds");
+
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let err = spawn_listener(path.clone(), tx2).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        let msg = err.to_string();
+        assert!(msg.contains(&path.display().to_string()), "{msg}");
+        assert!(msg.contains("使用中"), "{msg}");
+
+        // The first instance still answers on the same path. (The probe
+        // connection from the second attempt is simply closed; the first
+        // listener's accept loop must survive it.)
+        let response = round_trip(&path, &mut rx1).await;
+        assert_eq!(response["result"]["alive"], true);
+    }
+
+    #[tokio::test]
+    async fn spawn_listener_replaces_stale_socket() {
+        let dir = short_tempdir();
+        let path = dir.path().join("q.sock");
+
+        // A socket file whose listener is gone: connect() is refused.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        {
+            use std::os::unix::fs::FileTypeExt;
+            assert!(
+                std::fs::symlink_metadata(&path)
+                    .unwrap()
+                    .file_type()
+                    .is_socket()
+            );
+        }
+        assert_eq!(
+            std::os::unix::net::UnixStream::connect(&path)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _guard = spawn_listener(path.clone(), tx).expect("stale socket is replaced");
+        let response = round_trip(&path, &mut rx).await;
+        assert_eq!(response["result"]["alive"], true);
+    }
+
+    #[tokio::test]
+    async fn socket_guard_removes_socket_file_on_drop() {
+        let dir = short_tempdir();
+        let path = dir.path().join("q.sock");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let guard = spawn_listener(path.clone(), tx).unwrap();
+        assert!(std::fs::symlink_metadata(&path).is_ok());
+
+        drop(guard);
+        assert!(
+            std::fs::symlink_metadata(&path).is_err(),
+            "socket file must not remain after shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn socket_guard_leaves_replaced_file_alone() {
+        let dir = short_tempdir();
+        let path = dir.path().join("q.sock");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let guard = spawn_listener(path.clone(), tx).unwrap();
+
+        // Someone else removes our socket and puts their own file there.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "not ours").unwrap();
+
+        drop(guard);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not ours");
+    }
+
+    /// The stale socket is replaced by a regular file after it was probed
+    /// (a regular file also refuses connections): the re-check sees a
+    /// different file and refuses instead of deleting it. (#335)
+    #[test]
+    fn remove_stale_socket_keeps_file_replaced_after_probe() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = short_tempdir();
+        let path = dir.path().join("q.sock");
+
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        let probed = std::fs::symlink_metadata(&path).unwrap();
+
+        // Replaced between the probe and the removal.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "precious content\n").unwrap();
+
+        let err = remove_stale_socket(&path, probed.dev(), probed.ino()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        let msg = err.to_string();
+        assert!(msg.contains(&path.display().to_string()), "{msg}");
+        assert!(msg.contains("削除していません"), "{msg}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "precious content\n"
+        );
+    }
+
+    /// The re-check passes when the path is still the probed socket.
+    #[test]
+    fn remove_stale_socket_removes_the_probed_socket() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = short_tempdir();
+        let path = dir.path().join("q.sock");
+
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        let probed = std::fs::symlink_metadata(&path).unwrap();
+
+        remove_stale_socket(&path, probed.dev(), probed.ino()).unwrap();
+        assert!(std::fs::symlink_metadata(&path).is_err());
+    }
+
+    /// A listener whose accept queue is full makes a blocking connect hang
+    /// (Linux). The probe gives up after its time limit, treats the socket as
+    /// in use, and leaves the file alone. (#335)
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn spawn_listener_treats_probe_timeout_as_in_use_and_keeps_file() {
+        use std::time::Duration;
+
+        let dir = short_tempdir();
+        let path = dir.path().join("q.sock");
+
+        // A listener with backlog 0 that never accepts.
+        let socket = tokio::net::UnixSocket::new_stream().unwrap();
+        socket.bind(&path).unwrap();
+        let _listener = socket.listen(0).unwrap();
+
+        // Fill its accept queue until a connect blocks.
+        let mut held = Vec::new();
+        let mut blocked = false;
+        for _ in 0..64 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let p = path.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(std::os::unix::net::UnixStream::connect(&p));
+            });
+            match rx.recv_timeout(Duration::from_millis(300)) {
+                Ok(Ok(stream)) => held.push(stream),
+                Ok(Err(e)) => panic!("unexpected connect error while filling the queue: {e}"),
+                Err(_) => {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        assert!(blocked, "the accept queue never filled up");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let err = spawn_listener_with(path.clone(), tx, Duration::from_millis(300)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        let msg = err.to_string();
+        assert!(msg.contains(&path.display().to_string()), "{msg}");
+        assert!(msg.contains("終わらなかった"), "{msg}");
+        assert!(msg.contains("削除していません"), "{msg}");
+        {
+            use std::os::unix::fs::FileTypeExt;
+            assert!(
+                std::fs::symlink_metadata(&path)
+                    .unwrap()
+                    .file_type()
+                    .is_socket(),
+                "the in-use socket must be kept"
+            );
+        }
     }
 
     #[test]
