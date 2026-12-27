@@ -392,6 +392,7 @@ impl ReplPresenter {
                     };
 
                     // Build vote details like [claude: ✓, gpt: ✗, gemini: !]
+                    // (`?` = no verdict)
                     let vote_details: Vec<String> = round
                         .votes
                         .iter()
@@ -401,6 +402,7 @@ impl ReplPresenter {
                                 quorum_domain::VoteVerdict::Reject => "✗",
                                 quorum_domain::VoteVerdict::Abstain
                                 | quorum_domain::VoteVerdict::ModelError => "!",
+                                quorum_domain::VoteVerdict::NoVerdict => "?",
                             };
                             format!("{}: {}", truncate_model_name(&v.model), icon)
                         })

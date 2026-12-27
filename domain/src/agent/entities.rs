@@ -430,7 +430,8 @@ impl ReviewRound {
         self.approve_count() == cast || self.approve_count() == 0
     }
 
-    /// Generate a visual vote summary (e.g., "[●●○]"; `!` = abstain / error)
+    /// Generate a visual vote summary (e.g., "[●●○]"; `!` = abstain / error,
+    /// `?` = no verdict)
     pub fn vote_summary(&self) -> String {
         let mut summary = String::from("[");
         for vote in &self.votes {
@@ -438,6 +439,7 @@ impl ReviewRound {
                 VoteVerdict::Approve => '●',
                 VoteVerdict::Reject => '○',
                 VoteVerdict::Abstain | VoteVerdict::ModelError => '!',
+                VoteVerdict::NoVerdict => '?',
             });
         }
         summary.push(']');

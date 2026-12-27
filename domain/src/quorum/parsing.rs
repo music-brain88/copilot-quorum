@@ -9,6 +9,7 @@
 //! | Function | Use Case | Keywords |
 //! |----------|----------|----------|
 //! | [`parse_review_response`] | Plan/action review | APPROVE / REJECT |
+//! | [`parse_review_verdict`] | Headless `review` vote | VERDICT: APPROVE / REJECT |
 //! | [`parse_final_review_response`] | Final outcome review | SUCCESS / FAILURE |
 //! | [`parse_vote_score`] | Ensemble plan voting | Numeric score 1-10 |
 //! | [`parse_debate_verdict`] | Debate moderator checkpoint | VERDICT: SETTLED / CONTINUE |
@@ -101,6 +102,99 @@ pub fn parse_review_response(response: &str) -> (bool, String) {
     let is_approved = approved && !rejected;
 
     (is_approved, response.to_string())
+}
+
+/// The verdict a headless `review` reviewer declared on its verdict line.
+///
+/// Unlike [`parse_review_response`] (agent plan/action review, which treats
+/// anything unreadable as a rejection), a headless review must not turn an
+/// unreadable response into a vote: [`ReviewVerdict::NoVerdict`] means the
+/// model answered but did not declare a verdict, and the caller records it
+/// as a vote that is not cast (#340).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewVerdict {
+    /// The response declared `VERDICT: APPROVE`
+    Approve,
+    /// The response declared `VERDICT: REJECT`
+    Reject,
+    /// The response has no verdict line, or its verdict lines disagree
+    NoVerdict,
+}
+
+/// Characters stripped from a line before it is matched as a verdict line:
+/// Markdown emphasis (`*`, `_`) and code spans (`` ` ``), so
+/// `**VERDICT: APPROVE**`, `**Verdict:** APPROVE` and `` `VERDICT: REJECT` ``
+/// are all read.
+const VERDICT_LINE_DECORATION: [char; 3] = ['*', '_', '`'];
+
+/// Read one line as a verdict line, if it is one.
+///
+/// Accepted form, after removing [`VERDICT_LINE_DECORATION`] and trimming:
+/// `VERDICT` + optional spaces + `:` (or the full-width `：`) + optional
+/// spaces + `APPROVE` or `REJECT` + an optional trailing `.`, compared
+/// case-insensitively. Nothing else may be on the line: `VERDICT: APPROVE
+/// or VERDICT: REJECT` (an echo of the instructions) and `VERDICT: APPROVE
+/// with nits` are not verdict lines.
+fn verdict_line(line: &str) -> Option<ReviewVerdict> {
+    let cleaned: String = line
+        .chars()
+        .filter(|c| !VERDICT_LINE_DECORATION.contains(c))
+        .collect();
+    let rest = label_rest(&cleaned, "VERDICT")?;
+    let value = rest
+        .strip_prefix(':')
+        .or_else(|| rest.strip_prefix('：'))?
+        .trim();
+    let value = value.strip_suffix('.').unwrap_or(value).trim_end();
+    if value.eq_ignore_ascii_case("APPROVE") {
+        Some(ReviewVerdict::Approve)
+    } else if value.eq_ignore_ascii_case("REJECT") {
+        Some(ReviewVerdict::Reject)
+    } else {
+        None
+    }
+}
+
+/// Parse a headless `review` response by its verdict line (#340).
+///
+/// The review prompt ([`ReviewPromptTemplate`](crate::prompt::ReviewPromptTemplate))
+/// asks every reviewer to end with exactly one `VERDICT: APPROVE` or
+/// `VERDICT: REJECT` line. Only such lines decide the vote — keywords in the
+/// body (`unsafe`, `reject`, `approve`) are ignored, so a Rust review that
+/// mentions `unsafe` and declares `VERDICT: APPROVE` is an approval.
+///
+/// # Returns
+///
+/// - [`ReviewVerdict::Approve`] / [`ReviewVerdict::Reject`] when every
+///   verdict line in the response declares the same verdict
+/// - [`ReviewVerdict::NoVerdict`] when the response has no verdict line
+///   (e.g. a preamble followed by tool calls written out as text), or has
+///   verdict lines that disagree
+///
+/// # Examples
+///
+/// ```
+/// use quorum_domain::quorum::parsing::{parse_review_verdict, ReviewVerdict};
+///
+/// assert_eq!(
+///     parse_review_verdict("Uses `unsafe` correctly.\n\nVERDICT: APPROVE"),
+///     ReviewVerdict::Approve
+/// );
+/// assert_eq!(
+///     parse_review_verdict("Let me check the repo first."),
+///     ReviewVerdict::NoVerdict
+/// );
+/// ```
+pub fn parse_review_verdict(response: &str) -> ReviewVerdict {
+    let mut declared: Option<ReviewVerdict> = None;
+    for verdict in response.lines().filter_map(verdict_line) {
+        match declared {
+            None => declared = Some(verdict),
+            Some(previous) if previous == verdict => {}
+            Some(_) => return ReviewVerdict::NoVerdict,
+        }
+    }
+    declared.unwrap_or(ReviewVerdict::NoVerdict)
 }
 
 /// Parse a final review response looking for SUCCESS/FAILURE indicators.
@@ -733,6 +827,146 @@ Here is my evaluation:
     fn test_should_not_approve() {
         let (approved, _) = parse_review_response("We SHOULD NOT APPROVE this plan.");
         assert!(!approved);
+    }
+
+    // ==================== parse_review_verdict Tests (#340) ====================
+
+    #[test]
+    fn test_review_verdict_approve_line() {
+        let response = "The change is small and covered by tests.\n\nVERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Approve);
+    }
+
+    #[test]
+    fn test_review_verdict_reject_line() {
+        let response = "src/lib.rs:42 drops the error.\n\nVERDICT: REJECT";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Reject);
+    }
+
+    #[test]
+    fn test_review_verdict_missing_line_is_no_verdict() {
+        assert_eq!(
+            parse_review_verdict("I APPROVE this change. LGTM."),
+            ReviewVerdict::NoVerdict,
+            "body keywords alone must not decide the vote"
+        );
+        assert_eq!(parse_review_verdict(""), ReviewVerdict::NoVerdict);
+    }
+
+    // Issue #340, case 1: a preamble followed by tool calls written out as
+    // text, with no review at all. It must not count as a rejection.
+    #[test]
+    fn test_review_verdict_preamble_and_textual_tool_calls_is_no_verdict() {
+        let response = "Let me quickly check that the docs match the repo state.\n\n\
+            <function_calls>\n\
+            <invoke name=\"view\">\n\
+            <parameter name=\"path\">docs/how-to/review-a-pr.md</parameter>\n\
+            </invoke>\n\
+            <invoke name=\"grep\">\n\
+            <parameter name=\"pattern\">model_error</parameter>\n\
+            </invoke>\n\
+            <invoke name=\"view\">\n\
+            <parameter name=\"path\">domain/src/quorum/vote.rs</parameter>\n\
+            </invoke>\n\
+            </function_calls>";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+    }
+
+    #[test]
+    fn test_review_verdict_unsafe_in_body_with_approve_line_is_approve() {
+        let response = "The new `unsafe` block is sound: the pointer is checked \
+            for null and the lifetime is bounded. Nothing to reject here.\n\n\
+            VERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Approve);
+    }
+
+    #[test]
+    fn test_review_verdict_conflicting_lines_is_no_verdict() {
+        let response =
+            "VERDICT: APPROVE\n\nOn second thought, the migration is lossy.\n\nVERDICT: REJECT";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+    }
+
+    #[test]
+    fn test_review_verdict_repeated_same_line_is_that_verdict() {
+        let response = "VERDICT: REJECT\n\nsrc/a.rs:1 panics on empty input.\n\nVERDICT: REJECT";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Reject);
+    }
+
+    // Accepted variations: case, surrounding whitespace, space before the
+    // colon, a full-width colon, a trailing period, and Markdown emphasis /
+    // code spans around the label or the value.
+    #[test]
+    fn test_review_verdict_accepted_line_forms() {
+        for line in [
+            "VERDICT: APPROVE",
+            "verdict: approve",
+            "Verdict: Approve",
+            "   VERDICT:APPROVE   ",
+            "\tVERDICT :  APPROVE",
+            "VERDICT：APPROVE",
+            "VERDICT: APPROVE.",
+            "**VERDICT: APPROVE**",
+            "**VERDICT:** APPROVE",
+            "VERDICT: **APPROVE**",
+            "__VERDICT: APPROVE__",
+            "*VERDICT: APPROVE*",
+            "`VERDICT: APPROVE`",
+        ] {
+            assert_eq!(
+                parse_review_verdict(&format!("Looks fine.\n\n{line}")),
+                ReviewVerdict::Approve,
+                "line {line:?} should be read as an approval"
+            );
+        }
+        assert_eq!(
+            parse_review_verdict("**Verdict:** reject"),
+            ReviewVerdict::Reject
+        );
+    }
+
+    // Lines that are not exactly a verdict line are ignored, so a response
+    // made only of them has no verdict.
+    #[test]
+    fn test_review_verdict_rejected_line_forms() {
+        for line in [
+            // Echo of the instructions: two verdicts on one line
+            "VERDICT: APPROVE or VERDICT: REJECT",
+            "VERDICT: APPROVE with minor nits",
+            "VERDICT: LGTM",
+            "VERDICT:",
+            "VERDICTS: APPROVE",
+            // Mid-sentence, not at the start of the line
+            "My VERDICT: APPROVE",
+            "I will end with VERDICT: APPROVE",
+            // Markdown structure other than emphasis is not stripped
+            "- VERDICT: APPROVE",
+            "## VERDICT: APPROVE",
+            "> VERDICT: APPROVE",
+        ] {
+            assert_eq!(
+                parse_review_verdict(line),
+                ReviewVerdict::NoVerdict,
+                "line {line:?} must not be read as a verdict"
+            );
+        }
+    }
+
+    #[test]
+    fn test_review_verdict_ignores_malformed_line_next_to_valid_one() {
+        let response =
+            "VERDICT: APPROVE or VERDICT: REJECT, as asked.\n\nAll good.\n\nVERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Approve);
+    }
+
+    #[test]
+    fn test_review_verdict_handles_non_ascii_text() {
+        let response = "差分は小さく、テストもある。\n\n**判定**\nVERDICT: REJECT";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Reject);
+        assert_eq!(
+            parse_review_verdict("確認するね。"),
+            ReviewVerdict::NoVerdict
+        );
     }
 
     // ==================== parse_final_review_response Tests ====================

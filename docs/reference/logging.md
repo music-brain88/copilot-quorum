@@ -178,7 +178,8 @@ moderator が投票を統合した `synthesis` と、定足数を満たしたか
 
 定足数（`review.quorum`、既定は `models.review` の過半数）に満たない `pr_review` は、
 `quorum_met` が `false`、`approved` が `false` になり、moderator に問い合わせないので
-`synthesis` を持たない。`votes` には応答を得られなかったモデルの `model_error` 票も残る:
+`synthesis` を持たない。`votes` には、応答を得られなかったモデルの `model_error` 票と、
+判定行（`VERDICT: APPROVE` / `VERDICT: REJECT`）の無い応答の `no_verdict` 票（#340）も残る:
 
 ```json
 {"type":"quorum_result","timestamp":"2026-12-27T10:30:00.123Z",
@@ -187,7 +188,8 @@ moderator が投票を統合した `synthesis` と、定足数を満たしたか
  "approved":false,"rule":"majority",
  "votes":[
    {"model":"claude-sonnet-4.5","verdict":"approve","reasoning":"...","confidence":null},
-   {"model":"unavailable-model","verdict":"model_error","reasoning":"...","confidence":null}
+   {"model":"unavailable-model","verdict":"model_error","reasoning":"...","confidence":null},
+   {"model":"claude-sonnet-5.5","verdict":"no_verdict","reasoning":"Let me quickly check ...","confidence":null}
  ],
  "quorum_met":false}
 ```
@@ -217,7 +219,7 @@ moderator が投票を統合した `synthesis` と、定足数を満たしたか
 | `target` | object? | topic 依存の対象識別（action_review: `task_id`, `tool`。pr_review: `pr`, `title`。debate では省略）。なければ省略 |
 | `approved` | bool | 投票の集計結果。`quorum_met` が `false` のときは常に `false` |
 | `rule` | string | 集計ルール（現在は `majority` 固定） |
-| `votes[].verdict` | string | `approve` / `reject` / `abstain` / `model_error` |
+| `votes[].verdict` | string | `approve` / `reject` / `abstain` / `model_error` / `no_verdict`（pr_review のみ、additive、#340） |
 | `feedback` | string? | 否決時の rejection feedback 集約。承認時は省略 |
 | `synthesis` | object? | moderator による統合レビュー（pr_review / debate のみ。`moderator`, `conclusion`, `key_points`, `consensus`, `disagreements`）。`quorum_met` が `false` の pr_review では省略 |
 | `quorum_met` | bool? | 設定した `models.review` から定足数（`review.quorum`）以上の cast 票が投じられたか（pr_review のみ、#339）。他の topic では省略 |
@@ -228,8 +230,14 @@ moderator が投票を統合した `synthesis` と、定足数を満たしたか
 JSONL の監査ログと stdout の最終契約とで `target` の有無が異なるのは意図的な実装判断。
 
 **verdict のセマンティクス**: 分母に入るのは cast された票（`approve` + `reject`）のみ。
-`abstain` / `model_error` は可視化のために記録されるが集計には影響しない
-（モデル不達が否決に化けない）。plan / action / final review では、全票が非 cast の場合は
+`abstain` / `model_error` / `no_verdict` は可視化のために記録されるが集計には影響しない
+（モデル不達や判定行の無い応答が否決に化けない）。`no_verdict` は pr_review だけが出す。
+pr_review の票は応答の判定行（`VERDICT: APPROVE` / `VERDICT: REJECT`）だけから読み、
+判定行が無い応答と判定行が食い違う応答は `no_verdict` になり、`reasoning` に応答の全文が残る。
+plan / action / final review の票の読み方は変えていない（plan / action review は判定行を使わず、
+判定できない応答を `reject` にする）。
+cast 票を数える利用者は `approve` と `reject` だけを数える（除外する値を並べて数えると、
+値が足されたときに非 cast の票を数えてしまう）。plan / action / final review では、全票が非 cast の場合は
 レビュー自体がエラー（`QuorumFailed`）になる。pr_review では、cast 票の数を設定した
 `models.review` のモデル数に対する定足数と比べ、満たさなければ `quorum_met: false` の
 レコードを出す（全票が非 cast の場合も同じ。#339）。

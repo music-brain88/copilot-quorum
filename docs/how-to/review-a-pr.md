@@ -38,14 +38,25 @@ copilot-quorum review --pr "$PR_NUMBER" --output json > review.json
 | `1` | 合議否認（定足数を満たし、approve が cast 票の過半数に届かない） |
 | `2` | 実行エラー（diff 取得失敗、定足数に満たない合議など） |
 
+**票の判定（#340）**: `review` は各審査モデルに、応答の最後に `VERDICT: APPROVE` か
+`VERDICT: REJECT` の 1 行（判定行）を書くよう指示し、この判定行だけから票を読みます。本文の語
+（`unsafe` や `reject` など）は票に影響しません。判定行の大文字と小文字の違い、行の前後の空白、
+コロンの前後の空白、全角のコロン（`：`）、末尾の `.`、Markdown の強調の記号（`*` と `_`）と
+コードの記号（`` ` ``）は許容します。行頭の `-`・`#`・`>` は許容しません。判定行が無い応答と、
+判定行が食い違う応答は、票を投じていない応答として `no_verdict` の票になります。`no_verdict` の票は
+承認にも否認にも数えず、`reasoning` に応答の全文を残します。Agent の計画審査と行動審査は
+この判定を使わず、判定できない応答を否認として扱います。
+
 **定足数（#339）**: `review` は、設定した審査モデル（`models.review`）から定足数以上の
 票（`approve` か `reject`）が投じられたときにだけ、合否を出します。既定（`review.quorum = "majority"`）の
 定足数は `models.review` の過半数で、3 モデルなら 2 票、2 モデルなら 2 票、1 モデルなら 1 票です。
 `models.review` に同じモデルを重複して書いた場合、そのモデルは 1 回だけ問い合わせ、1 モデルとして数えます。
-応答を得られなかったモデルの票（`model_error`）と `abstain` の票は数えません。定足数に満たない
+応答を得られなかったモデルの票（`model_error`）、判定行の無い応答の票（`no_verdict`）、`abstain` の票は
+数えません。定足数に満たない
 合議は承認とも否認とも扱わず、終了コードは `2` になります。このとき `--output json` は
 `"quorum_met": false` と `"approved": false` を持ち、`votes` に全モデルの票を残します（応答を得られなかった
-モデルと、審査の途中で異常終了したモデルの票は `model_error` になります）。呼び出し側は、どのモデルの票が
+モデルと、審査の途中で異常終了したモデルの票は `model_error`、応答に判定行が無かったモデルの票は
+`no_verdict` になります）。呼び出し側は、どのモデルの票が
 欠けたかを読めます。統合役（`models.moderator`）には問い合わせないため、
 `synthesis` は出力されません（`--output synthesis` の stdout は空になり、理由は stderr に出ます）。
 全モデルが票を投じたときだけ合否を出したい場合は `review.quorum = "all"` を設定します
@@ -80,6 +91,11 @@ CI の合否は終了コードで判定し、`synthesis.conclusion` は人間向
   "timestamp": "2026-07-04T..."
 }
 ```
+
+`votes[].verdict` は `approve`・`reject`・`abstain`・`model_error`・`no_verdict` のいずれかです。
+`--output json` を読んで投じられた票を数える場合は、`approve` と `reject` だけを数えてください。
+「`model_error` 以外を数える」のように除外する値を並べる数え方は、`no_verdict`（#340 で追加）のように
+値が増えたときに、票を投じていない応答を票として数えてしまいます。
 
 ---
 
