@@ -127,6 +127,17 @@ pub enum ReviewVerdict {
 /// are all read.
 const VERDICT_LINE_DECORATION: [char; 3] = ['*', '_', '`'];
 
+/// Whether `line` opens a Markdown bullet with `*` (`* VERDICT: APPROVE`):
+/// a `*` followed by whitespace is a list marker, not emphasis. Checked
+/// before [`VERDICT_LINE_DECORATION`] is stripped, so a `*` bullet is not a
+/// verdict line, just like a `-` or `+` bullet (whose markers are never
+/// stripped).
+fn starts_with_star_bullet(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix('*')
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
 /// Read one line as a verdict line, if it is one.
 ///
 /// Accepted form, after removing [`VERDICT_LINE_DECORATION`] and trimming:
@@ -134,8 +145,12 @@ const VERDICT_LINE_DECORATION: [char; 3] = ['*', '_', '`'];
 /// spaces + `APPROVE` or `REJECT` + an optional trailing `.`, compared
 /// case-insensitively. Nothing else may be on the line: `VERDICT: APPROVE
 /// or VERDICT: REJECT` (an echo of the instructions) and `VERDICT: APPROVE
-/// with nits` are not verdict lines.
+/// with nits` are not verdict lines. Neither is a Markdown bullet, heading
+/// or quote (`* VERDICT: APPROVE`, `- …`, `+ …`, `1. …`, `## …`, `> …`).
 fn verdict_line(line: &str) -> Option<ReviewVerdict> {
+    if starts_with_star_bullet(line) {
+        return None;
+    }
     let cleaned: String = line
         .chars()
         .filter(|c| !VERDICT_LINE_DECORATION.contains(c))
@@ -939,8 +954,16 @@ Here is my evaluation:
             // Mid-sentence, not at the start of the line
             "My VERDICT: APPROVE",
             "I will end with VERDICT: APPROVE",
-            // Markdown structure other than emphasis is not stripped
+            // Markdown structure other than emphasis is not stripped:
+            // bullets (`-`, `*`, `+`, numbered), headings and quotes
             "- VERDICT: APPROVE",
+            "* VERDICT: APPROVE",
+            "  * VERDICT: APPROVE",
+            "*\tVERDICT: APPROVE",
+            "* **VERDICT: APPROVE**",
+            "+ VERDICT: APPROVE",
+            "1. VERDICT: APPROVE",
+            "1) VERDICT: APPROVE",
             "## VERDICT: APPROVE",
             "> VERDICT: APPROVE",
         ] {
@@ -950,6 +973,41 @@ Here is my evaluation:
                 "line {line:?} must not be read as a verdict"
             );
         }
+    }
+
+    // PR #351 review: a `*` bullet must not be read as a verdict line, even
+    // though `*` is stripped as emphasis elsewhere on the line.
+    #[test]
+    fn test_review_verdict_star_bullet_alone_is_no_verdict() {
+        let response = "Summary of findings:\n\n* VERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+    }
+
+    // A `*` bullet that quotes a verdict is ignored, so the real verdict line
+    // after it decides (it used to conflict with the bullet and drop the
+    // rejection as no verdict).
+    #[test]
+    fn test_review_verdict_star_bullet_then_real_line_uses_real_line() {
+        let response = "Options I considered:\n\n* VERDICT: APPROVE\n\n\
+            The migration is lossy, so:\n\nVERDICT: REJECT";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Reject);
+    }
+
+    // Emphasis with `*` directly against the label is still read.
+    #[test]
+    fn test_review_verdict_star_emphasis_still_read() {
+        assert_eq!(
+            parse_review_verdict("Looks fine.\n\n*VERDICT: APPROVE*"),
+            ReviewVerdict::Approve
+        );
+        assert_eq!(
+            parse_review_verdict("Looks fine.\n\n**VERDICT: APPROVE**"),
+            ReviewVerdict::Approve
+        );
+        assert_eq!(
+            parse_review_verdict("Looks fine.\n\n**Verdict:** APPROVE"),
+            ReviewVerdict::Approve
+        );
     }
 
     #[test]
