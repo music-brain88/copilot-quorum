@@ -33,7 +33,7 @@ Lua からの変更は runtime でエージェントに伝播します。
 
 ## Configuration Keys / 設定キー一覧
 
-`quorum.config.set(key, value)` / `quorum.config.get(key)` で読み書きできる全 34 キー。
+`quorum.config.set(key, value)` / `quorum.config.get(key)` で読み書きできる全 35 キー。
 すべて runtime で変更可能です。
 
 ### `agent.*` — エージェント動作
@@ -157,6 +157,24 @@ working/blocked/idle を上位コックピット（herdr 等）へ自己申告�
 `HERDR_ENV` / `HERDR_PANE_ID` / `HERDR_SOCKET_PATH` が揃っていなければ完全 no-op
 （スレッドもソケットも作られない）。詳細は
 [architecture.md の Supervisor Reporting](architecture.md#supervisor-reporting-309) を参照。
+
+### `review.*` — headless `review` の定足数（#339）
+
+| キー | 型 | 説明 | デフォルト |
+|------|-----|------|-----------|
+| `review.quorum` | String | `"majority"`（`models.review` の過半数が票を投じる）, `"all"`（`models.review` の全モデルが票を投じる） | `"majority"` |
+
+定足数は、`copilot-quorum review` の合議が成立するのに要る、投じられた票（`approve` か
+`reject`）の数である。分母は設定した `models.review` のモデル数で、`model_error` と
+`abstain` の票は投じられた票に数えない。`"majority"` の必要票数は、3 モデルなら 2 票、
+2 モデルなら 2 票、1 モデルなら 1 票である。定足数に満たない合議は承認とも否認とも扱わず、
+`review` は終了コード `2` を返す（[How to: PR をレビューする](../how-to/review-a-pr.md)）。
+この設定は `review` サブコマンドだけに効き、Agent の計画審査と行動審査の合否の決め方は変えない。
+
+```lua
+-- 3 モデルの全部が票を投じたときだけ合否を出す
+quorum.config.set("review.quorum", "all")
+```
 
 ---
 
@@ -350,4 +368,4 @@ quorum.tui.content.slots()
 - [How to Write Lua Plugins](../how-to/write-lua-plugins.md) - プラグイン作成手順
 - [Tutorial: Customizing with Lua](../tutorials/customizing-with-lua.md) - 入門チュートリアル
 
-<!-- LLM Context: 設定は Lua (init.lua + plugins/*.lua) のみ。TOML (quorum.toml) 基盤は撤去済み。Boot: Rust defaults → init.lua → plugins → CLI flags。全34キー runtime 変更可能: agent.*(5), debate.*(4), models.*(6), execution.*(2), output.*(2), repl.*(2), context_budget.*(3), tui.input.*(7), tui.layout.*(2), supervisor.*(1)。QuorumConfig(application/src/config/quorum_config.rs) が SessionMode/ModelConfig/AgentPolicy/ExecutionParams に加え DebateConfig を保持(agent.strategy の quorum⇔debate 往復でも debate.* を保持するため、#325)。AgentController と LuaScriptingEngine が Arc<Mutex<QuorumConfig>> を共有し runtime 伝播。Lua API: quorum.config/{get,set,keys}+metatable proxy, quorum.providers.{set_default,route,bedrock,anthropic,openai}, quorum.tools.register, quorum.keymap.set, quorum.command.register, quorum.on, quorum.tui.{routes,layout,content}。 -->
+<!-- LLM Context: 設定は Lua (init.lua + plugins/*.lua) のみ。TOML (quorum.toml) 基盤は撤去済み。Boot: Rust defaults → init.lua → plugins → CLI flags。全35キー runtime 変更可能: agent.*(5), debate.*(4), models.*(6), execution.*(2), output.*(2), repl.*(2), context_budget.*(3), tui.input.*(7), tui.layout.*(2), supervisor.*(1), review.*(1)。QuorumConfig(application/src/config/quorum_config.rs) が SessionMode/ModelConfig/AgentPolicy/ExecutionParams に加え DebateConfig を保持(agent.strategy の quorum⇔debate 往復でも debate.* を保持するため、#325)。AgentController と LuaScriptingEngine が Arc<Mutex<QuorumConfig>> を共有し runtime 伝播。Lua API: quorum.config/{get,set,keys}+metatable proxy, quorum.providers.{set_default,route,bedrock,anthropic,openai}, quorum.tools.register, quorum.keymap.set, quorum.command.register, quorum.on, quorum.tui.{routes,layout,content}。 -->

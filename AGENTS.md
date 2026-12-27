@@ -136,6 +136,7 @@ User config via `~/.config/copilot-quorum/init.lua`, loaded at startup. Feature-
 - `repl.*` — show_progress, history_file
 - `context_budget.*` — max_entry_bytes, max_total_bytes, recent_full_count
 - `supervisor.*` — reporter (`auto`/`none` — #309)
+- `review.*` — quorum (`majority`/`all` — headless `review` の定足数。`models.review` のうち票を投じる必要があるモデルの数で、満たさなければ終了コード 2 と `quorum_met: false` — #339)
 
 **Key Components**:
 - `domain/scripting/`: ScriptEventType (12 events), ScriptEventData, ScriptValue

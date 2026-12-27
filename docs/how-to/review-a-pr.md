@@ -34,9 +34,25 @@ copilot-quorum review --pr "$PR_NUMBER" --output json > review.json
 
 | Exit code | 意味 |
 |-----------|------|
-| `0` | 合議承認（過半数の cast 票が approve） |
-| `1` | 合議否認 |
-| `2` | 実行エラー（diff 取得失敗、全モデル不達など） |
+| `0` | 合議承認（定足数を満たし、過半数の cast 票が approve） |
+| `1` | 合議否認（定足数を満たし、approve が cast 票の過半数に届かない） |
+| `2` | 実行エラー（diff 取得失敗、定足数に満たない合議など） |
+
+**定足数（#339）**: `review` は、設定した審査モデル（`models.review`）のうち定足数の数だけが
+票（`approve` か `reject`）を投じたときにだけ、合否を出します。既定（`review.quorum = "majority"`）の
+定足数は `models.review` の過半数で、3 モデルなら 2 票、2 モデルなら 2 票、1 モデルなら 1 票です。
+応答を得られなかったモデルの票（`model_error`）と `abstain` の票は数えません。定足数に満たない
+合議は承認とも否認とも扱わず、終了コードは `2` になります。このとき `--output json` は
+`"quorum_met": false` と `"approved": false` を持ち、`votes` に全モデルの票を残すので、
+呼び出し側はどのモデルの票が欠けたかを読めます。統合役（`models.moderator`）には問い合わせないため、
+`synthesis` は出力されません（`--output synthesis` の stdout は空になり、理由は stderr に出ます）。
+全モデルが票を投じたときだけ合否を出したい場合は `review.quorum = "all"` を設定します
+（[Configuration Reference](../reference/configuration.md) の `review.*`）。
+
+**終了コードと統合役の結論は食い違うことがあります**: 合否（終了コードと `approved`）は票だけで
+決まり、統合役の結論（`synthesis.conclusion`）は合否に関与しません。たとえば否認票の指摘が誤りだと
+統合役が判断した場合、終了コードが `1`（否認）のまま、`synthesis.conclusion` が承認を勧めることがあります。
+CI の合否は終了コードで判定し、`synthesis.conclusion` は人間向けのコメントとして扱ってください。
 
 ```yaml
 # 例: GitHub Actions での使用イメージ
@@ -58,6 +74,7 @@ copilot-quorum review --pr "$PR_NUMBER" --output json > review.json
     {"model": "claude-opus-5.5", "verdict": "approve", "reasoning": "...", "confidence": null}
   ],
   "synthesis": {"moderator": "...", "conclusion": "...", "key_points": [], "consensus": [], "disagreements": []},
+  "quorum_met": true,
   "timestamp": "2026-07-04T..."
 }
 ```

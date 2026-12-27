@@ -1500,11 +1500,13 @@ impl SpawnContext {
         material: &str,
         progress: &dyn AgentProgressNotifier,
     ) -> Option<InteractionResult> {
-        let input = RunReviewInput::new(material, self.config.models().clone());
+        let input = RunReviewInput::new(material, self.config.models().clone())
+            .with_quorum(self.config.review_quorum());
 
         match self.review_use_case.execute(input, progress).await {
             Ok(output) => Some(InteractionResult::ReviewResult {
                 approved: output.approved,
+                quorum_met: output.quorum_met,
                 votes: output.votes,
                 synthesis: output.synthesis,
             }),
