@@ -107,6 +107,10 @@ pub async fn run(
             synthesis,
         }) => {
             if !quorum_met {
+                // `RunReviewUseCase` leaves exactly one vote per distinct
+                // configured review model (a failed or crashed model becomes
+                // `model_error`), so `votes.len()` is the configured model
+                // count, not just the number of models that answered.
                 let cast = votes.iter().filter(|v| v.is_cast()).count();
                 eprintln!(
                     "Review quorum not met: {} of {} review models cast a vote \
@@ -320,5 +324,141 @@ mod tests {
         assert_eq!(votes[1]["model"], "unavailable-model");
         assert_eq!(votes[1]["verdict"], "model_error");
         assert!(record.get("synthesis").is_none());
+    }
+
+    // ---- `review::run` end to end (#339) ----
+    //
+    // These drive the real headless path — `TuiApp` → Review interaction →
+    // `RunReviewUseCase` → exit code — with a scripted gateway, so the exit
+    // code is checked where the CLI actually picks it, not just via
+    // `exit_code`.
+
+    use async_trait::async_trait;
+    use quorum_application::ports::llm_gateway::{GatewayError, LlmSession};
+    use quorum_application::{
+        ConfigAccessorPort, ConfigValue, NoConversationLogger, NoScriptingEngine,
+    };
+    use quorum_domain::Model;
+    use quorum_infrastructure::{JsonSchemaToolConverter, LocalContextLoader, LocalToolExecutor};
+
+    const UNAVAILABLE: &str = "unavailable-model-339";
+
+    struct ApproveSession {
+        model: Model,
+    }
+
+    #[async_trait]
+    impl LlmSession for ApproveSession {
+        fn model(&self) -> &Model {
+            &self.model
+        }
+
+        async fn send(&self, _content: &str) -> Result<String, GatewayError> {
+            Ok("APPROVE. Looks safe.".to_string())
+        }
+    }
+
+    /// Every model approves (and the moderator echoes an approval), except
+    /// `UNAVAILABLE`, whose session creation fails like an unknown model.
+    struct ScriptedGateway;
+
+    #[async_trait]
+    impl LlmGateway for ScriptedGateway {
+        async fn create_session(&self, model: &Model) -> Result<Box<dyn LlmSession>, GatewayError> {
+            if model.to_string() == UNAVAILABLE {
+                return Err(GatewayError::Other(format!("model unavailable: {}", model)));
+            }
+            Ok(Box::new(ApproveSession {
+                model: model.clone(),
+            }))
+        }
+
+        async fn create_session_with_system_prompt(
+            &self,
+            model: &Model,
+            _system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.create_session(model).await
+        }
+
+        async fn available_models(&self) -> Result<Vec<Model>, GatewayError> {
+            Ok(vec![Model::default()])
+        }
+    }
+
+    async fn run_review_exit_code(review_models: &[&str], quorum: &str, test_name: &str) -> i32 {
+        let diff_path = std::env::temp_dir().join(format!(
+            "copilot-quorum-review-{}-{}.diff",
+            std::process::id(),
+            test_name
+        ));
+        std::fs::write(
+            &diff_path,
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1,2 @@\n+// doc\n fn a() {}\n",
+        )
+        .unwrap();
+
+        let mut config = QuorumConfig::default();
+        config
+            .config_set(
+                "models.review",
+                ConfigValue::StringList(review_models.iter().map(|m| m.to_string()).collect()),
+            )
+            .unwrap();
+        config
+            .config_set("review.quorum", ConfigValue::String(quorum.to_string()))
+            .unwrap();
+
+        let args = ReviewArgs {
+            pr: None,
+            diff: Some(diff_path.clone()),
+            focus: None,
+            output: ReviewOutputFormat::Json,
+        };
+        let exit = run(
+            args,
+            Arc::new(ScriptedGateway),
+            Arc::new(LocalToolExecutor::new()),
+            Arc::new(JsonSchemaToolConverter),
+            Arc::new(LocalContextLoader::new()),
+            Arc::new(Mutex::new(config)),
+            Arc::new(NoConversationLogger),
+            Arc::new(NoScriptingEngine),
+            None,
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_file(&diff_path);
+        exit
+    }
+
+    #[tokio::test]
+    async fn run_exits_0_when_quorum_met_and_approved() {
+        let exit = run_review_exit_code(
+            &["claude-sonnet-4.5", "gpt-5.3-codex", UNAVAILABLE],
+            "majority",
+            "met",
+        )
+        .await;
+        assert_eq!(exit, EXIT_APPROVED);
+    }
+
+    #[tokio::test]
+    async fn run_exits_2_when_quorum_not_met() {
+        // 2 configured models, 1 cast vote (an approve) → below the floor.
+        let exit =
+            run_review_exit_code(&["claude-sonnet-4.5", UNAVAILABLE], "majority", "not-met").await;
+        assert_eq!(exit, EXIT_ERROR);
+    }
+
+    #[tokio::test]
+    async fn run_exits_2_when_quorum_all_not_met() {
+        let exit = run_review_exit_code(
+            &["claude-sonnet-4.5", "gpt-5.3-codex", UNAVAILABLE],
+            "all",
+            "all-not-met",
+        )
+        .await;
+        assert_eq!(exit, EXIT_ERROR);
     }
 }

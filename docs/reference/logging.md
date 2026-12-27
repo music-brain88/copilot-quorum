@@ -220,7 +220,7 @@ moderator が投票を統合した `synthesis` と、定足数を満たしたか
 | `votes[].verdict` | string | `approve` / `reject` / `abstain` / `model_error` |
 | `feedback` | string? | 否決時の rejection feedback 集約。承認時は省略 |
 | `synthesis` | object? | moderator による統合レビュー（pr_review / debate のみ。`moderator`, `conclusion`, `key_points`, `consensus`, `disagreements`）。`quorum_met` が `false` の pr_review では省略 |
-| `quorum_met` | bool? | 設定した `models.review` のうち定足数（`review.quorum`）の数だけが cast 票を投じたか（pr_review のみ、#339）。他の topic では省略 |
+| `quorum_met` | bool? | 設定した `models.review` から定足数（`review.quorum`）以上の cast 票が投じられたか（pr_review のみ、#339）。他の topic では省略 |
 
 **注**: `pr_review` を JSONL に発行する `RunReviewUseCase` は `target` を持たずに publish する
 （review 対象の PR 番号/タイトルは呼び出し元の CLI 層のみが知っている一時情報のため）。

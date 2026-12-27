@@ -486,6 +486,10 @@ fn review_status(approved: bool, quorum_met: bool) -> &'static str {
 
 /// One-line body of a Review result: the moderator's conclusion, or — when
 /// the quorum was not met and no synthesis exists — how many votes were cast.
+///
+/// `votes` holds one vote per distinct configured review model (models that
+/// failed or crashed are recorded as `model_error`), so `votes.len()` is the
+/// configured model count.
 fn review_summary(votes: &[Vote], synthesis: Option<&SynthesisResult>) -> String {
     match synthesis {
         Some(s) => s.conclusion.clone(),

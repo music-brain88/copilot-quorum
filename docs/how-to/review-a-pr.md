@@ -38,13 +38,15 @@ copilot-quorum review --pr "$PR_NUMBER" --output json > review.json
 | `1` | 合議否認（定足数を満たし、approve が cast 票の過半数に届かない） |
 | `2` | 実行エラー（diff 取得失敗、定足数に満たない合議など） |
 
-**定足数（#339）**: `review` は、設定した審査モデル（`models.review`）のうち定足数の数だけが
-票（`approve` か `reject`）を投じたときにだけ、合否を出します。既定（`review.quorum = "majority"`）の
+**定足数（#339）**: `review` は、設定した審査モデル（`models.review`）から定足数以上の
+票（`approve` か `reject`）が投じられたときにだけ、合否を出します。既定（`review.quorum = "majority"`）の
 定足数は `models.review` の過半数で、3 モデルなら 2 票、2 モデルなら 2 票、1 モデルなら 1 票です。
+`models.review` に同じモデルを重複して書いた場合、そのモデルは 1 回だけ問い合わせ、1 モデルとして数えます。
 応答を得られなかったモデルの票（`model_error`）と `abstain` の票は数えません。定足数に満たない
 合議は承認とも否認とも扱わず、終了コードは `2` になります。このとき `--output json` は
-`"quorum_met": false` と `"approved": false` を持ち、`votes` に全モデルの票を残すので、
-呼び出し側はどのモデルの票が欠けたかを読めます。統合役（`models.moderator`）には問い合わせないため、
+`"quorum_met": false` と `"approved": false` を持ち、`votes` に全モデルの票を残します（応答を得られなかった
+モデルと、審査の途中で異常終了したモデルの票は `model_error` になります）。呼び出し側は、どのモデルの票が
+欠けたかを読めます。統合役（`models.moderator`）には問い合わせないため、
 `synthesis` は出力されません（`--output synthesis` の stdout は空になり、理由は stderr に出ます）。
 全モデルが票を投じたときだけ合否を出したい場合は `review.quorum = "all"` を設定します
 （[Configuration Reference](../reference/configuration.md) の `review.*`）。

@@ -158,6 +158,17 @@ impl EventPublisher for ScriptEventPublisher {
                     .with_field("task_id", opt_string(task_id))
                     .with_field("tool", opt_string(tool))
                     .with_field("feedback", opt_string(payload.feedback))
+                    // pr_review only (#339): lets a plugin tell a review that
+                    // fell short of its quorum floor (approved = false,
+                    // quorum_met = false) from a real rejection. Nil for
+                    // topics that have no quorum floor.
+                    .with_field(
+                        "quorum_met",
+                        payload
+                            .quorum_met
+                            .map(ScriptValue::Boolean)
+                            .unwrap_or(ScriptValue::Nil),
+                    )
                     .with_field("votes_json", ScriptValue::String(votes_json));
                 if let Err(e) = self.engine.emit_event(ScriptEventType::QuorumResult, data) {
                     warn!("QuorumResult script event failed: {}", e);
@@ -380,6 +391,77 @@ mod tests {
         assert_eq!(data.fields().get("task_id"), Some(&ScriptValue::Nil));
         assert_eq!(data.fields().get("tool"), Some(&ScriptValue::Nil));
         assert_eq!(data.fields().get("feedback"), Some(&ScriptValue::Nil));
+        // No quorum floor outside pr_review (#339)
+        assert_eq!(data.fields().get("quorum_met"), Some(&ScriptValue::Nil));
+    }
+
+    // #339: a pr_review where only 1 of 3 configured models cast a vote —
+    // and that vote approves — must reach Lua as `quorum_met = false`, so a
+    // plugin can tell it apart from a rejection (both have approved = false).
+    #[test]
+    fn test_script_publisher_emits_quorum_met_false_for_pr_review_below_floor() {
+        let engine = Arc::new(RecordingScriptEngine {
+            events: Mutex::new(Vec::new()),
+            available: true,
+        });
+        let publisher = ScriptEventPublisher::new(engine.clone());
+
+        let result = VoteResult::from_votes(vec![
+            Vote::approve("model-a", "OK"),
+            Vote::model_error("model-b", "unavailable"),
+            Vote::model_error("model-c", "unavailable"),
+        ]);
+        let payload =
+            QuorumResultPayload::new(QuorumTopic::PrReview, None, &result).with_quorum_met(false);
+        publisher.publish(AppEvent::QuorumResult(Box::new(payload)));
+
+        let events = engine.events.lock().unwrap();
+        let (_, data) = &events[0];
+        assert_eq!(
+            data.fields().get("topic"),
+            Some(&ScriptValue::String("pr_review".into()))
+        );
+        assert_eq!(
+            data.fields().get("approved"),
+            Some(&ScriptValue::Boolean(false))
+        );
+        assert_eq!(
+            data.fields().get("approve_count"),
+            Some(&ScriptValue::Integer(1))
+        );
+        assert_eq!(
+            data.fields().get("quorum_met"),
+            Some(&ScriptValue::Boolean(false))
+        );
+    }
+
+    #[test]
+    fn test_script_publisher_emits_quorum_met_true_for_pr_review_with_quorum() {
+        let engine = Arc::new(RecordingScriptEngine {
+            events: Mutex::new(Vec::new()),
+            available: true,
+        });
+        let publisher = ScriptEventPublisher::new(engine.clone());
+
+        let result = VoteResult::from_votes(vec![
+            Vote::reject("model-a", "Missing tests"),
+            Vote::reject("model-b", "Risky"),
+            Vote::model_error("model-c", "unavailable"),
+        ]);
+        let payload =
+            QuorumResultPayload::new(QuorumTopic::PrReview, None, &result).with_quorum_met(true);
+        publisher.publish(AppEvent::QuorumResult(Box::new(payload)));
+
+        let events = engine.events.lock().unwrap();
+        let (_, data) = &events[0];
+        assert_eq!(
+            data.fields().get("approved"),
+            Some(&ScriptValue::Boolean(false))
+        );
+        assert_eq!(
+            data.fields().get("quorum_met"),
+            Some(&ScriptValue::Boolean(true))
+        );
     }
 
     #[test]

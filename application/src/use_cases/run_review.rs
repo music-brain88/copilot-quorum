@@ -18,7 +18,8 @@ use crate::ports::agent_progress::AgentProgressNotifier;
 use crate::ports::event_publisher::{AppEvent, EventPublisher, NoEventPublisher};
 use crate::ports::llm_gateway::{GatewayError, LlmGateway};
 use quorum_domain::quorum::{QuorumResultPayload, QuorumTopic, ReviewQuorum, Vote, VoteResult};
-use quorum_domain::{ModelConfig, ReviewPromptTemplate, SynthesisResult};
+use quorum_domain::{Model, ModelConfig, ReviewPromptTemplate, SynthesisResult};
+use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::task::JoinSet;
@@ -111,9 +112,24 @@ impl RunReviewUseCase {
         input: RunReviewInput,
         progress: &dyn AgentProgressNotifier,
     ) -> Result<RunReviewOutput, RunReviewError> {
-        let models = &input.models.review;
+        // A model listed twice in `models.review` is one reviewer, not two:
+        // query it once and count it once toward the quorum floor (#339),
+        // so `[a, a, b]` cannot reach a decision on `a`'s votes alone.
+        let mut models: Vec<Model> = Vec::with_capacity(input.models.review.len());
+        for model in &input.models.review {
+            if !models.contains(model) {
+                models.push(model.clone());
+            }
+        }
         if models.is_empty() {
             return Err(RunReviewError::NoModels);
+        }
+        if models.len() < input.models.review.len() {
+            warn!(
+                "models.review lists duplicate models; each distinct model is queried and counted once ({} of {})",
+                models.len(),
+                input.models.review.len()
+            );
         }
 
         progress.on_quorum_start("pr_review", models.len());
@@ -121,15 +137,20 @@ impl RunReviewUseCase {
         let prompt = ReviewPromptTemplate::review_prompt(&input.material);
 
         let mut join_set = JoinSet::new();
-        for model in models {
+        // Task id -> model, so a task that dies (panic) still leaves a
+        // `model_error` vote for its model: `votes` then always holds exactly
+        // one vote per distinct configured model (#339).
+        let mut task_models: HashMap<tokio::task::Id, Model> = HashMap::new();
+        for model in &models {
             let gateway = Arc::clone(&self.gateway);
-            let model = model.clone();
+            let task_model = model.clone();
             let prompt = prompt.clone();
 
-            join_set.spawn(async move {
-                let result = query_model_for_review(gateway.as_ref(), &model, &prompt).await;
-                (model, result)
+            let handle = join_set.spawn(async move {
+                let result = query_model_for_review(gateway.as_ref(), &task_model, &prompt).await;
+                (task_model, result)
             });
+            task_models.insert(handle.id(), model.clone());
         }
 
         let mut votes = Vec::new();
@@ -170,13 +191,21 @@ impl RunReviewUseCase {
                 }
                 Err(e) => {
                     warn!("Task join error: {}", e);
+                    if let Some(model) = task_models.get(&e.id()) {
+                        progress.on_quorum_model_complete(model, false);
+                        votes.push(Vote::model_error(
+                            model.to_string(),
+                            format!("review task failed: {}", e),
+                        ));
+                    }
                 }
             }
         }
 
         // Quorum floor (#339): count cast votes against the *configured*
-        // model count, not against the votes that came back — a model that
-        // errored out (or whose task died) must not shrink the denominator.
+        // (distinct) model count, not against the votes that came back — a
+        // model that errored out (or whose task died) must not shrink the
+        // denominator.
         let cast = votes.iter().filter(|v| v.is_cast()).count();
         let quorum_met = input.quorum.is_met(cast, models.len());
 
@@ -270,6 +299,9 @@ mod tests {
         // Models whose session creation always fails (without consuming a
         // queued session), to simulate an unreachable / unknown model.
         failing: Vec<Model>,
+        // Models whose session creation panics, so the review task dies and
+        // `join_next` yields a `JoinError` instead of a result.
+        panicking: Vec<Model>,
     }
 
     impl ScriptedGateway {
@@ -277,7 +309,13 @@ mod tests {
             Self {
                 sessions: Mutex::new(VecDeque::from(sessions)),
                 failing: Vec::new(),
+                panicking: Vec::new(),
             }
+        }
+
+        fn with_panicking(mut self, panicking: Vec<Model>) -> Self {
+            self.panicking = panicking;
+            self
         }
 
         fn with_failing(mut self, failing: Vec<Model>) -> Self {
@@ -293,6 +331,9 @@ mod tests {
     #[async_trait]
     impl LlmGateway for ScriptedGateway {
         async fn create_session(&self, model: &Model) -> Result<Box<dyn LlmSession>, GatewayError> {
+            if self.panicking.contains(model) {
+                panic!("scripted panic for {}", model);
+            }
             if self.failing.contains(model) {
                 return Err(GatewayError::Other(format!("model unavailable: {}", model)));
             }
@@ -606,6 +647,96 @@ mod tests {
             gateway.remaining_sessions(),
             1,
             "moderator must not be queried"
+        );
+    }
+
+    // A review task that dies (panic → JoinError) must still leave a
+    // `model_error` vote for its model, so `votes` keeps one entry per
+    // configured model and the "X of Y" denominator stays the configured
+    // model count.
+    #[tokio::test]
+    async fn test_join_failure_leaves_model_error_vote() {
+        let crashing = Model::Custom("crashing-model".to_string());
+        let gateway = Arc::new(
+            ScriptedGateway::new(vec![
+                scripted(Model::ClaudeSonnet45, "APPROVE. Looks safe."),
+                scripted(Model::ClaudeSonnet45, "should not be synthesized"),
+            ])
+            .with_panicking(vec![crashing.clone()]),
+        );
+        let use_case = RunReviewUseCase::new(gateway.clone());
+        let input = RunReviewInput::new(
+            "diff --git a b",
+            model_config(
+                vec![Model::ClaudeSonnet45, crashing.clone()],
+                Model::ClaudeSonnet45,
+            ),
+        );
+
+        let output = use_case
+            .execute(input, &crate::ports::agent_progress::NoAgentProgress)
+            .await
+            .unwrap();
+
+        assert!(!output.quorum_met);
+        assert!(!output.approved);
+        assert_eq!(output.votes.len(), 2);
+        let crashed = output
+            .votes
+            .iter()
+            .find(|v| v.model == crashing.to_string())
+            .expect("the crashed model must still have a vote");
+        assert!(!crashed.is_cast());
+        assert_eq!(
+            crashed.verdict,
+            quorum_domain::quorum::VoteVerdict::ModelError
+        );
+        assert_eq!(
+            gateway.remaining_sessions(),
+            1,
+            "moderator must not be queried"
+        );
+    }
+
+    // A model listed twice in `models.review` counts once: with `[a, a, b]`
+    // and `b` unavailable, `a` alone (1 of 2 distinct models) must not meet
+    // the `majority` floor, and `a` is queried only once.
+    #[tokio::test]
+    async fn test_duplicate_review_models_count_once() {
+        let gateway = Arc::new(
+            ScriptedGateway::new(vec![
+                scripted(Model::ClaudeSonnet45, "APPROVE. Looks safe."),
+                // A second review of the duplicate, or the moderator — must stay unused.
+                scripted(Model::ClaudeSonnet45, "APPROVE. Also safe."),
+            ])
+            .with_failing(vec![unavailable_model()]),
+        );
+        let use_case = RunReviewUseCase::new(gateway.clone());
+        let input = RunReviewInput::new(
+            "diff --git a b",
+            model_config(
+                vec![
+                    Model::ClaudeSonnet45,
+                    Model::ClaudeSonnet45,
+                    unavailable_model(),
+                ],
+                Model::ClaudeSonnet45,
+            ),
+        );
+
+        let output = use_case
+            .execute(input, &crate::ports::agent_progress::NoAgentProgress)
+            .await
+            .unwrap();
+
+        assert!(!output.quorum_met);
+        assert!(!output.approved);
+        assert_eq!(output.votes.len(), 2, "one vote per distinct model");
+        assert_eq!(output.votes.iter().filter(|v| v.is_approve()).count(), 1);
+        assert_eq!(
+            gateway.remaining_sessions(),
+            1,
+            "duplicate must be queried once"
         );
     }
 

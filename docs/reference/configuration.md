@@ -165,7 +165,8 @@ working/blocked/idle を上位コックピット（herdr 等）へ自己申告�
 | `review.quorum` | String | `"majority"`（`models.review` の過半数が票を投じる）, `"all"`（`models.review` の全モデルが票を投じる） | `"majority"` |
 
 定足数は、`copilot-quorum review` の合議が成立するのに要る、投じられた票（`approve` か
-`reject`）の数である。分母は設定した `models.review` のモデル数で、`model_error` と
+`reject`）の数である。分母は設定した `models.review` のモデル数（同じモデルを重複して書いた場合は
+1 モデルとして数える）で、`model_error` と
 `abstain` の票は投じられた票に数えない。`"majority"` の必要票数は、3 モデルなら 2 票、
 2 モデルなら 2 票、1 モデルなら 1 票である。定足数に満たない合議は承認とも否認とも扱わず、
 `review` は終了コード `2` を返す（[How to: PR をレビューする](../how-to/review-a-pr.md)）。
