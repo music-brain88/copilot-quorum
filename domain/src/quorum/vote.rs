@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 /// The verdict a model returned for a Quorum decision
 ///
-/// `Abstain` and `ModelError` are recorded for visibility but are
-/// **not counted in the voting denominator** — only cast votes
+/// `Abstain`, `ModelError` and `NoVerdict` are recorded for visibility but
+/// are **not counted in the voting denominator** — only cast votes
 /// (`Approve` / `Reject`) decide the outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,10 +16,15 @@ pub enum VoteVerdict {
     Approve,
     /// The model rejected
     Reject,
-    /// The model explicitly declined to judge (reserved; no producer yet)
+    /// The model explicitly declined to judge (debate: an objection left
+    /// unresolved)
     Abstain,
     /// The model could not be queried (gateway failure, timeout, etc.)
     ModelError,
+    /// The model answered, but its response declared no readable verdict
+    /// (headless `review`: no `VERDICT:` line, or verdict lines that
+    /// disagree — #340). The full response is kept as the reasoning.
+    NoVerdict,
 }
 
 /// A single vote from a model in a Quorum decision
@@ -82,6 +87,12 @@ impl Vote {
         Self::new(model, VoteVerdict::ModelError, reasoning)
     }
 
+    /// Create a vote recording a response with no readable verdict (not
+    /// counted in the tally); `response` is the model's full response
+    pub fn no_verdict(model: impl Into<String>, response: impl Into<String>) -> Self {
+        Self::new(model, VoteVerdict::NoVerdict, response)
+    }
+
     /// Whether this vote is an approval
     pub fn is_approve(&self) -> bool {
         self.verdict == VoteVerdict::Approve
@@ -94,7 +105,10 @@ impl Vote {
 
     /// Whether this vote was actually cast (counts in the denominator)
     pub fn is_cast(&self) -> bool {
-        matches!(self.verdict, VoteVerdict::Approve | VoteVerdict::Reject)
+        match self.verdict {
+            VoteVerdict::Approve | VoteVerdict::Reject => true,
+            VoteVerdict::Abstain | VoteVerdict::ModelError | VoteVerdict::NoVerdict => false,
+        }
     }
 
     /// Add confidence level to the vote
@@ -115,8 +129,8 @@ impl Vote {
 ///
 /// Contains the aggregated result of multiple votes along with
 /// statistics and the original votes for detailed analysis.
-/// Abstentions and model errors are kept in `votes` for visibility
-/// but excluded from the counting denominator.
+/// Abstentions, model errors and no-verdict responses are kept in `votes`
+/// for visibility but excluded from the counting denominator.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoteResult {
     /// Whether the vote passed (per the applied rule, over cast votes)
@@ -231,7 +245,8 @@ impl VoteResult {
         }
     }
 
-    /// Generate a visual vote summary (e.g., "[●●○]"; `!` = abstain / error)
+    /// Generate a visual vote summary (e.g., "[●●○]"; `!` = abstain / error,
+    /// `?` = no verdict)
     pub fn vote_summary(&self) -> String {
         let mut summary = String::from("[");
         for vote in &self.votes {
@@ -239,6 +254,7 @@ impl VoteResult {
                 VoteVerdict::Approve => '●',
                 VoteVerdict::Reject => '○',
                 VoteVerdict::Abstain | VoteVerdict::ModelError => '!',
+                VoteVerdict::NoVerdict => '?',
             });
         }
         summary.push(']');
@@ -290,6 +306,38 @@ mod tests {
             serde_json::to_value(Vote::abstain("m", "").verdict).unwrap(),
             "abstain"
         );
+        assert_eq!(
+            serde_json::to_value(Vote::no_verdict("m", "").verdict).unwrap(),
+            "no_verdict"
+        );
+        let parsed: VoteVerdict = serde_json::from_str("\"no_verdict\"").unwrap();
+        assert_eq!(parsed, VoteVerdict::NoVerdict);
+    }
+
+    // #340: a response without a readable verdict is recorded but never
+    // counted — neither approve nor reject, and not in the denominator.
+    #[test]
+    fn test_no_verdict_excluded_from_tally() {
+        let vote = Vote::no_verdict("claude", "Let me check the repo first.");
+        assert!(!vote.is_cast());
+        assert!(!vote.is_approve());
+        assert!(!vote.is_reject());
+        assert_eq!(vote.reasoning, "Let me check the repo first.");
+
+        let result = VoteResult::from_votes(vec![
+            Vote::approve("a", "ok"),
+            Vote::reject("b", "bug"),
+            Vote::no_verdict("c", "preamble only"),
+        ]);
+        assert_eq!(result.approve_count, 1);
+        assert_eq!(result.reject_count, 1);
+        assert_eq!(result.cast_votes(), 2);
+        assert_eq!(result.total_votes, 3);
+        assert_eq!(result.vote_summary(), "[●○?]");
+        // Rejection feedback only aggregates real rejections
+        let feedback = result.aggregated_feedback.unwrap();
+        assert!(feedback.contains("b: bug"));
+        assert!(!feedback.contains("preamble only"));
     }
 
     #[test]

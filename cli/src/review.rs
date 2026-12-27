@@ -109,8 +109,9 @@ pub async fn run(
             if !quorum_met {
                 // `RunReviewUseCase` leaves exactly one vote per distinct
                 // configured review model (a failed or crashed model becomes
-                // `model_error`), so `votes.len()` is the configured model
-                // count, not just the number of models that answered.
+                // `model_error`, an answer without a verdict line
+                // `no_verdict`), so `votes.len()` is the configured model
+                // count, not just the number of models that cast a vote.
                 let cast = votes.iter().filter(|v| v.is_cast()).count();
                 eprintln!(
                     "Review quorum not met: {} of {} review models cast a vote \
@@ -326,6 +327,30 @@ mod tests {
         assert!(record.get("synthesis").is_none());
     }
 
+    // #340: a response without a verdict line appears in the JSON record as
+    // `"verdict": "no_verdict"` with the full response as `reasoning`, and
+    // does not move `approved` (1 approve of 1 cast vote still approves).
+    #[test]
+    fn json_record_reports_no_verdict_vote() {
+        let votes = vec![
+            Vote::approve("claude-sonnet-4.5", "Looks safe\n\nVERDICT: APPROVE"),
+            Vote::no_verdict("gpt-5.3-codex", "Let me check the repo first."),
+        ];
+        let record = build_json_record(
+            None,
+            None,
+            votes,
+            true,
+            Some(sample_synthesis()),
+            "2026-12-28T00:00:00.000Z".to_string(),
+        );
+        assert_eq!(record["approved"], true);
+        let votes = record["votes"].as_array().unwrap();
+        assert_eq!(votes[1]["model"], "gpt-5.3-codex");
+        assert_eq!(votes[1]["verdict"], "no_verdict");
+        assert_eq!(votes[1]["reasoning"], "Let me check the repo first.");
+    }
+
     // ---- `review::run` end to end (#339) ----
     //
     // These drive the real headless path — `TuiApp` → Review interaction →
@@ -342,34 +367,45 @@ mod tests {
     use quorum_infrastructure::{JsonSchemaToolConverter, LocalContextLoader, LocalToolExecutor};
 
     const UNAVAILABLE: &str = "unavailable-model-339";
+    /// A model that answers without a verdict line (#340).
+    const NO_VERDICT: &str = "no-verdict-model-340";
 
-    struct ApproveSession {
+    struct ScriptedSession {
         model: Model,
+        response: &'static str,
     }
 
     #[async_trait]
-    impl LlmSession for ApproveSession {
+    impl LlmSession for ScriptedSession {
         fn model(&self) -> &Model {
             &self.model
         }
 
         async fn send(&self, _content: &str) -> Result<String, GatewayError> {
-            Ok("APPROVE. Looks safe.".to_string())
+            Ok(self.response.to_string())
         }
     }
 
     /// Every model approves (and the moderator echoes an approval), except
-    /// `UNAVAILABLE`, whose session creation fails like an unknown model.
+    /// `UNAVAILABLE`, whose session creation fails like an unknown model,
+    /// and `NO_VERDICT`, which answers with a preamble and no verdict line.
     struct ScriptedGateway;
 
     #[async_trait]
     impl LlmGateway for ScriptedGateway {
         async fn create_session(&self, model: &Model) -> Result<Box<dyn LlmSession>, GatewayError> {
-            if model.to_string() == UNAVAILABLE {
+            let name = model.to_string();
+            if name == UNAVAILABLE {
                 return Err(GatewayError::Other(format!("model unavailable: {}", model)));
             }
-            Ok(Box::new(ApproveSession {
+            let response = if name == NO_VERDICT {
+                "Let me quickly check that the docs match the repo state."
+            } else {
+                "Looks safe.\n\nVERDICT: APPROVE"
+            };
+            Ok(Box::new(ScriptedSession {
                 model: model.clone(),
+                response,
             }))
         }
 
@@ -457,6 +493,34 @@ mod tests {
             &["claude-sonnet-4.5", "gpt-5.3-codex", UNAVAILABLE],
             "all",
             "all-not-met",
+        )
+        .await;
+        assert_eq!(exit, EXIT_ERROR);
+    }
+
+    // #340: a no-verdict response is not cast. With `majority`, 2 of 3
+    // models cast a vote, which meets the floor, and the two approvals
+    // decide (exit 0).
+    #[tokio::test]
+    async fn run_exits_0_when_one_no_verdict_and_majority() {
+        let exit = run_review_exit_code(
+            &["claude-sonnet-4.5", "gpt-5.3-codex", NO_VERDICT],
+            "majority",
+            "no-verdict-majority",
+        )
+        .await;
+        assert_eq!(exit, EXIT_APPROVED);
+    }
+
+    // #340: with `all`, a no-verdict response leaves the quorum unmet
+    // (exit 2). Before #340 the same response was a cast rejection, so the
+    // quorum was met and 2 approvals of 3 exited 0.
+    #[tokio::test]
+    async fn run_exits_2_when_one_no_verdict_and_all() {
+        let exit = run_review_exit_code(
+            &["claude-sonnet-4.5", "gpt-5.3-codex", NO_VERDICT],
+            "all",
+            "no-verdict-all",
         )
         .await;
         assert_eq!(exit, EXIT_ERROR);

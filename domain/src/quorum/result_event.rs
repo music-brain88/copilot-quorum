@@ -7,8 +7,10 @@
 //!
 //! Contract notes (v1):
 //! - Per-vote outcome is a `verdict` (`approve` / `reject` / `abstain` /
-//!   `model_error`), not a boolean. `abstain` and `model_error` are recorded
-//!   for visibility but excluded from the voting denominator.
+//!   `model_error` / `no_verdict`), not a boolean. `abstain`, `model_error`
+//!   and `no_verdict` are recorded for visibility but excluded from the
+//!   voting denominator. `no_verdict` (pr_review; additive to v1, #340) is a
+//!   response that declared no readable verdict.
 //! - A full `quorum_result` **record** = [`QuorumResultPayload`] + `type` +
 //!   `timestamp`. The JSONL sink injects those two fields when logging;
 //!   every other sink (stdout, RPC) must produce the identical shape via
@@ -115,7 +117,7 @@ pub struct QuorumResultPayload {
     pub approved: bool,
     /// The rule used to aggregate votes
     pub rule: QuorumRule,
-    /// All individual votes (including abstain / model_error)
+    /// All individual votes (including abstain / model_error / no_verdict)
     pub votes: Vec<Vote>,
     /// Aggregated rejection feedback, if the vote did not pass
     #[serde(skip_serializing_if = "Option::is_none")]

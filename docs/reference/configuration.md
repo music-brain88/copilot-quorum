@@ -166,8 +166,8 @@ working/blocked/idle を上位コックピット（herdr 等）へ自己申告�
 
 定足数は、`copilot-quorum review` の合議が成立するのに要る、投じられた票（`approve` か
 `reject`）の数である。分母は設定した `models.review` のモデル数（同じモデルを重複して書いた場合は
-1 モデルとして数える）で、`model_error` と
-`abstain` の票は投じられた票に数えない。`"majority"` の必要票数は、3 モデルなら 2 票、
+1 モデルとして数える）で、`model_error`・`no_verdict`（応答に判定行 `VERDICT: APPROVE` /
+`VERDICT: REJECT` が無い票、#340）・`abstain` の票は投じられた票に数えない。`"majority"` の必要票数は、3 モデルなら 2 票、
 2 モデルなら 2 票、1 モデルなら 1 票である。定足数に満たない合議は承認とも否認とも扱わず、
 `review` は終了コード `2` を返す（[How to: PR をレビューする](../how-to/review-a-pr.md)）。
 この設定は `review` サブコマンドだけに効き、Agent の計画審査と行動審査の合否の決め方は変えない。

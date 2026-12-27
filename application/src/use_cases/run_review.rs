@@ -1,11 +1,18 @@
 //! Run Review use case (#300, RFC Discussion #304 D2)
 //!
-//! Headless multi-model Quorum review of a diff/PR: reuses the structured
-//! vote parsing from `run_agent::review` (`query_model_for_review` +
-//! `parse_review_response`) for the per-model vote phase, and the
-//! `RunQuorumUseCase::phase_synthesis` pattern (moderator synthesizes votes +
-//! feedback into one review) for the synthesis phase. Read-only: no tool use,
-//! no HiL.
+//! Headless multi-model Quorum review of a diff/PR: reuses
+//! `run_agent::review::query_model_for_review` for the per-model vote phase,
+//! and the `RunQuorumUseCase::phase_synthesis` pattern (moderator synthesizes
+//! votes + feedback into one review) for the synthesis phase. Read-only: no
+//! tool use, no HiL.
+//!
+//! Votes (#340): each reviewer gets `ReviewPromptTemplate::review_system` and
+//! must end with a `VERDICT: APPROVE` / `VERDICT: REJECT` line, read by
+//! [`parse_review_verdict`]. A response without a readable verdict line is
+//! recorded as a `no_verdict` vote — not a rejection, and not cast — so it
+//! counts against the quorum floor like a model that could not be queried.
+//! (The agent's plan/action review keeps `parse_review_response`, where an
+//! unreadable response is a rejection.)
 //!
 //! Quorum floor (#339): the outcome only counts when enough of the
 //! configured `models.review` cast a vote ([`ReviewQuorum`], config key
@@ -17,7 +24,10 @@ use super::run_agent::review::query_model_for_review;
 use crate::ports::agent_progress::AgentProgressNotifier;
 use crate::ports::event_publisher::{AppEvent, EventPublisher, NoEventPublisher};
 use crate::ports::llm_gateway::{GatewayError, LlmGateway};
-use quorum_domain::quorum::{QuorumResultPayload, QuorumTopic, ReviewQuorum, Vote, VoteResult};
+use quorum_domain::quorum::{
+    QuorumResultPayload, QuorumTopic, ReviewQuorum, ReviewVerdict, Vote, VoteResult,
+    parse_review_verdict,
+};
 use quorum_domain::{Model, ModelConfig, ReviewPromptTemplate, SynthesisResult};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -74,7 +84,7 @@ pub struct RunReviewOutput {
     pub approved: bool,
     /// Whether enough configured review models cast a vote (#339)
     pub quorum_met: bool,
-    /// All individual votes (including abstain / model_error)
+    /// All individual votes (including model_error / no_verdict)
     pub votes: Vec<Vote>,
     /// The moderator's synthesized review (`None` when the quorum was not met)
     pub synthesis: Option<SynthesisResult>,
@@ -134,6 +144,7 @@ impl RunReviewUseCase {
 
         progress.on_quorum_start("pr_review", models.len());
 
+        let system_prompt = ReviewPromptTemplate::review_system();
         let prompt = ReviewPromptTemplate::review_prompt(&input.material);
 
         let mut join_set = JoinSet::new();
@@ -147,7 +158,9 @@ impl RunReviewUseCase {
             let prompt = prompt.clone();
 
             let handle = join_set.spawn(async move {
-                let result = query_model_for_review(gateway.as_ref(), &task_model, &prompt).await;
+                let result =
+                    query_model_for_review(gateway.as_ref(), &task_model, system_prompt, &prompt)
+                        .await;
                 (task_model, result)
             });
             task_models.insert(handle.id(), model.clone());
@@ -175,14 +188,25 @@ impl RunReviewUseCase {
 
             match result {
                 Ok((model, Ok(response))) => {
-                    let (approved, feedback) =
-                        quorum_domain::quorum::parse_review_response(&response);
+                    // A no-verdict response reports `approved = false` to the
+                    // progress notifier, like a model error: the notifier
+                    // only knows approved / not approved, and the final
+                    // `on_quorum_complete_with_votes` carries the verdict.
+                    let (vote, approved) = match parse_review_verdict(&response) {
+                        ReviewVerdict::Approve => {
+                            (Vote::approve(model.to_string(), response), true)
+                        }
+                        ReviewVerdict::Reject => (Vote::reject(model.to_string(), response), false),
+                        ReviewVerdict::NoVerdict => {
+                            warn!(
+                                "Model {} answered without a verdict line; its vote is not counted",
+                                model
+                            );
+                            (Vote::no_verdict(model.to_string(), response), false)
+                        }
+                    };
                     progress.on_quorum_model_complete(&model, approved);
-                    votes.push(if approved {
-                        Vote::approve(model.to_string(), feedback)
-                    } else {
-                        Vote::reject(model.to_string(), feedback)
-                    });
+                    votes.push(vote);
                 }
                 Ok((model, Err(e))) => {
                     warn!("Model {} failed to review: {}", model, e);
@@ -204,8 +228,8 @@ impl RunReviewUseCase {
 
         // Quorum floor (#339): count cast votes against the *configured*
         // (distinct) model count, not against the votes that came back — a
-        // model that errored out (or whose task died) must not shrink the
-        // denominator.
+        // model that errored out (or whose task died), or that answered
+        // without a verdict line (#340), must not shrink the denominator.
         let cast = votes.iter().filter(|v| v.is_cast()).count();
         let quorum_met = input.quorum.is_met(cast, models.len());
 
@@ -302,6 +326,8 @@ mod tests {
         // Models whose session creation panics, so the review task dies and
         // `join_next` yields a `JoinError` instead of a result.
         panicking: Vec<Model>,
+        // (model, system prompt) of every session created with one, in order.
+        system_prompts: Mutex<Vec<(Model, String)>>,
     }
 
     impl ScriptedGateway {
@@ -310,6 +336,7 @@ mod tests {
                 sessions: Mutex::new(VecDeque::from(sessions)),
                 failing: Vec::new(),
                 panicking: Vec::new(),
+                system_prompts: Mutex::new(Vec::new()),
             }
         }
 
@@ -347,8 +374,12 @@ mod tests {
         async fn create_session_with_system_prompt(
             &self,
             model: &Model,
-            _system_prompt: &str,
+            system_prompt: &str,
         ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.system_prompts
+                .lock()
+                .unwrap()
+                .push((model.clone(), system_prompt.to_string()));
             self.create_session(model).await
         }
 
@@ -368,11 +399,11 @@ mod tests {
         let gateway = Arc::new(ScriptedGateway::new(vec![
             Box::new(ScriptedSession {
                 model: Model::ClaudeSonnet45,
-                response: "APPROVE. Looks safe.".into(),
+                response: "Looks safe.\n\nVERDICT: APPROVE".into(),
             }),
             Box::new(ScriptedSession {
                 model: Model::Gpt53Codex,
-                response: "APPROVE. LGTM.".into(),
+                response: "LGTM.\n\nVERDICT: APPROVE".into(),
             }),
             // Moderator synthesis session
             Box::new(ScriptedSession {
@@ -408,11 +439,11 @@ mod tests {
         let gateway = Arc::new(ScriptedGateway::new(vec![
             Box::new(ScriptedSession {
                 model: Model::ClaudeSonnet45,
-                response: "REJECT. Missing tests.".into(),
+                response: "Missing tests.\n\nVERDICT: REJECT".into(),
             }),
             Box::new(ScriptedSession {
                 model: Model::Gpt53Codex,
-                response: "REJECT. Security issue.".into(),
+                response: "Security issue.\n\nVERDICT: REJECT".into(),
             }),
             Box::new(ScriptedSession {
                 model: Model::ClaudeSonnet45,
@@ -491,8 +522,8 @@ mod tests {
     async fn test_quorum_met_with_two_of_three_votes() {
         let gateway = Arc::new(
             ScriptedGateway::new(vec![
-                scripted(Model::ClaudeSonnet45, "APPROVE. Looks safe."),
-                scripted(Model::Gpt53Codex, "APPROVE. LGTM."),
+                scripted(Model::ClaudeSonnet45, "Looks safe.\n\nVERDICT: APPROVE"),
+                scripted(Model::Gpt53Codex, "LGTM.\n\nVERDICT: APPROVE"),
                 // Moderator synthesis session
                 scripted(Model::ClaudeSonnet45, "Two reviewers approved."),
             ])
@@ -535,7 +566,7 @@ mod tests {
         let other_unavailable = Model::Custom("another-unavailable-model".to_string());
         let gateway = Arc::new(
             ScriptedGateway::new(vec![
-                scripted(Model::ClaudeSonnet45, "APPROVE. Looks safe."),
+                scripted(Model::ClaudeSonnet45, "Looks safe.\n\nVERDICT: APPROVE"),
                 // Would be the moderator session — must stay unused.
                 scripted(Model::ClaudeSonnet45, "should not be synthesized"),
             ])
@@ -577,7 +608,7 @@ mod tests {
     async fn test_quorum_not_met_with_one_of_two_votes() {
         let gateway = Arc::new(
             ScriptedGateway::new(vec![
-                scripted(Model::ClaudeSonnet45, "REJECT. Missing tests."),
+                scripted(Model::ClaudeSonnet45, "Missing tests.\n\nVERDICT: REJECT"),
                 scripted(Model::ClaudeSonnet45, "should not be synthesized"),
             ])
             .with_failing(vec![unavailable_model()]),
@@ -614,8 +645,8 @@ mod tests {
     async fn test_quorum_all_not_met_with_two_of_three_votes() {
         let gateway = Arc::new(
             ScriptedGateway::new(vec![
-                scripted(Model::ClaudeSonnet45, "APPROVE. Looks safe."),
-                scripted(Model::Gpt53Codex, "APPROVE. LGTM."),
+                scripted(Model::ClaudeSonnet45, "Looks safe.\n\nVERDICT: APPROVE"),
+                scripted(Model::Gpt53Codex, "LGTM.\n\nVERDICT: APPROVE"),
                 scripted(Model::ClaudeSonnet45, "should not be synthesized"),
             ])
             .with_failing(vec![unavailable_model()]),
@@ -659,7 +690,7 @@ mod tests {
         let crashing = Model::Custom("crashing-model".to_string());
         let gateway = Arc::new(
             ScriptedGateway::new(vec![
-                scripted(Model::ClaudeSonnet45, "APPROVE. Looks safe."),
+                scripted(Model::ClaudeSonnet45, "Looks safe.\n\nVERDICT: APPROVE"),
                 scripted(Model::ClaudeSonnet45, "should not be synthesized"),
             ])
             .with_panicking(vec![crashing.clone()]),
@@ -705,9 +736,9 @@ mod tests {
     async fn test_duplicate_review_models_count_once() {
         let gateway = Arc::new(
             ScriptedGateway::new(vec![
-                scripted(Model::ClaudeSonnet45, "APPROVE. Looks safe."),
+                scripted(Model::ClaudeSonnet45, "Looks safe.\n\nVERDICT: APPROVE"),
                 // A second review of the duplicate, or the moderator — must stay unused.
-                scripted(Model::ClaudeSonnet45, "APPROVE. Also safe."),
+                scripted(Model::ClaudeSonnet45, "Also safe.\n\nVERDICT: APPROVE"),
             ])
             .with_failing(vec![unavailable_model()]),
         );
@@ -752,7 +783,7 @@ mod tests {
         }
 
         let gateway = Arc::new(
-            ScriptedGateway::new(vec![scripted(Model::ClaudeSonnet45, "APPROVE.")])
+            ScriptedGateway::new(vec![scripted(Model::ClaudeSonnet45, "VERDICT: APPROVE")])
                 .with_failing(vec![unavailable_model()]),
         );
         let publisher = Arc::new(RecordingPublisher {
@@ -798,7 +829,7 @@ mod tests {
         let gateway = Arc::new(ScriptedGateway::new(vec![
             Box::new(ScriptedSession {
                 model: Model::ClaudeSonnet45,
-                response: "APPROVE.".into(),
+                response: "VERDICT: APPROVE".into(),
             }),
             Box::new(ScriptedSession {
                 model: Model::ClaudeSonnet45,
@@ -827,5 +858,272 @@ mod tests {
         assert_eq!(payload.topic, QuorumTopic::PrReview);
         assert!(payload.synthesis.is_some());
         assert_eq!(payload.quorum_met, Some(true));
+    }
+
+    // ==================== No-verdict votes (#340) ====================
+
+    // Issue #340, case 1: a reviewer's response was a preamble followed by
+    // tool calls written out as text — no review, no verdict line.
+    const PREAMBLE_ONLY: &str = "Let me quickly check that the docs match the repo state.\n\n\
+        <function_calls>\n<invoke name=\"view\">\n<parameter name=\"path\">docs/how-to/review-a-pr.md</parameter>\n</invoke>\n</function_calls>";
+
+    fn three_model_input() -> RunReviewInput {
+        RunReviewInput::new(
+            "diff --git a b",
+            model_config(
+                vec![
+                    Model::ClaudeSonnet45,
+                    Model::Gpt53Codex,
+                    Model::ClaudeOpus45,
+                ],
+                Model::ClaudeSonnet45,
+            ),
+        )
+    }
+
+    // A response without a verdict line is recorded as `no_verdict`: it is
+    // neither an approval nor a rejection, is not cast, and keeps the full
+    // response as its reasoning.
+    #[tokio::test]
+    async fn test_no_verdict_response_is_recorded_but_not_cast() {
+        let gateway = Arc::new(ScriptedGateway::new(vec![
+            scripted(Model::ClaudeSonnet45, "Looks safe.\n\nVERDICT: APPROVE"),
+            scripted(Model::Gpt53Codex, "LGTM.\n\nVERDICT: APPROVE"),
+            scripted(Model::ClaudeOpus45, PREAMBLE_ONLY),
+            // Moderator synthesis session
+            scripted(Model::ClaudeSonnet45, "Two reviewers approved."),
+        ]));
+        let use_case = RunReviewUseCase::new(gateway.clone());
+
+        let output = use_case
+            .execute(
+                three_model_input(),
+                &crate::ports::agent_progress::NoAgentProgress,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(output.votes.len(), 3);
+        let no_verdict: Vec<&Vote> = output
+            .votes
+            .iter()
+            .filter(|v| v.verdict == quorum_domain::quorum::VoteVerdict::NoVerdict)
+            .collect();
+        assert_eq!(no_verdict.len(), 1);
+        assert!(!no_verdict[0].is_cast());
+        assert!(!no_verdict[0].is_approve());
+        assert!(!no_verdict[0].is_reject());
+        assert_eq!(no_verdict[0].reasoning, PREAMBLE_ONLY);
+        assert_eq!(output.votes.iter().filter(|v| v.is_cast()).count(), 2);
+        assert_eq!(output.votes.iter().filter(|v| v.is_reject()).count(), 0);
+        assert_eq!(gateway.remaining_sessions(), 0);
+    }
+
+    // With `review.quorum = all`, one no-verdict response out of three
+    // models leaves the quorum unmet, even though the other two approve.
+    #[tokio::test]
+    async fn test_no_verdict_quorum_all_not_met() {
+        let gateway = Arc::new(ScriptedGateway::new(vec![
+            scripted(Model::ClaudeSonnet45, "Looks safe.\n\nVERDICT: APPROVE"),
+            scripted(Model::Gpt53Codex, "LGTM.\n\nVERDICT: APPROVE"),
+            scripted(Model::ClaudeOpus45, PREAMBLE_ONLY),
+            scripted(Model::ClaudeSonnet45, "should not be synthesized"),
+        ]));
+        let use_case = RunReviewUseCase::new(gateway.clone());
+
+        let output = use_case
+            .execute(
+                three_model_input().with_quorum(ReviewQuorum::All),
+                &crate::ports::agent_progress::NoAgentProgress,
+            )
+            .await
+            .unwrap();
+
+        assert!(!output.quorum_met);
+        assert!(!output.approved);
+        assert!(output.synthesis.is_none());
+        assert_eq!(output.votes.iter().filter(|v| v.is_cast()).count(), 2);
+        assert_eq!(
+            gateway.remaining_sessions(),
+            1,
+            "moderator must not be queried"
+        );
+    }
+
+    // With the default `majority` floor, one no-verdict response out of
+    // three models still meets the quorum (2 of 3 cast), and the remaining
+    // two votes decide: two approvals approve the review.
+    #[tokio::test]
+    async fn test_no_verdict_quorum_majority_decided_by_two_approvals() {
+        let gateway = Arc::new(ScriptedGateway::new(vec![
+            scripted(Model::ClaudeSonnet45, "Looks safe.\n\nVERDICT: APPROVE"),
+            scripted(Model::Gpt53Codex, "LGTM.\n\nVERDICT: APPROVE"),
+            scripted(Model::ClaudeOpus45, PREAMBLE_ONLY),
+            scripted(Model::ClaudeSonnet45, "Two reviewers approved."),
+        ]));
+        let use_case = RunReviewUseCase::new(gateway.clone());
+
+        let output = use_case
+            .execute(
+                three_model_input(),
+                &crate::ports::agent_progress::NoAgentProgress,
+            )
+            .await
+            .unwrap();
+
+        assert!(output.quorum_met);
+        assert!(output.approved);
+        assert_eq!(
+            output.synthesis.as_ref().unwrap().conclusion,
+            "Two reviewers approved."
+        );
+    }
+
+    // Same shape, but the remaining two votes reject: before #340 the
+    // no-verdict response would have been a third rejection; now it is not
+    // counted, and the two real rejections decide.
+    #[tokio::test]
+    async fn test_no_verdict_quorum_majority_decided_by_two_rejections() {
+        let gateway = Arc::new(ScriptedGateway::new(vec![
+            scripted(Model::ClaudeSonnet45, "Missing tests.\n\nVERDICT: REJECT"),
+            scripted(Model::Gpt53Codex, "Security issue.\n\nVERDICT: REJECT"),
+            scripted(Model::ClaudeOpus45, PREAMBLE_ONLY),
+            scripted(Model::ClaudeSonnet45, "Two reviewers rejected."),
+        ]));
+        let use_case = RunReviewUseCase::new(gateway.clone());
+
+        let output = use_case
+            .execute(
+                three_model_input(),
+                &crate::ports::agent_progress::NoAgentProgress,
+            )
+            .await
+            .unwrap();
+
+        assert!(output.quorum_met);
+        assert!(!output.approved);
+        assert_eq!(output.votes.iter().filter(|v| v.is_reject()).count(), 2);
+        assert!(output.synthesis.is_some());
+    }
+
+    // Body keywords no longer decide a `review` vote: a review that talks
+    // about `unsafe` but declares `VERDICT: APPROVE` is an approval.
+    #[tokio::test]
+    async fn test_verdict_line_overrides_body_keywords() {
+        let gateway = Arc::new(ScriptedGateway::new(vec![
+            scripted(
+                Model::ClaudeSonnet45,
+                "The new unsafe block is sound; nothing to reject.\n\nVERDICT: APPROVE",
+            ),
+            scripted(Model::ClaudeSonnet45, "Approved."),
+        ]));
+        let use_case = RunReviewUseCase::new(gateway);
+        let input = RunReviewInput::new(
+            "diff --git a b",
+            model_config(vec![Model::ClaudeSonnet45], Model::ClaudeSonnet45),
+        );
+
+        let output = use_case
+            .execute(input, &crate::ports::agent_progress::NoAgentProgress)
+            .await
+            .unwrap();
+
+        assert!(output.approved);
+        assert!(output.votes[0].is_approve());
+    }
+
+    // #340: reviewers get the `review` system prompt (which asks for the
+    // verdict line), not the agent's plan/action review prompt; the
+    // moderator keeps the synthesis system prompt.
+    #[tokio::test]
+    async fn test_reviewers_get_review_system_prompt() {
+        let gateway = Arc::new(ScriptedGateway::new(vec![
+            scripted(Model::Gpt53Codex, "Looks safe.\n\nVERDICT: APPROVE"),
+            scripted(Model::ClaudeSonnet45, "Approved."),
+        ]));
+        let use_case = RunReviewUseCase::new(gateway.clone());
+        let input = RunReviewInput::new(
+            "diff --git a b",
+            model_config(vec![Model::Gpt53Codex], Model::ClaudeSonnet45),
+        );
+
+        use_case
+            .execute(input, &crate::ports::agent_progress::NoAgentProgress)
+            .await
+            .unwrap();
+
+        let system_prompts = gateway.system_prompts.lock().unwrap().clone();
+        assert_eq!(
+            system_prompts,
+            vec![
+                (
+                    Model::Gpt53Codex,
+                    ReviewPromptTemplate::review_system().to_string()
+                ),
+                (
+                    Model::ClaudeSonnet45,
+                    ReviewPromptTemplate::synthesis_system().to_string()
+                ),
+            ]
+        );
+        assert!(
+            !system_prompts
+                .iter()
+                .any(|(_, p)| p == crate::use_cases::run_agent::review::AGENT_REVIEW_SYSTEM_PROMPT)
+        );
+    }
+
+    // The no-verdict vote reaches the `QuorumResult` event (Lua / JSONL)
+    // as `no_verdict`, outside approve/reject.
+    #[tokio::test]
+    async fn test_no_verdict_vote_published_in_quorum_result() {
+        struct RecordingPublisher {
+            events: Mutex<Vec<AppEvent>>,
+        }
+        impl EventPublisher for RecordingPublisher {
+            fn publish(&self, event: AppEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+        }
+
+        let gateway = Arc::new(ScriptedGateway::new(vec![
+            scripted(Model::ClaudeSonnet45, "Looks safe.\n\nVERDICT: APPROVE"),
+            scripted(Model::Gpt53Codex, "LGTM.\n\nVERDICT: APPROVE"),
+            scripted(Model::ClaudeOpus45, PREAMBLE_ONLY),
+            scripted(Model::ClaudeSonnet45, "Two reviewers approved."),
+        ]));
+        let publisher = Arc::new(RecordingPublisher {
+            events: Mutex::new(Vec::new()),
+        });
+        let use_case = RunReviewUseCase::new(gateway).with_event_publisher(publisher.clone());
+
+        use_case
+            .execute(
+                three_model_input(),
+                &crate::ports::agent_progress::NoAgentProgress,
+            )
+            .await
+            .unwrap();
+
+        let events = publisher.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let AppEvent::QuorumResult(payload) = &events[0] else {
+            panic!("expected QuorumResult, got {:?}", events[0]);
+        };
+        assert!(payload.approved);
+        assert_eq!(payload.quorum_met, Some(true));
+        let record = payload.to_record("2026-12-28T00:00:00.000Z");
+        let verdicts: Vec<&str> = record["votes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["verdict"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            verdicts.iter().filter(|v| **v == "no_verdict").count(),
+            1,
+            "votes: {verdicts:?}"
+        );
+        assert_eq!(verdicts.iter().filter(|v| **v == "approve").count(), 2);
     }
 }

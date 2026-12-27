@@ -22,17 +22,25 @@ use tracing::{info, warn};
 
 // ==================== Free Functions ====================
 
-/// Query a single model for review.
+/// System prompt for the agent's plan, action and final reviews.
 ///
-/// Used by `review_plan`, `review_action`, and `final_review`.
+/// The headless `review` subcommand passes its own
+/// (`ReviewPromptTemplate::review_system`, #340) instead.
+pub(crate) const AGENT_REVIEW_SYSTEM_PROMPT: &str = "You are a code reviewer evaluating plans and actions. \
+        Provide your assessment with a clear APPROVE or REJECT/REVISE recommendation.";
+
+/// Query a single model for review in a text-only session with
+/// `system_prompt`.
+///
+/// Used by `review_plan`, `review_action`, and `final_review` (with
+/// [`AGENT_REVIEW_SYSTEM_PROMPT`]), and by the headless `review` subcommand
+/// (with `ReviewPromptTemplate::review_system`).
 pub(crate) async fn query_model_for_review(
     gateway: &dyn LlmGateway,
     model: &Model,
+    system_prompt: &str,
     prompt: &str,
 ) -> Result<String, GatewayError> {
-    let system_prompt = "You are a code reviewer evaluating plans and actions. \
-        Provide your assessment with a clear APPROVE or REJECT/REVISE recommendation.";
-
     let session = gateway
         .create_text_only_session(model, system_prompt)
         .await?;
@@ -104,7 +112,13 @@ impl ActionReviewer for QuorumActionReviewer {
             let prompt = prompt.clone();
 
             join_set.spawn(async move {
-                let result = query_model_for_review(gateway.as_ref(), &model, &prompt).await;
+                let result = query_model_for_review(
+                    gateway.as_ref(),
+                    &model,
+                    AGENT_REVIEW_SYSTEM_PROMPT,
+                    &prompt,
+                )
+                .await;
                 (model, result)
             });
         }
@@ -256,7 +270,13 @@ impl RunAgentUseCase {
             let prompt = prompt.clone();
 
             join_set.spawn(async move {
-                let result = query_model_for_review(gateway.as_ref(), &model, &prompt).await;
+                let result = query_model_for_review(
+                    gateway.as_ref(),
+                    &model,
+                    AGENT_REVIEW_SYSTEM_PROMPT,
+                    &prompt,
+                )
+                .await;
                 (model, result)
             });
         }
@@ -359,7 +379,13 @@ impl RunAgentUseCase {
             let prompt = prompt.clone();
 
             join_set.spawn(async move {
-                let result = query_model_for_review(gateway.as_ref(), &model, &prompt).await;
+                let result = query_model_for_review(
+                    gateway.as_ref(),
+                    &model,
+                    AGENT_REVIEW_SYSTEM_PROMPT,
+                    &prompt,
+                )
+                .await;
                 (model, result)
             });
         }
@@ -430,5 +456,21 @@ impl RunAgentUseCase {
         // to maintain separation between business logic and presentation
 
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AGENT_REVIEW_SYSTEM_PROMPT;
+
+    // #340 changed only the headless `review` system prompt; the agent's
+    // plan/action/final review prompt must stay exactly as it was.
+    #[test]
+    fn test_agent_review_system_prompt_unchanged() {
+        assert_eq!(
+            AGENT_REVIEW_SYSTEM_PROMPT,
+            "You are a code reviewer evaluating plans and actions. \
+             Provide your assessment with a clear APPROVE or REJECT/REVISE recommendation."
+        );
     }
 }

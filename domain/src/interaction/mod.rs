@@ -384,7 +384,7 @@ pub enum InteractionResult {
         approved: bool,
         /// Whether enough configured review models cast a vote (`review.quorum`, #339).
         quorum_met: bool,
-        /// All individual votes (including abstain / model_error).
+        /// All individual votes (including model_error / no_verdict).
         votes: Vec<Vote>,
         /// The moderator's synthesized review (`None` when the quorum was not met).
         synthesis: Option<SynthesisResult>,
@@ -488,7 +488,8 @@ fn review_status(approved: bool, quorum_met: bool) -> &'static str {
 /// the quorum was not met and no synthesis exists — how many votes were cast.
 ///
 /// `votes` holds one vote per distinct configured review model (models that
-/// failed or crashed are recorded as `model_error`), so `votes.len()` is the
+/// failed or crashed are recorded as `model_error`, models that answered
+/// without a verdict line as `no_verdict`), so `votes.len()` is the
 /// configured model count.
 fn review_summary(votes: &[Vote], synthesis: Option<&SynthesisResult>) -> String {
     match synthesis {

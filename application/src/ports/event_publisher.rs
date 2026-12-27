@@ -435,6 +435,54 @@ mod tests {
         );
     }
 
+    // #340: a `review` response without a verdict line reaches Lua as a
+    // `no_verdict` vote in `votes_json`, counted in neither approve_count
+    // nor reject_count, and reaches the JSONL log with the same verdict.
+    #[test]
+    fn test_publishers_emit_no_verdict_vote_outside_counts() {
+        let result = VoteResult::from_votes(vec![
+            Vote::approve("model-a", "OK"),
+            Vote::reject("model-b", "Risky"),
+            Vote::no_verdict("model-c", "Let me check the repo first."),
+        ]);
+        let payload =
+            QuorumResultPayload::new(QuorumTopic::PrReview, None, &result).with_quorum_met(true);
+
+        let engine = Arc::new(RecordingScriptEngine {
+            events: Mutex::new(Vec::new()),
+            available: true,
+        });
+        ScriptEventPublisher::new(engine.clone())
+            .publish(AppEvent::QuorumResult(Box::new(payload.clone())));
+        let events = engine.events.lock().unwrap();
+        let (_, data) = &events[0];
+        assert_eq!(
+            data.fields().get("approve_count"),
+            Some(&ScriptValue::Integer(1))
+        );
+        assert_eq!(
+            data.fields().get("reject_count"),
+            Some(&ScriptValue::Integer(1))
+        );
+        let votes_json = match data.fields().get("votes_json") {
+            Some(ScriptValue::String(s)) => s.clone(),
+            other => panic!("votes_json missing: {:?}", other),
+        };
+        let votes: serde_json::Value = serde_json::from_str(&votes_json).unwrap();
+        assert_eq!(votes[2]["verdict"], "no_verdict");
+        assert_eq!(votes[2]["reasoning"], "Let me check the repo first.");
+
+        let logger = Arc::new(RecordingLogger {
+            events: Mutex::new(Vec::new()),
+        });
+        ConversationLogEventPublisher::new(logger.clone())
+            .publish(AppEvent::QuorumResult(Box::new(payload)));
+        let logged = logger.events.lock().unwrap();
+        let (event_type, logged_payload) = &logged[0];
+        assert_eq!(event_type, "quorum_result");
+        assert_eq!(logged_payload["votes"][2]["verdict"], "no_verdict");
+    }
+
     #[test]
     fn test_script_publisher_emits_quorum_met_true_for_pr_review_with_quorum() {
         let engine = Arc::new(RecordingScriptEngine {

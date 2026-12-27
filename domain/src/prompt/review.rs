@@ -35,15 +35,27 @@ impl ReviewPromptTemplate {
     }
 
     /// System prompt for the per-model vote phase.
+    ///
+    /// Asks for the same verdict line as [`Self::review_prompt`]: the vote is
+    /// read only from that line
+    /// ([`parse_review_verdict`](crate::quorum::parse_review_verdict), #340).
     pub fn review_system() -> &'static str {
         r#"You are a senior software engineer performing a code review as one voice
 in a multi-model quorum. Other models are reviewing the same diff independently
 and will not see your response. Focus on correctness bugs, security issues, and
 significant design problems — not style nits.
-Provide your assessment with a clear APPROVE or REJECT recommendation."#
+End every response with exactly one verdict line, on a line of its own:
+VERDICT: APPROVE
+or
+VERDICT: REJECT
+A response without a verdict line is not counted as a vote."#
     }
 
     /// Generates the user prompt for the per-model vote phase.
+    ///
+    /// The response must end with a `VERDICT: APPROVE` or `VERDICT: REJECT`
+    /// line; a response without one is recorded as `no_verdict` and not
+    /// counted (#340).
     pub fn review_prompt(material: &str) -> String {
         format!(
             r#"## Task
@@ -61,8 +73,19 @@ Evaluate the diff for:
 4. **Design**: Are there significant design or maintainability concerns?
 
 Provide your assessment with:
-- Overall recommendation: APPROVE or REJECT
-- Specific findings (if any), each with a file/line reference when possible"#,
+- Specific findings (if any), each with a file/line reference when possible
+- A verdict line as the very last line of your response
+
+## Verdict Line
+
+End your response with exactly one of these two lines, written exactly as
+shown, with nothing else on that line:
+
+VERDICT: APPROVE
+
+VERDICT: REJECT
+
+A response without a verdict line is not counted as a vote."#,
             material = material
         )
     }
@@ -96,6 +119,7 @@ Be balanced and specific. Give weight to well-reasoned, concrete findings over v
                 VoteVerdict::Reject => "REJECT",
                 VoteVerdict::Abstain => "ABSTAIN",
                 VoteVerdict::ModelError => "ERROR (no vote)",
+                VoteVerdict::NoVerdict => "NO VERDICT (not counted)",
             };
             prompt.push_str(&format!(
                 "\n--- {} ({}) ---\n{}\n",
@@ -156,6 +180,33 @@ mod tests {
         let prompt = ReviewPromptTemplate::review_prompt(&material);
         assert!(prompt.contains("diff --git a b"));
         assert!(prompt.contains("APPROVE or REJECT"));
+        assert!(prompt.contains("VERDICT: APPROVE"));
+        assert!(prompt.contains("VERDICT: REJECT"));
+    }
+
+    // #340: the verdict lines both prompts show as examples must be exactly
+    // the lines `parse_review_verdict` reads, so a model that copies an
+    // example line verbatim casts the vote it means.
+    #[test]
+    fn test_review_prompts_example_verdict_lines_parse() {
+        use crate::quorum::{ReviewVerdict, parse_review_verdict};
+
+        let material = ReviewPromptTemplate::build_material("diff --git a b", None, None);
+        for text in [
+            ReviewPromptTemplate::review_system().to_string(),
+            ReviewPromptTemplate::review_prompt(&material),
+        ] {
+            let examples: Vec<ReviewVerdict> = text
+                .lines()
+                .filter(|line| line.trim_start().starts_with("VERDICT:"))
+                .map(parse_review_verdict)
+                .collect();
+            assert_eq!(
+                examples,
+                vec![ReviewVerdict::Approve, ReviewVerdict::Reject],
+                "each prompt shows one APPROVE and one REJECT example line"
+            );
+        }
     }
 
     #[test]
@@ -174,5 +225,21 @@ mod tests {
         assert!(prompt.contains("REJECT"));
         assert!(prompt.contains("Missing test coverage"));
         assert!(prompt.contains("Recommendation"));
+    }
+
+    // #340: a no-verdict vote reaches the moderator with its full response,
+    // labelled so it is not mistaken for a rejection.
+    #[test]
+    fn test_synthesis_prompt_labels_no_verdict_votes() {
+        let material = ReviewPromptTemplate::build_material("diff --git a b", None, None);
+        let votes = vec![
+            Vote::approve("claude-opus-4.5", "Looks safe\n\nVERDICT: APPROVE"),
+            Vote::no_verdict("claude-sonnet-5.5", "Let me check the repo first."),
+        ];
+        let prompt = ReviewPromptTemplate::synthesis_prompt(&material, &votes);
+
+        assert!(prompt.contains("--- claude-sonnet-5.5 (NO VERDICT (not counted)) ---"));
+        assert!(prompt.contains("Let me check the repo first."));
+        assert!(!prompt.contains("claude-sonnet-5.5 (REJECT)"));
     }
 }
