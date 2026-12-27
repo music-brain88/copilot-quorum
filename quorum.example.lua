@@ -57,6 +57,15 @@ quorum.config.set("output.format", "synthesis")
 -- Enable colored terminal output (default: true)
 quorum.config.set("output.color", true)
 
+-- ==================== Response Style ====================
+-- How models write their responses (language and tone). copilot-quorum appends
+-- this to the system prompt of every session (review, synthesis, planning, ...),
+-- followed by fixed rules that keep verdict lines, keywords, scores, JSON and
+-- tool calls exactly as each task specifies. Empty (default) adds nothing.
+-- Up to 500 characters after trimming.
+
+-- quorum.config.set("response.style", "日本語で、くだけた口調で答える")
+
 -- ==================== Execution ====================
 -- Controls agent loop limits.
 

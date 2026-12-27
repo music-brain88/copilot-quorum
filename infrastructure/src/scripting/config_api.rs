@@ -59,15 +59,8 @@ pub fn register_config_api(
                 guard.config_get(&key).ok()
             };
 
-            // Set new value
-            {
-                let mut guard = config
-                    .lock()
-                    .map_err(|e| LuaError::external(format!("config lock poisoned: {}", e)))?;
-                guard
-                    .config_set(&key, lua_value.clone())
-                    .map_err(|e| LuaError::external(e.to_string()))?;
-            }
+            // Set new value, then read back what was stored
+            let new_value = set_and_read_back(&config, &key, lua_value)?;
 
             // Fire ConfigChanged event
             let data = lua.create_table()?;
@@ -75,7 +68,7 @@ pub fn register_config_api(
             if let Some(old) = old_value {
                 data.set("old_value", push_config_value(lua, old)?)?;
             }
-            data.set("new_value", push_config_value(lua, lua_value)?)?;
+            data.set("new_value", push_config_value(lua, new_value)?)?;
 
             let bus = event_bus
                 .lock()
@@ -142,14 +135,7 @@ pub fn register_config_api(
                     guard.config_get(&key).ok()
                 };
 
-                {
-                    let mut guard = config_for_newindex
-                        .lock()
-                        .map_err(|e| LuaError::external(format!("config lock poisoned: {}", e)))?;
-                    guard
-                        .config_set(&key, lua_value.clone())
-                        .map_err(|e| LuaError::external(e.to_string()))?;
-                }
+                let new_value = set_and_read_back(&config_for_newindex, &key, lua_value)?;
 
                 // Fire ConfigChanged event
                 let data = lua.create_table()?;
@@ -157,7 +143,7 @@ pub fn register_config_api(
                 if let Some(old) = old_value {
                     data.set("old_value", push_config_value(lua, old)?)?;
                 }
-                data.set("new_value", push_config_value(lua, lua_value)?)?;
+                data.set("new_value", push_config_value(lua, new_value)?)?;
 
                 let bus = event_bus_for_newindex
                     .lock()
@@ -174,6 +160,26 @@ pub fn register_config_api(
     quorum.set("config", config_table)?;
 
     Ok(())
+}
+
+/// Set `key` to `value`, then read back the stored value, under one lock.
+///
+/// `ConfigChanged` reports the stored value as `new_value` rather than the
+/// value Lua passed, because `config_set` may normalize it: `response.style`
+/// trims surrounding whitespace, so a blank style is stored as `""` (#353).
+/// Falls back to `value` if the key cannot be read back.
+fn set_and_read_back(
+    config: &Mutex<dyn ConfigAccessorPort>,
+    key: &str,
+    value: ConfigValue,
+) -> LuaResult<ConfigValue> {
+    let mut guard = config
+        .lock()
+        .map_err(|e| LuaError::external(format!("config lock poisoned: {}", e)))?;
+    guard
+        .config_set(key, value.clone())
+        .map_err(|e| LuaError::external(e.to_string()))?;
+    Ok(guard.config_get(key).unwrap_or(value))
 }
 
 /// Convert a `ConfigValue` into a Lua value within a Lua context.
@@ -351,6 +357,59 @@ mod tests {
         assert!(keys.contains(&"agent.consensus_level".to_string()));
     }
 
+    /// `response.style` (#353) through the real `QuorumConfig`: Lua can read,
+    /// write and list it, and an over-long value is a Lua error.
+    #[test]
+    fn test_response_style_with_quorum_config() {
+        let lua = Lua::new();
+        let quorum = lua.create_table().unwrap();
+        let config: Arc<Mutex<dyn ConfigAccessorPort>> =
+            Arc::new(Mutex::new(quorum_application::QuorumConfig::default()));
+        let event_bus = Arc::new(Mutex::new(EventBus::new()));
+
+        register_config_api(&lua, &quorum, config, event_bus).unwrap();
+        lua.globals().set("quorum", &quorum).unwrap();
+
+        let initial: String = lua
+            .load(r#"quorum.config.get("response.style")"#)
+            .eval()
+            .unwrap();
+        assert_eq!(initial, "");
+
+        lua.load(r#"quorum.config.set("response.style", "日本語で、くだけた口調で答える")"#)
+            .exec()
+            .unwrap();
+        let style: String = lua
+            .load(r#"quorum.config.get("response.style")"#)
+            .eval()
+            .unwrap();
+        assert_eq!(style, "日本語で、くだけた口調で答える");
+
+        let listed: bool = lua
+            .load(
+                r#"
+            for _, k in ipairs(quorum.config.keys()) do
+                if k == "response.style" then return true end
+            end
+            return false
+        "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(listed);
+
+        // 501 characters (Lua's string.rep repeats the 3-byte "あ")
+        let too_long = lua
+            .load(r#"quorum.config.set("response.style", string.rep("あ", 501))"#)
+            .exec();
+        assert!(too_long.is_err());
+        let kept: String = lua
+            .load(r#"quorum.config.get("response.style")"#)
+            .eval()
+            .unwrap();
+        assert_eq!(kept, "日本語で、くだけた口調で答える");
+    }
+
     #[test]
     fn test_config_set_fires_event() {
         let lua = Lua::new();
@@ -384,6 +443,84 @@ mod tests {
         assert_eq!(changed_key, "agent.strategy");
         let changed_new: String = lua.globals().get("changed_new").unwrap();
         assert_eq!(changed_new, "debate");
+    }
+
+    /// Lua with the real `QuorumConfig` and a `ConfigChanged` listener that
+    /// stores `data.new_value` in `_G.changed_new`.
+    fn lua_with_quorum_config_listener() -> Lua {
+        let lua = Lua::new();
+        let quorum = lua.create_table().unwrap();
+        let config: Arc<Mutex<dyn ConfigAccessorPort>> =
+            Arc::new(Mutex::new(quorum_application::QuorumConfig::default()));
+        let event_bus = Arc::new(Mutex::new(EventBus::new()));
+
+        let callback = lua
+            .load(r#"function(data) _G.changed_new = data.new_value end"#)
+            .eval::<LuaFunction>()
+            .unwrap();
+        let key = lua.create_registry_value(callback).unwrap();
+        event_bus.lock().unwrap().register("ConfigChanged", key);
+
+        register_config_api(&lua, &quorum, config, event_bus).unwrap();
+        lua.globals().set("quorum", &quorum).unwrap();
+        lua
+    }
+
+    /// Run `script`, then return the `new_value` the listener received.
+    fn changed_new_after(lua: &Lua, script: &str) -> String {
+        lua.globals().set("changed_new", LuaValue::Nil).unwrap();
+        lua.load(script).exec().unwrap();
+        lua.globals().get("changed_new").unwrap()
+    }
+
+    /// A blank `response.style` is stored as `""`, and `ConfigChanged`
+    /// reports that stored value, not the blank string Lua passed (#353).
+    #[test]
+    fn test_config_changed_reports_stored_value_for_blank_response_style() {
+        let lua = lua_with_quorum_config_listener();
+        assert_eq!(
+            changed_new_after(&lua, r#"quorum.config.set("response.style", "   ")"#),
+            ""
+        );
+        assert_eq!(
+            changed_new_after(&lua, r#"quorum.config["response.style"] = " \n\t ""#),
+            ""
+        );
+    }
+
+    /// A `response.style` with surrounding whitespace is stored trimmed, and
+    /// `ConfigChanged` reports the trimmed value (#353).
+    #[test]
+    fn test_config_changed_reports_trimmed_response_style() {
+        let lua = lua_with_quorum_config_listener();
+        assert_eq!(
+            changed_new_after(
+                &lua,
+                r#"quorum.config.set("response.style", "  日本語で答える \n")"#
+            ),
+            "日本語で答える"
+        );
+        assert_eq!(
+            changed_new_after(
+                &lua,
+                r#"quorum.config["response.style"] = "\tくだけた口調で答える  ""#
+            ),
+            "くだけた口調で答える"
+        );
+    }
+
+    /// Other keys report the value that was set, as before.
+    #[test]
+    fn test_config_changed_new_value_unchanged_for_other_keys() {
+        let lua = lua_with_quorum_config_listener();
+        assert_eq!(
+            changed_new_after(&lua, r#"quorum.config.set("review.quorum", "all")"#),
+            "all"
+        );
+        assert_eq!(
+            changed_new_after(&lua, r#"quorum.config["review.quorum"] = "majority""#),
+            "majority"
+        );
     }
 
     #[test]

@@ -36,7 +36,7 @@ pub fn lookup_key(key: &str) -> Option<&'static ConfigKeyInfo> {
     KNOWN_KEYS.iter().find(|k| k.key == key)
 }
 
-static KNOWN_KEYS: [ConfigKeyInfo; 35] = [
+static KNOWN_KEYS: [ConfigKeyInfo; 36] = [
     // ==================== agent.* (SessionMode + AgentPolicy) ====================
     ConfigKeyInfo {
         key: "agent.consensus_level",
@@ -258,6 +258,13 @@ static KNOWN_KEYS: [ConfigKeyInfo; 35] = [
         mutability: Mutability::Mutable,
         valid_values: &["majority", "all"],
     },
+    // ==================== response.* ====================
+    ConfigKeyInfo {
+        key: "response.style",
+        description: "How models write their responses (language and tone), appended to every session's system prompt; empty adds nothing",
+        mutability: Mutability::Mutable,
+        valid_values: &[],
+    },
 ];
 
 #[cfg(test)]
@@ -286,12 +293,12 @@ mod tests {
 
     #[test]
     fn test_all_keys_mutable() {
-        // All 35 keys are mutable
+        // All 36 keys are mutable
         let mutable: Vec<_> = known_keys()
             .iter()
             .filter(|k| k.mutability == Mutability::Mutable)
             .collect();
-        assert_eq!(mutable.len(), 35);
+        assert_eq!(mutable.len(), 36);
     }
 
     #[test]
@@ -369,5 +376,13 @@ mod tests {
         let quorum = lookup_key("review.quorum").unwrap();
         assert_eq!(quorum.mutability, Mutability::Mutable);
         assert_eq!(quorum.valid_values, &["majority", "all"]);
+    }
+
+    #[test]
+    fn test_response_style_key() {
+        let style = lookup_key("response.style").unwrap();
+        assert_eq!(style.mutability, Mutability::Mutable);
+        // Freeform: any language and tone the user writes
+        assert!(style.valid_values.is_empty());
     }
 }
