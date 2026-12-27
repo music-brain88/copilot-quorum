@@ -122,6 +122,13 @@ fn verdict_line(line: &str) -> Option<ReviewVerdict> {
 /// approval, and a plan review that says "I would APPROVE once the tests are
 /// added" without a verdict line is not.
 ///
+/// Lines inside a fenced code block are never verdict lines, so an example
+/// quoted from the prompt (` ``` ` … `VERDICT: APPROVE` … ` ``` `) is not a
+/// vote. A fence opens on a line starting with three or more backticks or
+/// tildes and closes on a line of only the same marker, at least as long; a
+/// fence that is never closed runs to the end of the response. A one-line
+/// code span (`` `VERDICT: APPROVE` ``) outside a fence is still read.
+///
 /// # Returns
 ///
 /// - [`ReviewVerdict::Approve`] / [`ReviewVerdict::Reject`] when every
@@ -146,7 +153,21 @@ fn verdict_line(line: &str) -> Option<ReviewVerdict> {
 /// ```
 pub fn parse_review_verdict(response: &str) -> ReviewVerdict {
     let mut declared: Option<ReviewVerdict> = None;
-    for verdict in response.lines().filter_map(verdict_line) {
+    let mut open_fence: Option<CodeFence> = None;
+    for line in response.lines() {
+        if let Some(fence) = open_fence {
+            if fence.is_closed_by(line) {
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = CodeFence::opened_by(line) {
+            open_fence = Some(fence);
+            continue;
+        }
+        let Some(verdict) = verdict_line(line) else {
+            continue;
+        };
         match declared {
             None => declared = Some(verdict),
             Some(previous) if previous == verdict => {}
@@ -154,6 +175,46 @@ pub fn parse_review_verdict(response: &str) -> ReviewVerdict {
         }
     }
     declared.unwrap_or(ReviewVerdict::NoVerdict)
+}
+
+/// An open Markdown fenced code block: its marker (`` ` `` or `~`) and the
+/// length of the marker run that opened it.
+///
+/// [`parse_review_verdict`] skips every line inside one, so a verdict line
+/// quoted as an example is not read as a vote.
+#[derive(Debug, Clone, Copy)]
+struct CodeFence {
+    marker: char,
+    len: usize,
+}
+
+impl CodeFence {
+    /// The fence `line` opens, if it starts (after leading whitespace) with
+    /// three or more backticks or tildes.
+    ///
+    /// As in CommonMark, a backtick run followed by another backtick on the
+    /// same line (```` ```VERDICT: APPROVE``` ````) is a code span, not a
+    /// fence.
+    fn opened_by(line: &str) -> Option<Self> {
+        let trimmed = line.trim_start();
+        let marker = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+        let len = trimmed.chars().take_while(|&c| c == marker).count();
+        if len < 3 {
+            return None;
+        }
+        // `marker` is ASCII, so `len` characters are `len` bytes.
+        if marker == '`' && trimmed[len..].contains('`') {
+            return None;
+        }
+        Some(Self { marker, len })
+    }
+
+    /// Whether `line` closes this fence: nothing but the same marker, at
+    /// least as many as opened it, around optional whitespace.
+    fn is_closed_by(&self, line: &str) -> bool {
+        let trimmed = line.trim();
+        trimmed.len() >= self.len && trimmed.chars().all(|c| c == self.marker)
+    }
 }
 
 /// Parse a final review response looking for SUCCESS/FAILURE indicators.
@@ -862,6 +923,83 @@ Here is my evaluation:
         assert_eq!(
             parse_review_verdict("確認するね。"),
             ReviewVerdict::NoVerdict
+        );
+    }
+
+    // ==================== parse_review_verdict: fenced code blocks (#361) ====================
+
+    #[test]
+    fn test_review_verdict_fenced_approve_without_outside_line_is_no_verdict() {
+        // A quoted prompt example is not a vote; the closing sentence asks
+        // for a change but declares no verdict.
+        let response = "The prompt asks for a line like this:\n\n\
+                        ```\nVERDICT: APPROVE\n```\n\n\
+                        This action is unsafe; please change it before running.";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+    }
+
+    #[test]
+    fn test_review_verdict_fenced_approve_with_outside_reject_is_reject() {
+        let response = "Example of the format:\n\n```text\nVERDICT: APPROVE\n```\n\n\
+                        Step 2 deletes the backup.\n\nVERDICT: REJECT";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Reject);
+    }
+
+    #[test]
+    fn test_review_verdict_outside_approve_with_fenced_reject_example_is_approve() {
+        let response = "If it were unsafe I would write:\n\n```\nVERDICT: REJECT\n```\n\n\
+                        It is safe.\n\nVERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Approve);
+    }
+
+    #[test]
+    fn test_review_verdict_unclosed_fence_hides_its_lines() {
+        let response = "Here is the format:\n\n```\nVERDICT: APPROVE\n";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+        // A line after the unclosed fence is inside it too.
+        let response = "```markdown\nVERDICT: APPROVE\n\nVERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+    }
+
+    #[test]
+    fn test_review_verdict_tilde_fence_hides_its_lines() {
+        let response = "~~~\nVERDICT: APPROVE\n~~~\n\nNeeds a test first.";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+        let response = "~~~\nVERDICT: REJECT\n~~~\n\nVERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Approve);
+    }
+
+    #[test]
+    fn test_review_verdict_fence_closes_only_on_same_marker_run() {
+        // A `~~~` line does not close a backtick fence, and a shorter or
+        // labelled backtick line does not close a longer one.
+        for response in [
+            "```\n~~~\nVERDICT: APPROVE\n",
+            "````\n```\nVERDICT: APPROVE\n",
+            "```\n```rust\nVERDICT: APPROVE\n",
+        ] {
+            assert_eq!(
+                parse_review_verdict(response),
+                ReviewVerdict::NoVerdict,
+                "{response:?}"
+            );
+        }
+        // A longer closing run closes the fence.
+        let response = "```\nVERDICT: REJECT\n`````\n\nVERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Approve);
+    }
+
+    #[test]
+    fn test_review_verdict_one_line_code_span_is_still_read() {
+        assert_eq!(
+            parse_review_verdict("Looks fine.\n\n`VERDICT: APPROVE`"),
+            ReviewVerdict::Approve
+        );
+        // Three backticks on both sides of the line make a code span, not a
+        // fence (as in CommonMark).
+        assert_eq!(
+            parse_review_verdict("Looks fine.\n\n```VERDICT: REJECT```"),
+            ReviewVerdict::Reject
         );
     }
 

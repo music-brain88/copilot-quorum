@@ -1826,6 +1826,27 @@ mod tests {
                 response: "手順 3 がバックアップなしでファイルを消すので、承認できません。\n\nVERDICT: REJECT",
                 approved: false,
             },
+            // #361 review: a verdict line quoted inside a fenced code block
+            // is an example, not a vote.
+            VerdictCase {
+                name: "fenced APPROVE example, closing sentence asks for a change",
+                response: "The prompt says to end with a line like:\n\n```\nVERDICT: APPROVE\n```\n\n\
+                           This action writes outside the project directory, so it is not \
+                           safe. Please change the path before running it.",
+                approved: false,
+            },
+            VerdictCase {
+                name: "fenced APPROVE example, REJECT verdict line outside",
+                response: "Format example:\n\n```text\nVERDICT: APPROVE\n```\n\n\
+                           The path is wrong.\n\nVERDICT: REJECT",
+                approved: false,
+            },
+            VerdictCase {
+                name: "fenced REJECT example, APPROVE verdict line outside",
+                response: "Had it been unsafe I would write:\n\n```\nVERDICT: REJECT\n```\n\n\
+                           It is safe.\n\nVERDICT: APPROVE",
+                approved: true,
+            },
         ]
     }
 
