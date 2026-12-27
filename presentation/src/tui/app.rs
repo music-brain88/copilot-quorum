@@ -463,14 +463,32 @@ impl TuiApp {
 
     /// Run the TUI main loop
     pub async fn run(&mut self) -> io::Result<()> {
-        // Validate the remote-control socket path (--listen) up front, before
-        // touching the terminal. A too-long path otherwise fails deep in libc
-        // bind() with the opaque "SUN_LEN" message *after* raw mode is enabled,
-        // corrupting the screen; validating here surfaces a friendly error on a
-        // clean terminal. (#272)
-        if let Some(path) = &self.listen_path {
-            super::remote::validate_socket_path(path)?;
-        }
+        // Open the remote-control socket (--listen) up front, before touching
+        // the terminal. `spawn_listener` validates the path length (#272) and
+        // refuses a path that holds a non-socket file or a socket another
+        // instance is serving (#335); failing *after* raw mode is enabled would
+        // corrupt the screen, so doing it here surfaces the error on a clean
+        // terminal. Requests that arrive before the loop starts just queue up
+        // in `remote_rx`. Without a listener the channel simply never yields
+        // (all senders dropped → branch disabled).
+        //
+        // `_socket_guard` removes the socket file when this function returns,
+        // whichever way it returns. (#335)
+        let (remote_tx, mut remote_rx) = mpsc::unbounded_channel::<super::remote::RemoteRequest>();
+        let _socket_guard = match &self.listen_path {
+            Some(path) => Some(super::remote::spawn_listener(path.clone(), remote_tx)?),
+            None => {
+                drop(remote_tx);
+                None
+            }
+        };
+
+        // Raw mode turns the Ctrl+C keystroke into a key event (handled as
+        // Quit), but a SIGINT/SIGTERM sent by another process would still kill
+        // the process without restoring the terminal or removing the socket
+        // file. Listen for them and leave the loop normally instead. (#335)
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
         // Setup terminal
         enable_raw_mode()?;
@@ -513,16 +531,6 @@ impl TuiApp {
         );
         let mut event_stream = EventStream::new();
         let mut tick = tokio::time::interval(Duration::from_millis(250));
-
-        // Remote control socket (--listen). The receiver participates in the
-        // select! loop below; without a listener the channel simply never
-        // yields (all senders dropped → branch disabled).
-        let (remote_tx, mut remote_rx) = mpsc::unbounded_channel::<super::remote::RemoteRequest>();
-        if let Some(path) = &self.listen_path {
-            super::remote::spawn_listener(path.clone(), remote_tx)?;
-        } else {
-            drop(remote_tx);
-        }
 
         // Send welcome
         let _ = self.cmd_tx.send(TuiCommand::HandleCommand {
@@ -600,6 +608,14 @@ impl TuiApp {
                 _ = tick.tick() => {
                     state.expire_flash(Duration::from_secs(5));
                 }
+
+                // Graceful shutdown on signals from other processes (#335)
+                _ = tokio::signal::ctrl_c() => {
+                    break;
+                }
+                _ = sigterm.recv() => {
+                    break;
+                }
             }
         }
 
@@ -655,8 +671,10 @@ impl TuiApp {
         // Remote control socket (--listen). Unlike `run()`, this is not
         // optional here — headless with no listener would be unoperable,
         // which is why `--headless` requires `--listen` up front.
+        // `_socket_guard` removes the socket file when this function returns
+        // (`:qa`, SIGINT, SIGTERM, or an error). (#335)
         let (remote_tx, mut remote_rx) = mpsc::unbounded_channel::<super::remote::RemoteRequest>();
-        super::remote::spawn_listener(path, remote_tx)?;
+        let _socket_guard = super::remote::spawn_listener(path, remote_tx)?;
 
         // No terminal to catch Ctrl+C as a raw-mode key event, so listen for
         // the process signals directly.
@@ -766,13 +784,16 @@ impl TuiApp {
 
         let mut tick = tokio::time::interval(Duration::from_millis(250));
 
+        // `_socket_guard` removes the socket file when this function returns,
+        // whichever way it returns. (#335)
         let (remote_tx, mut remote_rx) = mpsc::unbounded_channel::<super::remote::RemoteRequest>();
-        if let Some(path) = self.listen_path.clone() {
-            super::remote::validate_socket_path(&path)?;
-            super::remote::spawn_listener(path, remote_tx)?;
-        } else {
-            drop(remote_tx);
-        }
+        let _socket_guard = match self.listen_path.clone() {
+            Some(path) => Some(super::remote::spawn_listener(path, remote_tx)?),
+            None => {
+                drop(remote_tx);
+                None
+            }
+        };
 
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

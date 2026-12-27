@@ -80,6 +80,43 @@ copilot-quorum rpc --socket /tmp/quorum.sock command.exec '{"command": "q!"}'
 
 ---
 
+## Socket File / ソケットファイルの扱い (#335)
+
+`--listen <PATH>` で開くソケットファイルを、TUI は次の 3 つの規則で扱います。
+通常の TUI(`run()`)、ヘッドレス(`run_headless()`)、`run_headless_until()`(`review`
+サブコマンドが使う。ソケットは呼び出し元が指定したときだけ開く)のどれで起動しても、規則は同じです。3 つ目の規則(既存のソケット)は、
+接続できるかどうかで表の 2 行に分けています。
+
+| 起動時・終了時の状況 | TUI の動作 |
+|---|---|
+| 正常終了(`:q!` / `:qa` / SIGINT / SIGTERM) | TUI は自分が作ったソケットファイルを削除します |
+| 起動時、`<PATH>` にソケット以外のファイル(通常ファイル・ディレクトリ・シンボリックリンク等)がある | TUI はファイルを削除せず、エラーを出して起動を止めます |
+| 起動時、`<PATH>` が既存のソケットで、接続できる | 別のインスタンスが使用中だと判断し、エラーを出して起動を止めます。先に動いているインスタンスはそのまま応答し続けます |
+| 起動時、`<PATH>` が既存のソケットで、接続を拒否される | 前回の実行が残したファイルだと判断し、削除してから起動します |
+
+- 終了時の削除は、TUI が起動時に作ったソケットと同じファイル(デバイス番号と
+  inode が一致するもの)にだけ行います。実行中に誰かが同じパスへ別のファイルを
+  置いた場合、TUI はそのファイルを削除しません
+- `kill -9`(SIGKILL)やクラッシュで終了したときは、ソケットファイルが残ります。
+  次に同じパスで起動したときに、表の最後の行の規則で片付けます
+- 通常の TUI は raw mode に入る前にソケットを開くので、上のエラーは崩れていない
+  端末に表示されます
+- ソケットのパーミッションは `0600` です(作成したユーザーだけが接続できます)
+
+エラーの例:
+
+```console
+$ copilot-quorum --headless --listen /tmp/q/regular.txt
+Error: --listen に指定したパス /tmp/q/regular.txt には既に通常ファイルがあるため、ソケットを作れません。このファイルは削除していません。別のパスを指定してください。
+
+$ copilot-quorum --headless --listen /tmp/q/q.sock   # 別のインスタンスが使用中
+Error: --listen に指定したソケット /tmp/q/q.sock は、別のインスタンスが使用中です(接続に応答がありました)。先に動いているインスタンスを終了するか、別のパスを指定してください。
+```
+
+実装: `spawn_listener` / `prepare_socket_path` / `SocketGuard`(`presentation/src/tui/remote.rs`)。
+
+---
+
 ## Methods
 
 | Method | Params | 説明 |
@@ -162,4 +199,4 @@ AI エージェントが「見る → 変更する → 結果を確認する」�
 - [How to Use the TUI](../how-to/use-the-tui.md) - キーボードでの操作方法
 - [CLI Reference](./cli.md) - `--listen` / `--headless` / `rpc` サブコマンド
 
-<!-- LLM Context: Remote Control API。--listen <socket> で JSON-RPC 2.0 (LSP Content-Length フレーミング)。Methods: state.get, panes.list, pane.read, input.send, command.exec, interaction.spawn(form: agent|ask|discuss|review), interaction.activate, hil.respond, screen.capture(TestBackend オフスクリーン描画), layout.get/set, route.set, keys.feed(キーボードと同一ディスパッチ、$EDITOR 抑制), rpc.discover(全メソッド一覧+params_schema+api_version), commands.list(builtin+Lua quorum.command.register), config.keys/get/set(ConfigAccessorPort経由、Lua/`:config`と挙動同一), keymaps.list(builtin+Lua quorum.keymap.set)。socket 0600、TCP なし。実装: presentation/src/tui/remote.rs(METHODS テーブルが dispatch と rpc.discover の single source of truth)、command_registry.rs、keymap_registry.rs。クライアント: `copilot-quorum rpc --socket PATH method [params]`(ビルトイン、#302)。scripts/tui-rpc.py はプロトコル参照実装として引き続き存在(同じワイヤ形式)。--headless（#303）: raw mode/alternate screen/EventStream/terminal.draw なしで同じイベントループ・TuiState を --listen 経由のみで提供。--listen 必須（clap requires）。screen.capture 既定 80x24。:q!/:qa/SIGINT/SIGTERM で終了。実装: TuiApp::run_headless (presentation/src/tui/app.rs)。TuiApp::run_headless_until(interaction_id)（#300）: --listen 任意、特定の interaction の完了(InteractionCompletedEvent.result)または失敗(*Error UiEvent)を待って InteractionOutcome を返す。copilot-quorum review サブコマンド（cli/src/review.rs）が使用。 -->
+<!-- LLM Context: Remote Control API。--listen <socket> で JSON-RPC 2.0 (LSP Content-Length フレーミング)。Methods: state.get, panes.list, pane.read, input.send, command.exec, interaction.spawn(form: agent|ask|discuss|review), interaction.activate, hil.respond, screen.capture(TestBackend オフスクリーン描画), layout.get/set, route.set, keys.feed(キーボードと同一ディスパッチ、$EDITOR 抑制), rpc.discover(全メソッド一覧+params_schema+api_version), commands.list(builtin+Lua quorum.command.register), config.keys/get/set(ConfigAccessorPort経由、Lua/`:config`と挙動同一), keymaps.list(builtin+Lua quorum.keymap.set)。socket 0600、TCP なし。ソケットファイル（#335）: 正常終了(:q!/:qa/SIGINT/SIGTERM)で自分が作ったファイルだけ削除(SocketGuard、dev/inode 一致時のみ)。起動時、ソケット以外の既存ファイルはエラーで停止し削除しない。既存ソケットは connect で判定し、接続できれば使用中としてエラー、拒否なら残骸として削除して bind。実装: presentation/src/tui/remote.rs(METHODS テーブルが dispatch と rpc.discover の single source of truth)、command_registry.rs、keymap_registry.rs。クライアント: `copilot-quorum rpc --socket PATH method [params]`(ビルトイン、#302)。scripts/tui-rpc.py はプロトコル参照実装として引き続き存在(同じワイヤ形式)。--headless（#303）: raw mode/alternate screen/EventStream/terminal.draw なしで同じイベントループ・TuiState を --listen 経由のみで提供。--listen 必須（clap requires）。screen.capture 既定 80x24。:q!/:qa/SIGINT/SIGTERM で終了。実装: TuiApp::run_headless (presentation/src/tui/app.rs)。TuiApp::run_headless_until(interaction_id)（#300）: --listen 任意、特定の interaction の完了(InteractionCompletedEvent.result)または失敗(*Error UiEvent)を待って InteractionOutcome を返す。copilot-quorum review サブコマンド（cli/src/review.rs）が使用。 -->
