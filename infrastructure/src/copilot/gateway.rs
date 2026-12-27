@@ -199,7 +199,7 @@ impl LlmGateway for CopilotLlmGateway {
         let session = CopilotSession::new_text_only(
             Arc::clone(&self.router),
             model.clone(),
-            Some(system_prompt.to_string()),
+            system_prompt.to_string(),
         )
         .await
         .map_err(map_session_error)?;

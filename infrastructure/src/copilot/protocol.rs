@@ -144,13 +144,28 @@ pub struct CreateSessionParams {
 }
 
 /// System message configuration matching the official Copilot SDK format.
-///
-/// - `"append"`: adds to the CLI's default system prompt
-/// - `"replace"`: completely replaces the default system prompt
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemMessageConfig {
-    pub mode: String,
+    pub mode: SystemMessageMode,
     pub content: String,
+}
+
+/// How [`SystemMessageConfig::content`] relates to the Copilot CLI's default
+/// system prompt.
+///
+/// The default system prompt encourages tool use and carries the user's
+/// Copilot CLI custom instructions, so sessions that disable every built-in
+/// tool should use [`Replace`](Self::Replace) (#349).
+///
+/// Copilot CLI の既定の system prompt は道具の使用を促す文と利用者のカスタム指示を
+/// 含むため、組み込みの道具をすべて無効にしたセッションは `Replace` を使う(#349)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SystemMessageMode {
+    /// `"append"`: adds to the CLI's default system prompt.
+    Append,
+    /// `"replace"`: completely replaces the default system prompt.
+    Replace,
 }
 
 /// Tool definition for the Copilot CLI session (**Native Tool Use**).
@@ -496,7 +511,7 @@ mod tests {
             model: Some("claude-sonnet-4.5".to_string()),
             system_prompt: Some("test prompt".to_string()),
             system_message: Some(SystemMessageConfig {
-                mode: "append".to_string(),
+                mode: SystemMessageMode::Append,
                 content: "test prompt".to_string(),
             }),
             tools: None,
@@ -508,6 +523,18 @@ mod tests {
         assert_eq!(json["systemPrompt"], "test prompt");
         assert_eq!(json["systemMessage"]["mode"], "append");
         assert_eq!(json["systemMessage"]["content"], "test prompt");
+    }
+
+    #[test]
+    fn system_message_mode_replace_serializes_lowercase() {
+        let config = SystemMessageConfig {
+            mode: SystemMessageMode::Replace,
+            content: "test prompt".to_string(),
+        };
+
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["mode"], "replace");
+        assert_eq!(json["content"], "test prompt");
     }
 
     #[test]

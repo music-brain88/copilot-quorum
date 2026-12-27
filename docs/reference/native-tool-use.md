@@ -69,6 +69,8 @@ CopilotSession
 5. `send_tool_results()` → 保存された `pending_tool_call` の `request_id` で JSON-RPC レスポンスを返送
 6. 次の `read_streaming_for_tools()` で再びツール呼び出しまたは終了を待機
 
+**system message の渡し方**：組み込みの道具をすべて無効にするテキスト専用セッション(`new_text_only`。審査役、`review` の統合役、Agent の実行の要約が使う)は、`session.create` の `systemMessage` を `mode: "replace"` で渡す。これにより、道具の使用を促す Copilot CLI の既定の system prompt と利用者のカスタム指示は、そのセッションに入らない(#349)。それ以外のセッション(`new_with_system_prompt`、`new_with_observer`、`send_with_tools()` が作るツールセッション)は `mode: "append"` で既定の system prompt に足す。`new_with_observer` は Ensemble Planning で `send_with_tools()` から `create_plan` の道具を受け取るため、追記のまま残している。
+
 定義ファイル: `infrastructure/src/copilot/session.rs`
 
 ---
