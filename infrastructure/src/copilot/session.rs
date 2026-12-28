@@ -28,7 +28,7 @@
 use crate::copilot::error::{CopilotError, Result};
 use crate::copilot::protocol::{
     CopilotToolDefinition, CreateSessionParams, JsonRpcRequest, JsonRpcResponseOut, SendParams,
-    SystemMessageConfig, SystemMessageMode, ToolCallResult,
+    SessionEventOptions, SystemMessageConfig, SystemMessageMode, ToolCallResult,
 };
 use crate::copilot::router::{MessageRouter, SessionChannel};
 use crate::copilot::transport::StreamingOutcome;
@@ -131,18 +131,36 @@ enum SessionKind<'a> {
     /// (e.g. `create_plan` in Ensemble Planning) passes the same prompt to a
     /// separate tool session, which `create_tool_session_and_send` creates
     /// without `availableTools`, so built-in tools stay available there.
+    /// The session asks the CLI for streamed deltas, so that the observer
+    /// receives the response chunk by chunk (#366).
     Streaming(Option<&'a str>),
     /// [`CopilotSession::new_text_only`]: no tools at all, so the system prompt
     /// replaces the default one that encourages tool use (#349).
     TextOnly(&'a str),
 }
 
+/// The `events` option of `session.create` for a session whose response is
+/// read for a [`StreamObserver`] or not.
+///
+/// A session with an observer asks the CLI for `assistant.message_delta`
+/// events, so the observer receives each chunk as the model writes it (#366).
+/// A session without one omits `events`: its caller waits for the whole
+/// response anyway, so its `session.create` stays as it was.
+fn stream_events(has_observer: bool) -> Option<SessionEventOptions> {
+    has_observer.then_some(SessionEventOptions { streaming: true })
+}
+
 /// Build the `session.create` parameters for a session constructor.
 fn session_params(model: &Model, kind: SessionKind<'_>) -> CreateSessionParams {
-    let (system_prompt, mode, available_tools) = match kind {
-        SessionKind::BuiltInTools(prompt) => (prompt, SystemMessageMode::Append, None),
-        SessionKind::Streaming(prompt) => (prompt, SystemMessageMode::Append, Some(vec![])),
-        SessionKind::TextOnly(prompt) => (Some(prompt), SystemMessageMode::Replace, Some(vec![])),
+    let (system_prompt, mode, available_tools, has_observer) = match kind {
+        SessionKind::BuiltInTools(prompt) => (prompt, SystemMessageMode::Append, None, false),
+        SessionKind::Streaming(prompt) => (prompt, SystemMessageMode::Append, Some(vec![]), true),
+        SessionKind::TextOnly(prompt) => (
+            Some(prompt),
+            SystemMessageMode::Replace,
+            Some(vec![]),
+            false,
+        ),
     };
 
     CreateSessionParams {
@@ -154,6 +172,33 @@ fn session_params(model: &Model, kind: SessionKind<'_>) -> CreateSessionParams {
         }),
         tools: None,
         available_tools,
+        events: stream_events(has_observer),
+    }
+}
+
+/// Build the `session.create` parameters for the tool session that
+/// [`CopilotSession::create_tool_session_and_send`] creates.
+///
+/// The tool session keeps the CLI's built-in tools next to the passed ones
+/// (no `availableTools`) and appends the system prompt to the default one.
+/// It asks for streamed deltas when the session that creates it has an
+/// observer, which receives the tool session's chunks too.
+fn tool_session_params(
+    model: &Model,
+    system_prompt: Option<&str>,
+    tools: Vec<CopilotToolDefinition>,
+    has_observer: bool,
+) -> CreateSessionParams {
+    CreateSessionParams {
+        model: Some(model.to_string()),
+        system_prompt: system_prompt.map(str::to_string),
+        system_message: system_prompt.map(|content| SystemMessageConfig {
+            mode: SystemMessageMode::Append,
+            content: content.to_string(),
+        }),
+        tools: Some(tools),
+        available_tools: None,
+        events: stream_events(has_observer),
     }
 }
 
@@ -193,7 +238,9 @@ impl CopilotSession {
     /// Create a new session with a stream observer for real-time chunk delivery.
     ///
     /// The observer receives each text chunk as it arrives from the LLM,
-    /// enabling per-model live streaming in the TUI.
+    /// enabling per-model live streaming in the TUI. The session asks the CLI
+    /// for streamed deltas (`events.streaming`), without which the CLI sends
+    /// each message only once, whole, at the end of the turn (#366).
     ///
     /// Sends `availableTools: []` to disable Copilot CLI built-in tools in
     /// this session, so a model answering through `send()` (the three phases
@@ -417,21 +464,12 @@ impl CopilotSession {
         }
 
         // Create a new session with tools
-        let system_message = self
-            .system_prompt
-            .as_ref()
-            .map(|content| SystemMessageConfig {
-                mode: SystemMessageMode::Append,
-                content: content.clone(),
-            });
-
-        let params = CreateSessionParams {
-            model: Some(self.model.to_string()),
-            system_prompt: self.system_prompt.clone(),
-            system_message,
-            tools: Some(copilot_tools),
-            available_tools: None,
-        };
+        let params = tool_session_params(
+            &self.model,
+            self.system_prompt.as_deref(),
+            copilot_tools,
+            self.stream_observer.is_some(),
+        );
 
         let payload_size = serde_json::to_string(&params).map(|s| s.len()).unwrap_or(0);
         debug!("session.create payload: {} bytes", payload_size);
@@ -848,6 +886,103 @@ mod tests {
         let json = serde_json::to_value(&params).unwrap();
         assert_eq!(json["systemMessage"]["mode"], "append");
         assert!(json.get("availableTools").is_none());
+    }
+
+    /// The top-level keys of the `session.create` JSON, sorted.
+    fn top_level_keys(params: &CreateSessionParams) -> Vec<String> {
+        let json = serde_json::to_value(params).unwrap();
+        let mut keys: Vec<String> = json.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn streaming_session_asks_for_deltas_in_events() {
+        // #366: the session read for an observer asks the CLI for
+        // `assistant.message_delta` events, nested in `events`.
+        let params = session_params(
+            &Model::ClaudeSonnet55,
+            SessionKind::Streaming(Some("planning prompt")),
+        );
+
+        let json = serde_json::to_value(&params).unwrap();
+        assert_eq!(json["events"], serde_json::json!({ "streaming": true }));
+        assert!(json.get("streaming").is_none());
+        assert_eq!(json["availableTools"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn sessions_without_observer_keep_their_session_create_json() {
+        // #366: a session without an observer does not ask for deltas, so its
+        // `session.create` JSON has the same keys as before.
+        let cases = [
+            (
+                SessionKind::BuiltInTools(Some("agent prompt")),
+                vec!["model", "systemMessage", "systemPrompt"],
+            ),
+            (
+                SessionKind::TextOnly("review prompt"),
+                vec!["availableTools", "model", "systemMessage", "systemPrompt"],
+            ),
+        ];
+        for (kind, expected) in cases {
+            let params = session_params(&Model::ClaudeSonnet55, kind);
+            assert_eq!(params.events, None, "{kind:?}");
+            assert_eq!(top_level_keys(&params), expected, "{kind:?}");
+        }
+    }
+
+    fn create_plan_tool() -> CopilotToolDefinition {
+        CopilotToolDefinition {
+            name: "create_plan".to_string(),
+            description: "Create a plan".to_string(),
+            parameters: serde_json::json!({ "type": "object" }),
+            overrides_built_in_tool: false,
+        }
+    }
+
+    #[test]
+    fn tool_session_of_observed_session_asks_for_deltas() {
+        // #366: the observer of a streaming session also receives the chunks
+        // of the tool session that send_with_tools() creates.
+        let params = tool_session_params(
+            &Model::ClaudeSonnet55,
+            Some("planning prompt"),
+            vec![create_plan_tool()],
+            true,
+        );
+
+        let json = serde_json::to_value(&params).unwrap();
+        assert_eq!(json["events"], serde_json::json!({ "streaming": true }));
+        assert!(json.get("streaming").is_none());
+        assert_eq!(json["systemMessage"]["mode"], "append");
+        assert_eq!(json["tools"][0]["name"], "create_plan");
+        // Built-in tools stay available next to the passed tools.
+        assert!(json.get("availableTools").is_none());
+    }
+
+    #[test]
+    fn tool_session_without_observer_keeps_its_session_create_json() {
+        let params = tool_session_params(
+            &Model::ClaudeSonnet55,
+            Some("agent prompt"),
+            vec![create_plan_tool()],
+            false,
+        );
+
+        assert_eq!(params.events, None);
+        assert_eq!(
+            top_level_keys(&params),
+            vec!["model", "systemMessage", "systemPrompt", "tools"]
+        );
+
+        let without_prompt = tool_session_params(
+            &Model::ClaudeSonnet55,
+            None,
+            vec![create_plan_tool()],
+            false,
+        );
+        assert_eq!(top_level_keys(&without_prompt), vec!["model", "tools"]);
     }
 
     #[test]
