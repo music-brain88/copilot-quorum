@@ -158,6 +158,11 @@ working/blocked/idle を上位コックピット（herdr 等）へ自己申告�
 （スレッドもソケットも作られない）。詳細は
 [architecture.md の Supervisor Reporting](architecture.md#supervisor-reporting-309) を参照。
 
+`review` サブコマンドは、`supervisor.reporter` の値に関係なく herdr へ状態を申告しない
+（#354）。`review` は別の agent が持つ pane の中で呼ばれることが多いため、
+`pane.report_agent` も終了時の `pane.release_agent` も送らない。`supervisor.reporter`
+が効くのは、サブコマンドなしの経路（TUI・`--headless`・1 回の質問）だけである。
+
 ### `review.*` — headless `review` の定足数（#339）
 
 | キー | 型 | 説明 | デフォルト |
