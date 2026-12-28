@@ -26,7 +26,7 @@
 //! | `input.send`           | `{text: string}`                      | submit prompt to active pane |
 //! | `command.exec`         | `{command: string}`                   | run `:command` (e.g. "solo", "tabnew ask") |
 //! | `interaction.spawn`    | `{form: "agent"\|"ask"\|"discuss"\|"review", query: string}` | spawn interaction (new tab) |
-//! | `interaction.activate` | `{interaction_id: usize}`             | focus an interaction's tab |
+//! | `interaction.activate` | `{interaction_id: usize}`             | make the interaction's tab active (error if no tab is bound to it) |
 //! | `hil.respond`          | `{decision: "approve"\|"reject"}`     | answer a pending HiL modal |
 //!
 //! # Methods (Phase 2 — screen visibility & layout)
@@ -1461,8 +1461,15 @@ fn interaction_spawn(
     Ok(json!({"ok": true}))
 }
 
+/// Focus the tab bound to an interaction id — mirrors `gt`/`gT`
+/// (`KeyAction::NextTab`/`PrevTab` in `app_action_handler`): switch the TUI's
+/// active tab first, then sync the controller's active interaction (#365).
+///
+/// An id with no bound tab is rejected regardless of whether the controller
+/// knows it: the method's purpose is to focus a tab, so there is nothing to
+/// focus. In that case neither the active tab nor the controller is touched.
 fn interaction_activate(
-    _state: &mut TuiState,
+    state: &mut TuiState,
     ctx: &RemoteContext<'_>,
     params: &Value,
 ) -> Result<Value, RemoteError> {
@@ -1471,11 +1478,21 @@ fn interaction_activate(
         .get("interaction_id")
         .and_then(|v| v.as_u64())
         .ok_or_else(|| RemoteError::invalid_params("missing 'interaction_id' (number)"))?;
-    cmd_tx
-        .send(TuiCommand::ActivateInteraction(
-            quorum_domain::interaction::InteractionId(id as usize),
-        ))
-        .map_err(|_| RemoteError::failed("controller unavailable"))?;
+    let id = quorum_domain::interaction::InteractionId(id as usize);
+    let index = state
+        .tabs
+        .find_tab_index_by_interaction(id)
+        .ok_or_else(|| {
+            RemoteError::invalid_params(format!("no tab bound to interaction id {}", id.0))
+        })?;
+
+    let previous = state.tabs.active_index();
+    state.tabs.set_active_index(index);
+    if cmd_tx.send(TuiCommand::ActivateInteraction(id)).is_err() {
+        // Keep "error ⇒ nothing changed": undo the tab switch.
+        state.tabs.set_active_index(previous);
+        return Err(RemoteError::failed("controller unavailable"));
+    }
     Ok(json!({"ok": true}))
 }
 
@@ -1533,7 +1550,7 @@ mod tests {
     /// (which spawns a controller task and needs an LLM gateway).
     struct TestHarness {
         cmd_tx: mpsc::UnboundedSender<TuiCommand>,
-        _cmd_rx: mpsc::UnboundedReceiver<TuiCommand>,
+        cmd_rx: mpsc::UnboundedReceiver<TuiCommand>,
         pending_hil_tx: Arc<Mutex<Option<oneshot::Sender<HumanDecision>>>>,
         keymap: CustomKeymap,
         engine: Arc<dyn ScriptingEnginePort>,
@@ -1547,7 +1564,7 @@ mod tests {
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
             Self {
                 cmd_tx,
-                _cmd_rx: cmd_rx,
+                cmd_rx,
                 pending_hil_tx: Arc::new(Mutex::new(None)),
                 keymap: CustomKeymap::new(),
                 engine: Arc::new(NoScriptingEngine),
@@ -1571,6 +1588,91 @@ mod tests {
                 shared_config: &self.shared_config,
             }
         }
+    }
+
+    /// Two bound tabs: Agent(#10) at index 0, Ask(#20) at index 1 (active).
+    fn state_with_two_bound_tabs() -> TuiState {
+        use quorum_domain::interaction::InteractionId;
+        let mut state = TuiState::new();
+        assert!(
+            state
+                .tabs
+                .bind_interaction_id(InteractionForm::Agent, InteractionId(10))
+        );
+        state.tabs.create_tab(PaneKind::Interaction(
+            InteractionForm::Ask,
+            Some(InteractionId(20)),
+        ));
+        assert_eq!(state.tabs.active_index(), 1);
+        state
+    }
+
+    #[test]
+    fn interaction_activate_switches_tab_and_notifies_controller() {
+        use quorum_domain::interaction::InteractionId;
+        let mut harness = TestHarness::new();
+        let mut state = state_with_two_bound_tabs();
+
+        let result = dispatch(
+            &mut state,
+            &harness.ctx(),
+            "interaction.activate",
+            &json!({"interaction_id": 10}),
+        )
+        .unwrap();
+        assert_eq!(result, json!({"ok": true}));
+        // The TUI's active tab moved to the tab bound to #10 (#365) ...
+        assert_eq!(state.tabs.active_index(), 0);
+        assert_eq!(
+            state.tabs.active_pane().kind,
+            PaneKind::Interaction(InteractionForm::Agent, Some(InteractionId(10)))
+        );
+        // ... and the controller was told to activate the same interaction.
+        match harness.cmd_rx.try_recv() {
+            Ok(TuiCommand::ActivateInteraction(id)) => assert_eq!(id, InteractionId(10)),
+            other => panic!("expected ActivateInteraction, got ok={}", other.is_ok()),
+        }
+        assert!(harness.cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn interaction_activate_unbound_id_errors_without_side_effects() {
+        let mut harness = TestHarness::new();
+        let mut state = state_with_two_bound_tabs();
+
+        let err = dispatch(
+            &mut state,
+            &harness.ctx(),
+            "interaction.activate",
+            &json!({"interaction_id": 999}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("999"), "message: {}", err.message);
+        // Active tab unchanged, nothing sent to the controller.
+        assert_eq!(state.tabs.active_index(), 1);
+        assert!(harness.cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn interaction_activate_controller_gone_restores_tab() {
+        let mut harness = TestHarness::new();
+        let mut state = state_with_two_bound_tabs();
+        // Drop the receiver paired with `harness.cmd_tx` so the send fails.
+        let (_unused_tx, other_rx) = mpsc::unbounded_channel();
+        drop(std::mem::replace(&mut harness.cmd_rx, other_rx));
+
+        let err = dispatch(
+            &mut state,
+            &harness.ctx(),
+            "interaction.activate",
+            &json!({"interaction_id": 10}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, -32000);
+        assert_eq!(err.message, "controller unavailable");
+        // The tab switch is undone so an error leaves the state unchanged.
+        assert_eq!(state.tabs.active_index(), 1);
     }
 
     #[test]
