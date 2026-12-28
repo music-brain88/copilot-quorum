@@ -466,13 +466,16 @@ executor に分割されています：
 |------|------------|-------------|
 | `LocalContextLoader` | `ContextLoaderPort` | ローカルファイルシステムからのコンテキスト読み込み |
 
-読み込み対象ファイル（優先度順）:
+`load_known_files` の読み込み対象ファイル（優先度順）:
 1. `.quorum/context.md` - 生成されたQuorumコンテキスト
 2. `CLAUDE.md` - ローカルプロジェクト指示
-3. `~/.claude/CLAUDE.md` - グローバルClaude設定
-4. `README.md` - プロジェクトREADME
-5. `docs/**/*.md` - docsディレクトリ内の全Markdown
-6. `Cargo.toml`, `package.json`, `pyproject.toml` - ビルド設定
+3. `README.md` - プロジェクトREADME
+4. `docs/**/*.md` - docsディレクトリ内の全Markdown
+5. `Cargo.toml`, `package.json`, `pyproject.toml` - ビルド設定
+
+`~/.claude/CLAUDE.md`（グローバルClaude設定）はプロジェクトのファイルではないので、`load_known_files` は読まない。
+読むのは `load_home_claude_md` だけで、Agent の Context Gathering は `context.home_claude_md` が `true` のときだけこれを呼ぶ。
+読んだ文書は Primary Context にならず、探索を省かない。`/init` はこれを呼ばない（#367）。
 
 ### Logging Adapter
 

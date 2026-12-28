@@ -27,5 +27,7 @@
 //! [`ContextLoaderPort`]: quorum_application::ContextLoaderPort
 
 mod loader;
+#[cfg(test)]
+mod prompt_tests;
 
 pub use loader::LocalContextLoader;

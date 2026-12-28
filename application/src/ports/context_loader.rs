@@ -8,6 +8,8 @@
 //! The context loader is responsible for:
 //!
 //! - Loading known context files (CLAUDE.md, README.md, etc.)
+//! - Loading the user's global instructions (`~/.claude/CLAUDE.md`) when the
+//!   caller asks for them (#367)
 //! - Checking for the existence of the quorum context file
 //! - Writing generated context files
 //! - Building `ProjectContext` from loaded files
@@ -63,6 +65,8 @@ pub trait ContextLoaderPort: Send + Sync {
     ///
     /// This method scans the project directory for known context files
     /// (CLAUDE.md, README.md, Cargo.toml, etc.) and loads their contents.
+    /// It never reads `~/.claude/CLAUDE.md`, which is not a project file: the
+    /// caller reads it with [`Self::load_home_claude_md`] (#367).
     ///
     /// # Arguments
     ///
@@ -79,11 +83,29 @@ pub trait ContextLoaderPort: Send + Sync {
     ///
     /// 1. `.quorum/context.md` - Generated context
     /// 2. `CLAUDE.md` - Local project instructions
-    /// 3. `~/.claude/CLAUDE.md` - Global Claude config
-    /// 4. `README.md` - Project readme
-    /// 5. `docs/**/*.md` - Documentation files
-    /// 6. `Cargo.toml`, `package.json`, `pyproject.toml` - Build configs
+    /// 3. `README.md` - Project readme
+    /// 4. `docs/**/*.md` - Documentation files
+    /// 5. `Cargo.toml`, `package.json`, `pyproject.toml` - Build configs
     fn load_known_files(&self, project_root: &Path) -> Vec<LoadedContextFile>;
+
+    /// Loads the user's global instructions (`~/.claude/CLAUDE.md`).
+    ///
+    /// The file is the user's personal setting for all projects, not context
+    /// about the project. Agent context gathering calls this only when
+    /// `context.home_claude_md` (`ExecutionParams::include_home_claude_md`)
+    /// is true; `/init` never calls it (#367).
+    ///
+    /// # Returns
+    ///
+    /// The file as a [`KnownContextFile::ClaudeMdGlobal`] entry, or `None`
+    /// when it is missing, empty or unreadable. The default implementation
+    /// returns `None`, so a loader that does not override it never reads the
+    /// file.
+    ///
+    /// [`KnownContextFile::ClaudeMdGlobal`]: quorum_domain::KnownContextFile::ClaudeMdGlobal
+    fn load_home_claude_md(&self) -> Option<LoadedContextFile> {
+        None
+    }
 
     /// Checks if the quorum context file exists.
     ///

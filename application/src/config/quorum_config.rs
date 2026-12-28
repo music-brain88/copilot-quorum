@@ -494,6 +494,10 @@ impl ConfigAccessorPort for QuorumConfig {
             "review.quorum" => Ok(ConfigValue::String(self.review_quorum.to_string())),
             // ---- response.* ----
             "response.style" => Ok(ConfigValue::String(self.response_style.clone())),
+            // ---- context.* ----
+            "context.home_claude_md" => {
+                Ok(ConfigValue::Boolean(self.execution.include_home_claude_md))
+            }
             _ => Err(ConfigAccessError::UnknownKey {
                 key: key.to_string(),
             }),
@@ -825,6 +829,12 @@ impl ConfigAccessorPort for QuorumConfig {
                     });
                 }
                 self.response_style = style.to_string();
+                Ok(vec![])
+            }
+            // ---- context.* ----
+            "context.home_claude_md" => {
+                let b = extract_bool(key, value)?;
+                self.execution.include_home_claude_md = b;
                 Ok(vec![])
             }
             _ => Err(ConfigAccessError::UnknownKey {
@@ -1451,6 +1461,61 @@ mod tests {
         assert_eq!(config.response_style(), None);
     }
 
+    /// #367: `context.home_claude_md` defaults to false, so copilot-quorum
+    /// does not read `~/.claude/CLAUDE.md` unless the user opts in.
+    #[test]
+    fn test_config_default_home_claude_md_is_false() {
+        let config = QuorumConfig::default();
+        assert!(!config.execution().include_home_claude_md);
+        assert_eq!(
+            config.config_get("context.home_claude_md").unwrap(),
+            ConfigValue::Boolean(false)
+        );
+        assert!(
+            !config
+                .to_agent_input("request")
+                .execution
+                .include_home_claude_md
+        );
+    }
+
+    /// #367: the key reads and writes through the Rust accessor, and the
+    /// Agent input built afterwards carries the value written last.
+    #[test]
+    fn test_config_set_get_home_claude_md_roundtrip() {
+        let mut config = QuorumConfig::default();
+        for value in [true, false, true] {
+            config
+                .config_set("context.home_claude_md", ConfigValue::Boolean(value))
+                .unwrap();
+            assert_eq!(
+                config.config_get("context.home_claude_md").unwrap(),
+                ConfigValue::Boolean(value)
+            );
+            assert_eq!(config.execution().include_home_claude_md, value);
+            assert_eq!(
+                config
+                    .to_agent_input("request")
+                    .execution
+                    .include_home_claude_md,
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn test_config_set_home_claude_md_rejects_non_boolean() {
+        let mut config = QuorumConfig::default();
+        let err = config
+            .config_set(
+                "context.home_claude_md",
+                ConfigValue::String("true".to_string()),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ConfigAccessError::InvalidValue { .. }));
+        assert!(!config.execution().include_home_claude_md);
+    }
+
     #[test]
     fn test_config_set_supervisor_reporter_rejects_invalid_value() {
         let mut config = QuorumConfig::default();
@@ -1572,10 +1637,10 @@ mod tests {
     }
 
     #[test]
-    fn test_config_keys_returns_all_36() {
+    fn test_config_keys_returns_all_37() {
         let config = QuorumConfig::default();
         let keys = config.config_keys();
-        assert_eq!(keys.len(), 36);
+        assert_eq!(keys.len(), 37);
         // Spot-check existing keys
         assert!(keys.contains(&"models.participants".to_string()));
         assert!(keys.contains(&"output.format".to_string()));
@@ -1592,6 +1657,8 @@ mod tests {
         assert!(keys.contains(&"review.quorum".to_string()));
         // Spot-check response key (#353)
         assert!(keys.contains(&"response.style".to_string()));
+        // Spot-check context key (#367)
+        assert!(keys.contains(&"context.home_claude_md".to_string()));
         // Spot-check debate keys (#325)
         assert!(keys.contains(&"debate.models".to_string()));
         assert!(keys.contains(&"debate.max_rounds".to_string()));

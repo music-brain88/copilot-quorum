@@ -6,6 +6,12 @@
 //! 1. **Stage 1** — Load known files directly (no LLM needed)
 //! 2. **Stage 2** — Run exploration agent with tool use
 //! 3. **Stage 3** — Proceed with minimal context
+//!
+//! Stage 1 reads `~/.claude/CLAUDE.md` only when
+//! [`ExecutionParams::include_home_claude_md`] (`context.home_claude_md`) is
+//! true. The file is the user's global instructions, not context about the
+//! project: it never skips Stage 2, and its section is kept in the context
+//! Stage 2 builds (#367).
 
 use crate::config::ExecutionParams;
 use crate::ports::agent_progress::AgentProgressNotifier;
@@ -80,13 +86,28 @@ impl GatherContextUseCase {
             context = context.with_project_root(working_dir);
         }
 
+        // The user's global instructions (`~/.claude/CLAUDE.md`), re-added to
+        // the context Stage 2 builds so they survive exploration (#367)
+        let mut user_global_section = None;
+
         // ========== Stage 1: Load known files directly (no LLM needed) ==========
-        if let Some(ref context_loader) = self.context_loader
-            && let Some(ref working_dir) = execution.working_dir
-        {
-            let project_root = Path::new(working_dir);
-            let files = context_loader.load_known_files(project_root);
+        if let Some(ref context_loader) = self.context_loader {
+            // Project files need the working directory; the home file does not,
+            // so an opted-in user gets it even without one (#367)
+            let mut files = match execution.working_dir {
+                Some(ref working_dir) => context_loader.load_known_files(Path::new(working_dir)),
+                None => Vec::new(),
+            };
+            // Read the home file only when the user opted in, with the value
+            // of this run (#367)
+            if execution.include_home_claude_md
+                && let Some(home) = context_loader.load_home_claude_md()
+            {
+                info!("Stage 1: Read the user's global instructions from ~/.claude/CLAUDE.md");
+                files.push(home);
+            }
             let project_ctx = context_loader.build_project_context(files);
+            user_global_section = project_ctx.user_global_instructions_section();
 
             if project_ctx.has_sufficient_context() {
                 info!(
@@ -114,6 +135,8 @@ impl GatherContextUseCase {
         {
             Ok(enriched_ctx) => {
                 info!("Stage 2: Exploration agent succeeded");
+                let enriched_ctx =
+                    Self::append_user_global_section(enriched_ctx, user_global_section);
                 return Ok(self.resolve_references(enriched_ctx, request).await);
             }
             Err(e) => {
@@ -165,6 +188,26 @@ impl GatherContextUseCase {
             context.set_structure_summary(&summary);
         }
 
+        context
+    }
+
+    /// Append the user's global instructions section (see
+    /// [`ProjectContext::user_global_instructions_section`]) to the structure
+    /// summary that exploration built.
+    ///
+    /// Exploration builds a new context, so without this the section Stage 1
+    /// loaded would be dropped when exploration succeeds (#367).
+    fn append_user_global_section(
+        mut context: AgentContext,
+        section: Option<String>,
+    ) -> AgentContext {
+        if let Some(section) = section {
+            let summary = match context.structure_summary.take() {
+                Some(existing) => format!("{existing}\n\n{section}"),
+                None => section,
+            };
+            context.set_structure_summary(summary);
+        }
         context
     }
 

@@ -1415,6 +1415,7 @@ mod tests {
                 working_dir: None,
                 ensemble_session_timeout: None,
                 context_budget: quorum_domain::ContextBudget::default(),
+                include_home_claude_md: false,
             };
             let mut gateway = ScriptedGateway::new();
 
@@ -1504,6 +1505,7 @@ mod tests {
                 working_dir: None,
                 ensemble_session_timeout: None,
                 context_budget: quorum_domain::ContextBudget::default(),
+                include_home_claude_md: false,
             };
             let mut gateway = ScriptedGateway::new();
 
@@ -2803,5 +2805,349 @@ mod tests {
             !output.success,
             "Should fail when both ensemble and solo fail"
         );
+    }
+
+    // ==================== ~/.claude/CLAUDE.md (#367) ====================
+
+    use crate::config::QuorumConfig;
+    use crate::ports::config_accessor::{ConfigAccessorPort, ConfigValue};
+    use quorum_domain::{KnownContextFile, LoadedContextFile, USER_GLOBAL_INSTRUCTIONS_HEADING};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const HOME_MARKER: &str = "MARKER-HOME-CLAUDE-MD-367";
+    const PLANNING_PROMPT_MARK: &str = "Create a detailed plan to accomplish the user's request.";
+    const EXPLORATION_PROMPT_MARK: &str =
+        "Gather context about the project to understand its structure before planning.";
+
+    /// Context loader double: fixed project files, and a home file it hands
+    /// out (and counts) only when asked for it through `load_home_claude_md`.
+    struct HomeAwareContextLoader {
+        project_files: Vec<LoadedContextFile>,
+        home_reads: AtomicUsize,
+    }
+
+    impl HomeAwareContextLoader {
+        fn new(project_files: Vec<LoadedContextFile>) -> Self {
+            Self {
+                project_files,
+                home_reads: AtomicUsize::new(0),
+            }
+        }
+
+        fn home_reads(&self) -> usize {
+            self.home_reads.load(Ordering::SeqCst)
+        }
+    }
+
+    impl ContextLoaderPort for HomeAwareContextLoader {
+        fn load_known_files(&self, _project_root: &Path) -> Vec<LoadedContextFile> {
+            self.project_files.clone()
+        }
+
+        fn load_home_claude_md(&self) -> Option<LoadedContextFile> {
+            self.home_reads.fetch_add(1, Ordering::SeqCst);
+            Some(LoadedContextFile::new(
+                KnownContextFile::ClaudeMdGlobal,
+                "/home/user/.claude/CLAUDE.md",
+                HOME_MARKER,
+            ))
+        }
+
+        fn context_file_exists(&self, _project_root: &Path) -> bool {
+            false
+        }
+
+        fn write_context_file(&self, _project_root: &Path, _content: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The prompt section the home file must appear in.
+    fn home_section() -> String {
+        format!("{USER_GLOBAL_INSTRUCTIONS_HEADING}:\n{HOME_MARKER}")
+    }
+
+    /// Solo + PlanOnly config with a working dir, so Stage 1 loads files.
+    fn plan_only_config() -> QuorumConfig {
+        let mut config = QuorumConfig::default().with_working_dir("/project");
+        config
+            .config_set(
+                "agent.phase_scope",
+                ConfigValue::String("plan-only".to_string()),
+            )
+            .unwrap();
+        config
+    }
+
+    fn planning_prompts(sent_prompts: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        sent_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.contains(PLANNING_PROMPT_MARK))
+            .cloned()
+            .collect()
+    }
+
+    fn exploration_prompt_count(sent_prompts: &Arc<Mutex<Vec<String>>>) -> usize {
+        sent_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.contains(EXPLORATION_PROMPT_MARK))
+            .count()
+    }
+
+    /// #367: context gathering asks the loader for the home file only when
+    /// `context.home_claude_md` is true, and only then does the file reach
+    /// the planning prompt, under its own heading.
+    #[tokio::test]
+    async fn test_home_claude_md_is_read_only_when_key_is_true() {
+        for include in [false, true] {
+            let gateway = ScriptedGateway::new();
+            let sent_prompts = Arc::clone(&gateway.sent_prompts);
+            let loader = Arc::new(HomeAwareContextLoader::new(vec![]));
+            let use_case = RunAgentUseCase::with_context_loader(
+                Arc::new(gateway),
+                Arc::new(MockToolExecutor::new()),
+                mock_tool_schema(),
+                loader.clone(),
+            );
+            let mut config = plan_only_config();
+            config
+                .config_set("context.home_claude_md", ConfigValue::Boolean(include))
+                .unwrap();
+
+            let output = use_case
+                .execute_with_progress(
+                    config.to_agent_input("Test request"),
+                    &TrackingProgress::new(),
+                )
+                .await
+                .expect("should succeed");
+            assert!(output.success);
+
+            assert_eq!(
+                loader.home_reads(),
+                usize::from(include),
+                "include={include}"
+            );
+            let planning = planning_prompts(&sent_prompts);
+            assert_eq!(planning.len(), 1);
+            assert_eq!(
+                planning[0].contains(HOME_MARKER),
+                include,
+                "include={include}"
+            );
+            assert_eq!(
+                planning[0].contains(&home_section()),
+                include,
+                "include={include}"
+            );
+            if !include {
+                assert!(
+                    sent_prompts
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|p| !p.contains(HOME_MARKER)),
+                    "by default the home file reaches no prompt"
+                );
+            }
+        }
+    }
+
+    /// #367: with one use case and one config, switching the key
+    /// false -> true -> false between runs makes each run read the home file
+    /// according to the value at that time.
+    #[tokio::test]
+    async fn test_home_claude_md_follows_key_value_at_each_run() {
+        let gateway = ScriptedGateway::new();
+        let sent_prompts = Arc::clone(&gateway.sent_prompts);
+        let loader = Arc::new(HomeAwareContextLoader::new(vec![]));
+        let use_case = RunAgentUseCase::with_context_loader(
+            Arc::new(gateway),
+            Arc::new(MockToolExecutor::new()),
+            mock_tool_schema(),
+            loader.clone(),
+        );
+        let mut config = plan_only_config();
+
+        let mut expected_reads = 0;
+        for (run, include) in [false, true, false].into_iter().enumerate() {
+            config
+                .config_set("context.home_claude_md", ConfigValue::Boolean(include))
+                .unwrap();
+            use_case
+                .execute_with_progress(
+                    config.to_agent_input("Test request"),
+                    &TrackingProgress::new(),
+                )
+                .await
+                .expect("should succeed");
+
+            expected_reads += usize::from(include);
+            assert_eq!(loader.home_reads(), expected_reads, "run {run}");
+            let planning = planning_prompts(&sent_prompts);
+            assert_eq!(planning.len(), run + 1);
+            assert_eq!(
+                planning[run].contains(&home_section()),
+                include,
+                "run {run} (include={include})"
+            );
+        }
+    }
+
+    /// #367: with only the home file and the key true, the context is not
+    /// sufficient, so exploration runs; the planning prompt after exploration
+    /// still carries the home file under its own heading, after what
+    /// exploration found.
+    #[tokio::test]
+    async fn test_home_claude_md_alone_does_not_skip_exploration_and_survives_it() {
+        let mut gateway = ScriptedGateway::new();
+        let mut glob_input = HashMap::new();
+        glob_input.insert("pattern".to_string(), serde_json::json!("**/*.toml"));
+        let config = {
+            let mut config = plan_only_config();
+            config
+                .config_set("context.home_claude_md", ConfigValue::Boolean(true))
+                .unwrap();
+            config
+        };
+        // Exploration: one glob_search call, then a final text answer
+        gateway.add_session(
+            &config.models().exploration.to_string(),
+            vec![
+                ScriptedResponse::Response(LlmResponse {
+                    content: vec![ContentBlock::ToolUse {
+                        id: "toolu_ctx_001".to_string(),
+                        name: "glob_search".to_string(),
+                        input: glob_input,
+                    }],
+                    stop_reason: Some(StopReason::ToolUse),
+                    model: None,
+                }),
+                ScriptedResponse::Response(LlmResponse::from_text("Explored")),
+            ],
+        );
+        let sent_prompts = Arc::clone(&gateway.sent_prompts);
+        let loader = Arc::new(HomeAwareContextLoader::new(vec![]));
+        let use_case = RunAgentUseCase::with_context_loader(
+            Arc::new(gateway),
+            Arc::new(MockToolExecutor::new()),
+            mock_tool_schema(),
+            loader.clone(),
+        );
+
+        let output = use_case
+            .execute_with_progress(
+                config.to_agent_input("Test request"),
+                &TrackingProgress::new(),
+            )
+            .await
+            .expect("should succeed");
+        assert!(output.success);
+
+        assert_eq!(loader.home_reads(), 1);
+        assert_eq!(
+            exploration_prompt_count(&sent_prompts),
+            1,
+            "the home file alone must not skip exploration"
+        );
+        let planning = planning_prompts(&sent_prompts);
+        assert_eq!(planning.len(), 1);
+        let explored_at = planning[0]
+            .find("## glob_search")
+            .expect("the planning prompt carries what exploration found");
+        let section_at = planning[0]
+            .find(&home_section())
+            .expect("the home file survives exploration under its own heading");
+        assert!(explored_at < section_at);
+        assert!(!planning[0].contains("Primary Context:"));
+    }
+
+    /// #367: without a working directory, the home file is still read when
+    /// the key is true (and only then), and reaches the planning prompt.
+    #[tokio::test]
+    async fn test_home_claude_md_is_read_without_working_dir() {
+        for include in [false, true] {
+            let gateway = ScriptedGateway::new();
+            let sent_prompts = Arc::clone(&gateway.sent_prompts);
+            let loader = Arc::new(HomeAwareContextLoader::new(vec![]));
+            let use_case = RunAgentUseCase::with_context_loader(
+                Arc::new(gateway),
+                Arc::new(MockToolExecutor::new()),
+                mock_tool_schema(),
+                loader.clone(),
+            );
+            let mut config = plan_only_config();
+            config.execution_mut().working_dir = None;
+            config
+                .config_set("context.home_claude_md", ConfigValue::Boolean(include))
+                .unwrap();
+
+            use_case
+                .execute_with_progress(
+                    config.to_agent_input("Test request"),
+                    &TrackingProgress::new(),
+                )
+                .await
+                .expect("should succeed");
+
+            assert_eq!(
+                loader.home_reads(),
+                usize::from(include),
+                "include={include}"
+            );
+            let planning = planning_prompts(&sent_prompts);
+            assert_eq!(planning.len(), 1);
+            assert_eq!(
+                planning[0].contains(&home_section()),
+                include,
+                "include={include}"
+            );
+        }
+    }
+
+    /// #367: a project `CLAUDE.md` stays the primary context and still skips
+    /// exploration when the key is true; the home file is added under its own
+    /// heading, not under `Primary Context:`.
+    #[tokio::test]
+    async fn test_project_claude_md_still_skips_exploration_with_home_claude_md() {
+        let gateway = ScriptedGateway::new();
+        let sent_prompts = Arc::clone(&gateway.sent_prompts);
+        let loader = Arc::new(HomeAwareContextLoader::new(vec![LoadedContextFile::new(
+            KnownContextFile::ClaudeMdLocal,
+            "/project/CLAUDE.md",
+            "Project instructions",
+        )]));
+        let use_case = RunAgentUseCase::with_context_loader(
+            Arc::new(gateway),
+            Arc::new(MockToolExecutor::new()),
+            mock_tool_schema(),
+            loader.clone(),
+        );
+        let mut config = plan_only_config();
+        config
+            .config_set("context.home_claude_md", ConfigValue::Boolean(true))
+            .unwrap();
+
+        use_case
+            .execute_with_progress(
+                config.to_agent_input("Test request"),
+                &TrackingProgress::new(),
+            )
+            .await
+            .expect("should succeed");
+
+        assert_eq!(exploration_prompt_count(&sent_prompts), 0);
+        let planning = planning_prompts(&sent_prompts);
+        assert_eq!(planning.len(), 1);
+        let primary_at = planning[0]
+            .find("Primary Context:\nProject instructions")
+            .expect("the project CLAUDE.md is the primary context");
+        let section_at = planning[0].find(&home_section()).unwrap();
+        assert!(primary_at < section_at);
+        assert!(!planning[0][primary_at..section_at].contains(HOME_MARKER));
     }
 }

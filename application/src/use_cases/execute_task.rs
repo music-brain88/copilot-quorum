@@ -1239,6 +1239,7 @@ mod tests {
                 working_dir: None,
                 ensemble_session_timeout: None,
                 context_budget: ContextBudget::default(),
+                include_home_claude_md: false,
             },
         )
     }

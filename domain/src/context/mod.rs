@@ -65,7 +65,7 @@ pub mod value_objects;
 
 pub use context_budget::ContextBudget;
 pub use context_mode::ContextMode;
-pub use entities::ProjectContext;
+pub use entities::{ProjectContext, USER_GLOBAL_INSTRUCTIONS_HEADING};
 pub use reference::{ResourceReference, extract_references};
 pub use task_result_buffer::TaskResultBuffer;
 pub use value_objects::{KnownContextFile, LoadedContextFile};

@@ -66,6 +66,16 @@ quorum.config.set("output.color", true)
 
 -- quorum.config.set("response.style", "日本語で、くだけた口調で答える")
 
+-- ==================== Context ====================
+-- Read ~/.claude/CLAUDE.md (your personal settings for all projects) during
+-- Agent context gathering (default: false, not read). When true, the file goes
+-- into the planning, review and task prompts under its own heading as your
+-- global instructions, sent to every model in models.review. It is never the
+-- primary context, so the agent still explores projects that have no
+-- .quorum/context.md or CLAUDE.md. /init never reads it.
+
+-- quorum.config.set("context.home_claude_md", true)
+
 -- ==================== Execution ====================
 -- Controls agent loop limits.
 
