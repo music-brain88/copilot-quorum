@@ -521,7 +521,12 @@ Drop 時に `pane.release_agent` を送信してから書き込みスレッド�
 に確実にフラッシュされる。
 
 有効化は `supervisor.reporter` 設定キー（`"auto"` | `"none"`、デフォルト `"auto"`）で
-制御。DI 組み立ては `cli/src/main.rs`（オニオン制約上、application/presentation 層は
+制御。ただし `review` サブコマンドは、`supervisor.reporter` の値に関係なくアダプタを
+構築しない（#354。`review` は別の agent が持つ pane の中で呼ばれることが多く、申告と
+終了時の `pane.release_agent` がその agent の pane の状態を上書きしてしまうため）。
+構築するかどうかは `cli/src/supervisor.rs` の `should_build_supervisor_reporter()` が
+サブコマンドと設定値から決め（環境変数は読まない純粋な関数）、`true` のときだけ
+`HerdrReporterAdapter::from_env()` を呼ぶ。DI 組み立ては `cli/src/main.rs`（オニオン制約上、application/presentation 層は
 infrastructure を参照できないため、具体的なアダプタは cli 層で構築し `Arc<dyn
 EventPublisher>` として `AgentController::with_event_subscriber()` /
 `RunAgentUseCase::with_event_publisher()` に注入する）。設定キーの詳細は
