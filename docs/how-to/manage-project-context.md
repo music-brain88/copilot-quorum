@@ -67,10 +67,17 @@ quorum.config.set("context.home_claude_md", true)
 - プロンプトには、この文書の先頭の 1000 バイトまで（README と同じ上限）が、Primary Context と別の見出しの下に入ります。見出しは
   `User's Global Instructions (the user's personal settings for all projects, read from ~/.claude/CLAUDE.md; this is not context about this project)`
   で、この文書が利用者の個人の設定でありプロジェクトの文脈ではないことをモデルに伝えます。
-- `/init` は、`context.home_claude_md` の値に関係なく、この文書を読みません。`/init` が作る
+- `/init` は、`context.home_claude_md` の値に関係なく、この文書を材料として読み込みません。`/init` が作る
   `.quorum/context.md` はプロジェクトの文脈なので、利用者の個人の設定をその材料に入れないためです。
 
 copilot-quorum はエージェントへの依頼を始めるたびにこの値を読みます。Lua が実行中に値を変えると、次の依頼から新しい値が使われます。
+
+### What this setting does not cover / この設定が決めないこと
+
+`context.home_claude_md` が決めるのは、copilot-quorum が自分で `~/.claude/CLAUDE.md` を読み込んでプロンプトに入れるかどうかだけです。
+モデルが道具（`read_file`・`grep_search`・Copilot CLI の組み込みの道具など）で自分からこのファイルを開くことは、この設定では止まりません。
+文脈を探索するエージェントと `/init` の分析・統合のセッションは道具を使えます。モデルがこのファイルを読む操作を選ぶと、
+値が `false` でも、ファイルの中身はそのモデルに渡ります。道具が読めるパスの範囲は、Issue #372 で扱います。
 
 ### Where the file goes / 文書が渡るプロンプトとモデル
 
