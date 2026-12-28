@@ -2601,4 +2601,123 @@ mod tests {
             "expected an ellipsis marker for truncated task description: {prefix}"
         );
     }
+
+    // ==================== /init and ~/.claude/CLAUDE.md (#367) ====================
+
+    const HOME_MARKER: &str = "MARKER-HOME-CLAUDE-MD-367";
+
+    /// Session that records every prompt sent through `send`.
+    struct RecordingSession {
+        model: Model,
+        prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl LlmSession for RecordingSession {
+        fn model(&self) -> &Model {
+            &self.model
+        }
+
+        async fn send(&self, content: &str) -> Result<String, GatewayError> {
+            self.prompts.lock().unwrap().push(content.to_string());
+            Ok("# Project Context\n\nmock analysis".to_string())
+        }
+
+        async fn send_with_tools(
+            &self,
+            content: &str,
+            _tools: &[serde_json::Value],
+        ) -> Result<LlmResponse, GatewayError> {
+            let text = self.send(content).await?;
+            Ok(LlmResponse::from_text(text))
+        }
+    }
+
+    /// Loader with one project file that counts calls for the home file.
+    struct CountingHomeLoader {
+        home_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ContextLoaderPort for CountingHomeLoader {
+        fn load_known_files(&self, _project_root: &Path) -> Vec<LoadedContextFile> {
+            vec![LoadedContextFile::new(
+                quorum_domain::KnownContextFile::ReadmeMd,
+                "/project/README.md",
+                "# Demo project",
+            )]
+        }
+
+        fn load_home_claude_md(&self) -> Option<LoadedContextFile> {
+            self.home_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(LoadedContextFile::new(
+                quorum_domain::KnownContextFile::ClaudeMdGlobal,
+                "/home/user/.claude/CLAUDE.md",
+                HOME_MARKER,
+            ))
+        }
+
+        fn context_file_exists(&self, _project_root: &Path) -> bool {
+            false
+        }
+
+        fn write_context_file(&self, _project_root: &Path, _content: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// #367: `/init` writes the project's `.quorum/context.md`, so it never
+    /// reads `~/.claude/CLAUDE.md`, even when `context.home_claude_md` is true.
+    #[tokio::test]
+    async fn test_init_never_reads_home_claude_md_even_when_key_is_true() {
+        use crate::ports::config_accessor::{ConfigAccessorPort, ConfigValue};
+
+        let mut config = QuorumConfig::default().with_working_dir("/project");
+        config
+            .config_set("context.home_claude_md", ConfigValue::Boolean(true))
+            .unwrap();
+        // One session per analysing review model, plus one for the synthesis
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let sessions: Vec<Box<dyn LlmSession>> = (0..=config.models().review.len())
+            .map(|_| {
+                Box::new(RecordingSession {
+                    model: Model::default(),
+                    prompts: Arc::clone(&prompts),
+                }) as Box<dyn LlmSession>
+            })
+            .collect();
+        let loader = Arc::new(CountingHomeLoader {
+            home_reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let controller = AgentController::new(
+            Arc::new(MockGateway::new(sessions)),
+            Arc::new(MockToolExecutor::new()),
+            Arc::new(MockToolSchema),
+            loader.clone(),
+            Arc::new(Mutex::new(config)),
+            Arc::new(MockHumanIntervention),
+            tx,
+        );
+
+        controller
+            .run_init_context("", false, &NoAgentProgress)
+            .await;
+
+        let mut completed = false;
+        while let Ok(event) = rx.try_recv() {
+            if let UiEvent::ContextInitResult(_) = event {
+                completed = true;
+            }
+        }
+        assert!(completed, "/init must run to the end");
+        assert_eq!(
+            loader.home_reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "/init must not ask for ~/.claude/CLAUDE.md"
+        );
+        let prompts = prompts.lock().unwrap();
+        assert!(!prompts.is_empty());
+        assert!(prompts.iter().all(|p| !p.contains(HOME_MARKER)));
+    }
 }

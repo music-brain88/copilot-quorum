@@ -12,6 +12,9 @@
 //! - **Primary context files**: CLAUDE.md, .quorum/context.md
 //! - **Documentation files**: README.md, docs/*.md
 //! - **Project configuration**: Cargo.toml, package.json, pyproject.toml
+//! - **Supplementary context**: ~/.claude/CLAUDE.md, the user's personal
+//!   settings for all projects. It is read only when the user opts in with
+//!   `context.home_claude_md`, and it is never primary (#367).
 //!
 //! # Example
 //!
@@ -52,9 +55,11 @@ use std::path::Path;
 ///
 /// # Primary vs Secondary Context
 ///
-/// Primary context files (QuorumContext, ClaudeMdLocal, ClaudeMdGlobal)
-/// are considered sufficient to skip the exploration phase. Secondary
-/// files provide supplementary information.
+/// Primary context files (QuorumContext, ClaudeMdLocal) are considered
+/// sufficient to skip the exploration phase. Secondary files provide
+/// supplementary information. ClaudeMdGlobal is the user's personal setting
+/// for all projects, not context about this project, so it is never primary
+/// (#367).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KnownContextFile {
     /// `.quorum/context.md` - Generated context file with highest priority.
@@ -72,7 +77,9 @@ pub enum KnownContextFile {
     /// `.claude/CLAUDE.md` - Global Claude configuration from home directory.
     ///
     /// Contains user-wide preferences and instructions that apply
-    /// to all projects.
+    /// to all projects. It is not context about the project: the loader reads
+    /// it only when the user opts in with `context.home_claude_md`, and it is
+    /// never a primary context source, so it never skips exploration (#367).
     ClaudeMdGlobal,
 
     /// `README.md` - Project readme file.
@@ -165,14 +172,19 @@ impl KnownContextFile {
     ///
     /// # Returns
     ///
-    /// `true` for QuorumContext, ClaudeMdLocal, and ClaudeMdGlobal.
+    /// `true` for QuorumContext and ClaudeMdLocal. ClaudeMdGlobal
+    /// (`~/.claude/CLAUDE.md`) is the user's personal setting for all
+    /// projects, not context about this project, so it returns `false` (#367).
     pub fn is_primary_context(&self) -> bool {
-        matches!(
-            self,
-            KnownContextFile::QuorumContext
-                | KnownContextFile::ClaudeMdLocal
-                | KnownContextFile::ClaudeMdGlobal
-        )
+        match self {
+            KnownContextFile::QuorumContext | KnownContextFile::ClaudeMdLocal => true,
+            KnownContextFile::ClaudeMdGlobal
+            | KnownContextFile::ReadmeMd
+            | KnownContextFile::DocsMarkdown
+            | KnownContextFile::CargoToml
+            | KnownContextFile::PackageJson
+            | KnownContextFile::PyprojectToml => false,
+        }
     }
 
     /// Checks if this file type provides project type information.
@@ -310,7 +322,7 @@ impl LoadedContextFile {
     ///
     /// # Returns
     ///
-    /// `true` if the file type is QuorumContext, ClaudeMdLocal, or ClaudeMdGlobal.
+    /// `true` if the file type is QuorumContext or ClaudeMdLocal.
     pub fn is_primary(&self) -> bool {
         self.file_type.is_primary_context()
     }
@@ -370,6 +382,33 @@ mod tests {
         assert!(KnownContextFile::ClaudeMdLocal.is_primary_context());
         assert!(!KnownContextFile::ReadmeMd.is_primary_context());
         assert!(!KnownContextFile::CargoToml.is_primary_context());
+    }
+
+    /// #367: `~/.claude/CLAUDE.md` is the user's personal setting for all
+    /// projects, so it is not a primary context source. Only the two project
+    /// files are primary.
+    #[test]
+    fn test_claude_md_global_is_not_primary() {
+        assert!(!KnownContextFile::ClaudeMdGlobal.is_primary_context());
+        let home = LoadedContextFile::new(
+            KnownContextFile::ClaudeMdGlobal,
+            "/home/user/.claude/CLAUDE.md",
+            "# Personal settings",
+        );
+        assert!(!home.is_primary());
+
+        let primary: Vec<KnownContextFile> = KnownContextFile::all()
+            .iter()
+            .copied()
+            .filter(KnownContextFile::is_primary_context)
+            .collect();
+        assert_eq!(
+            primary,
+            vec![
+                KnownContextFile::QuorumContext,
+                KnownContextFile::ClaudeMdLocal
+            ]
+        );
     }
 
     #[test]

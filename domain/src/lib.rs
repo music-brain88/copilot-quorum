@@ -49,7 +49,7 @@ pub use config::{
 };
 pub use context::{
     ContextBudget, ContextMode, KnownContextFile, LoadedContextFile, ProjectContext,
-    ResourceReference, TaskResultBuffer, extract_references,
+    ResourceReference, TaskResultBuffer, USER_GLOBAL_INSTRUCTIONS_HEADING, extract_references,
 };
 pub use core::{error::DomainError, model::Model, question::Question};
 pub use interaction::{

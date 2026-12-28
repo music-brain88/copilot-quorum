@@ -34,6 +34,14 @@ pub struct ExecutionParams {
     pub ensemble_session_timeout: Option<Duration>,
     /// Budget for task result context accumulation.
     pub context_budget: ContextBudget,
+    /// Whether Agent context gathering reads `~/.claude/CLAUDE.md` as the
+    /// user's global instructions (`context.home_claude_md`, Issue #367).
+    ///
+    /// Defaults to `false`: a caller that does not set it never reads the
+    /// file. Even when `true`, the file is never the primary context, so it
+    /// does not skip exploration. `/init` never reads it.
+    #[serde(default)]
+    pub include_home_claude_md: bool,
 }
 
 impl Default for ExecutionParams {
@@ -45,6 +53,7 @@ impl Default for ExecutionParams {
             working_dir: None,
             ensemble_session_timeout: Some(Duration::from_secs(180)),
             context_budget: ContextBudget::default(),
+            include_home_claude_md: false,
         }
     }
 }
@@ -81,6 +90,11 @@ impl ExecutionParams {
         self.context_budget = budget;
         self
     }
+
+    pub fn with_include_home_claude_md(mut self, include: bool) -> Self {
+        self.include_home_claude_md = include;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -96,6 +110,7 @@ mod tests {
         assert!(params.working_dir.is_none());
         assert!(params.ensemble_session_timeout.is_some());
         assert_eq!(params.context_budget, ContextBudget::default());
+        assert!(!params.include_home_claude_md);
     }
 
     #[test]

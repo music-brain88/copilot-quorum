@@ -33,7 +33,7 @@ Lua からの変更は runtime でエージェントに伝播します。
 
 ## Configuration Keys / 設定キー一覧
 
-`quorum.config.set(key, value)` / `quorum.config.get(key)` で読み書きできる全 36 キー。
+`quorum.config.set(key, value)` / `quorum.config.get(key)` で読み書きできる全 37 キー。
 すべて runtime で変更可能です。
 
 ### `agent.*` — エージェント動作
@@ -206,6 +206,29 @@ copilot-quorum が応答から機械的に読む語（`review` と Agent の計�
 ```lua
 -- 審査と統合の応答を、日本語のくだけた口調にする
 quorum.config.set("response.style", "日本語で、くだけた口調で答える")
+```
+
+### `context.*` — ホームの `~/.claude/CLAUDE.md` を読むか（#367）
+
+| キー | 型 | 説明 | デフォルト |
+|------|-----|------|-----------|
+| `context.home_claude_md` | Boolean | エージェントの Context Gathering フェーズが、ホームの `~/.claude/CLAUDE.md` を利用者の全体の設定（補助の文脈）として読むか | `false` |
+
+copilot-quorum は、既定ではホームの `~/.claude/CLAUDE.md` を読まない。`context.home_claude_md` を `true` にすると、
+エージェントの Context Gathering フェーズは、この文書を補助の文脈として読む。この文書は利用者の個人の全体の設定であり、
+プロジェクトの文脈ではないので、copilot-quorum はこの文書を Primary Context にせず、プロジェクトの探索も省かない。
+プロンプトには、この文書の先頭の 1000 バイトまでが、Primary Context と別の見出し（`User's Global Instructions (...)`）の下に入る。
+`/init` は、この値に関係なく、この文書を読まない。copilot-quorum はエージェントへの依頼を始めるたびにこの値を読むので、
+Lua が実行中に値を変えると、次の依頼から新しい値が使われる。
+
+この文書が入るプロンプトと渡るモデルは、
+[How to: プロジェクトコンテキストを管理する](../how-to/manage-project-context.md#read-your-home-claudeclaudemd--ホームの-claudeclaudemd-を読ませる)
+に表がある。#367 の前の copilot-quorum は、この文書をいつも読み、プロジェクトに `.quorum/context.md` と `CLAUDE.md` が
+無いときは Primary Context にして探索を省いた。`true` にして戻るのは読み込みだけで、Primary Context の扱いと探索の省略は戻らない。
+
+```lua
+-- ホームの ~/.claude/CLAUDE.md を、エージェントの補助の文脈として読ませる
+quorum.config.set("context.home_claude_md", true)
 ```
 
 ---

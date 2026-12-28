@@ -410,6 +410,63 @@ mod tests {
         assert_eq!(kept, "日本語で、くだけた口調で答える");
     }
 
+    /// `context.home_claude_md` (#367) through the real `QuorumConfig`: Lua
+    /// can read, write (with `set` and the proxy) and list it, and a
+    /// non-boolean value is a Lua error that keeps the old value.
+    #[test]
+    fn test_context_home_claude_md_with_quorum_config() {
+        let lua = Lua::new();
+        let quorum = lua.create_table().unwrap();
+        let shared = Arc::new(Mutex::new(quorum_application::QuorumConfig::default()));
+        let config: Arc<Mutex<dyn ConfigAccessorPort>> = shared.clone();
+        let event_bus = Arc::new(Mutex::new(EventBus::new()));
+
+        register_config_api(&lua, &quorum, config, event_bus).unwrap();
+        lua.globals().set("quorum", &quorum).unwrap();
+
+        let get = |lua: &Lua| -> bool {
+            lua.load(r#"quorum.config.get("context.home_claude_md")"#)
+                .eval()
+                .unwrap()
+        };
+        assert!(!get(&lua), "defaults to false");
+
+        lua.load(r#"quorum.config.set("context.home_claude_md", true)"#)
+            .exec()
+            .unwrap();
+        assert!(get(&lua));
+        assert!(shared.lock().unwrap().execution().include_home_claude_md);
+
+        lua.load(r#"quorum.config["context.home_claude_md"] = false"#)
+            .exec()
+            .unwrap();
+        let via_proxy: bool = lua
+            .load(r#"quorum.config["context.home_claude_md"]"#)
+            .eval()
+            .unwrap();
+        assert!(!via_proxy);
+        assert!(!shared.lock().unwrap().execution().include_home_claude_md);
+
+        let listed: bool = lua
+            .load(
+                r#"
+            for _, k in ipairs(quorum.config.keys()) do
+                if k == "context.home_claude_md" then return true end
+            end
+            return false
+        "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(listed);
+
+        let not_boolean = lua
+            .load(r#"quorum.config.set("context.home_claude_md", "true")"#)
+            .exec();
+        assert!(not_boolean.is_err());
+        assert!(!get(&lua));
+    }
+
     #[test]
     fn test_config_set_fires_event() {
         let lua = Lua::new();

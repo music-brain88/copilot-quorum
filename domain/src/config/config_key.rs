@@ -36,7 +36,7 @@ pub fn lookup_key(key: &str) -> Option<&'static ConfigKeyInfo> {
     KNOWN_KEYS.iter().find(|k| k.key == key)
 }
 
-static KNOWN_KEYS: [ConfigKeyInfo; 36] = [
+static KNOWN_KEYS: [ConfigKeyInfo; 37] = [
     // ==================== agent.* (SessionMode + AgentPolicy) ====================
     ConfigKeyInfo {
         key: "agent.consensus_level",
@@ -265,6 +265,13 @@ static KNOWN_KEYS: [ConfigKeyInfo; 36] = [
         mutability: Mutability::Mutable,
         valid_values: &[],
     },
+    // ==================== context.* ====================
+    ConfigKeyInfo {
+        key: "context.home_claude_md",
+        description: "Read ~/.claude/CLAUDE.md as the user's global instructions for Agent context gathering (default false); never primary, so exploration still runs, and /init never reads it",
+        mutability: Mutability::Mutable,
+        valid_values: &[],
+    },
 ];
 
 #[cfg(test)]
@@ -293,12 +300,12 @@ mod tests {
 
     #[test]
     fn test_all_keys_mutable() {
-        // All 36 keys are mutable
+        // All 37 keys are mutable
         let mutable: Vec<_> = known_keys()
             .iter()
             .filter(|k| k.mutability == Mutability::Mutable)
             .collect();
-        assert_eq!(mutable.len(), 36);
+        assert_eq!(mutable.len(), 37);
     }
 
     #[test]
@@ -384,5 +391,13 @@ mod tests {
         assert_eq!(style.mutability, Mutability::Mutable);
         // Freeform: any language and tone the user writes
         assert!(style.valid_values.is_empty());
+    }
+
+    #[test]
+    fn test_context_home_claude_md_key() {
+        let key = lookup_key("context.home_claude_md").unwrap();
+        assert_eq!(key.mutability, Mutability::Mutable);
+        // Boolean, like the other on/off keys
+        assert!(key.valid_values.is_empty());
     }
 }
