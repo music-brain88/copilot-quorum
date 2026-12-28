@@ -309,8 +309,9 @@ impl ProjectContext {
     /// 3. README (truncated to 1000 chars)
     /// 4. Documentation (truncated to 1000 chars)
     /// 5. The user's global instructions, under
-    ///    [`USER_GLOBAL_INSTRUCTIONS_HEADING`] (truncated to 1000 chars, like
-    ///    the README; see [`Self::user_global_instructions_section`])
+    ///    [`USER_GLOBAL_INSTRUCTIONS_HEADING`] (truncated to 1000 bytes,
+    ///    including the `...` marker, like the README; see
+    ///    [`Self::user_global_instructions_section`])
     ///
     /// # Returns
     ///
@@ -548,6 +549,21 @@ mod tests {
             )
         );
         assert!(summary.len() < 1000 + USER_GLOBAL_INSTRUCTIONS_HEADING.len() + 10);
+    }
+
+    /// #367 review: the limit counts bytes, not characters. A 3-byte
+    /// character repeated 1000 times is cut to at most 1000 bytes (about 330
+    /// characters, ending with `...`), on a character boundary.
+    #[test]
+    fn test_user_global_instructions_limit_counts_bytes() {
+        let ctx = ProjectContext::from_files(vec![home_claude_md(&"あ".repeat(1000))]);
+        let section = ctx.user_global_instructions_section().unwrap();
+        let body = section
+            .strip_prefix(&format!("{}:\n", USER_GLOBAL_INSTRUCTIONS_HEADING))
+            .unwrap();
+        assert!(body.len() <= 1000, "{} bytes", body.len());
+        assert!(body.ends_with("..."));
+        assert_eq!(body.trim_end_matches("...").chars().count(), 332);
     }
 
     /// The match in `from_files` and `is_primary_context` agree: a file sets

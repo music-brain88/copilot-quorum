@@ -142,9 +142,10 @@ impl LocalContextLoader {
         &self,
         project_root: &Path,
         file_type: KnownContextFile,
+        home_real: Option<&Path>,
     ) -> Option<LoadedContextFile> {
         match file_type {
-            KnownContextFile::DocsMarkdown => self.load_docs_markdown(project_root),
+            KnownContextFile::DocsMarkdown => self.load_docs_markdown(project_root, home_real),
             KnownContextFile::ClaudeMdGlobal => None,
             KnownContextFile::QuorumContext
             | KnownContextFile::ClaudeMdLocal
@@ -153,9 +154,20 @@ impl LocalContextLoader {
             | KnownContextFile::PackageJson
             | KnownContextFile::PyprojectToml => {
                 let path = project_root.join(file_type.relative_path());
+                if is_home_claude_md(&path, home_real) {
+                    debug!("Skipping {:?}: it is ~/.claude/CLAUDE.md", path);
+                    return None;
+                }
                 self.load_single_file(file_type, &path)
             }
         }
+    }
+
+    /// The real path (`std::fs::canonicalize`) of `.claude/CLAUDE.md` under
+    /// the home directory, or `None` when it cannot be resolved.
+    fn home_claude_md_real_path(&self) -> Option<PathBuf> {
+        let home = self.home_dir.as_ref()?;
+        fs::canonicalize(home.join(KnownContextFile::ClaudeMdGlobal.relative_path())).ok()
     }
 
     /// Loads a single file from a path.
@@ -234,7 +246,11 @@ impl LocalContextLoader {
     ///
     /// `Some(LoadedContextFile)` containing all documentation if any
     /// markdown files were found, `None` otherwise.
-    fn load_docs_markdown(&self, project_root: &Path) -> Option<LoadedContextFile> {
+    fn load_docs_markdown(
+        &self,
+        project_root: &Path,
+        home_real: Option<&Path>,
+    ) -> Option<LoadedContextFile> {
         let docs_dir = project_root.join("docs");
         if !docs_dir.exists() || !docs_dir.is_dir() {
             return None;
@@ -246,6 +262,10 @@ impl LocalContextLoader {
         // Walk the docs directory recursively
         if let Ok(entries) = walkdir(docs_dir) {
             for entry in entries {
+                if is_home_claude_md(&entry, home_real) {
+                    debug!("Skipping {:?}: it is ~/.claude/CLAUDE.md", entry);
+                    continue;
+                }
                 if let Some(ext) = entry.extension()
                     && ext == "md"
                     && let Ok(content) = fs::read_to_string(&entry)
@@ -271,6 +291,20 @@ impl LocalContextLoader {
         } else {
             None
         }
+    }
+}
+
+/// Whether `path` is `~/.claude/CLAUDE.md` under another name: the working
+/// directory is `~/.claude`, or the path is a symlink to the home file.
+///
+/// The home file is the user's personal setting, read only through
+/// `load_home_claude_md` when the user opts in, so a project file with the
+/// same real path is not read as a project file (#367). When either real path
+/// cannot be resolved, the two are treated as different files.
+fn is_home_claude_md(path: &Path, home_real: Option<&Path>) -> bool {
+    match (home_real, fs::canonicalize(path)) {
+        (Some(home_real), Ok(real)) => real == home_real,
+        _ => false,
     }
 }
 
@@ -329,9 +363,12 @@ impl ContextLoaderPort for LocalContextLoader {
     /// A list of loaded context files, sorted by priority (highest first).
     fn load_known_files(&self, project_root: &Path) -> Vec<LoadedContextFile> {
         let mut files = Vec::new();
+        // Never read the home file as a project file, whatever its path (#367)
+        let home_real = self.home_claude_md_real_path();
 
         for file_type in KnownContextFile::all() {
-            if let Some(loaded) = self.try_load_file(project_root, *file_type) {
+            if let Some(loaded) = self.try_load_file(project_root, *file_type, home_real.as_deref())
+            {
                 files.push(loaded);
             }
         }
@@ -551,6 +588,72 @@ mod tests {
             home.path().join(".claude/CLAUDE.md")
         );
         assert!(!loaded.is_primary());
+    }
+
+    /// #367 review: when the project root is the home `.claude` directory,
+    /// the home file is not read as the project `CLAUDE.md`.
+    #[test]
+    fn test_load_known_files_skips_home_claude_md_as_project_root() {
+        let home = fake_home_with_claude_md("MARKER-HOME-CLAUDE-MD-367");
+        let loader = LocalContextLoader::with_home_dir(home.path());
+
+        let files = loader.load_known_files(&home.path().join(".claude"));
+
+        assert!(
+            files
+                .iter()
+                .all(|f| !f.content.contains("MARKER-HOME-CLAUDE-MD-367"))
+        );
+        assert!(
+            files
+                .iter()
+                .all(|f| f.file_type != KnownContextFile::ClaudeMdLocal)
+        );
+        // Still read through its own entry point
+        assert!(loader.load_home_claude_md().is_some());
+    }
+
+    /// #367 review: a project `CLAUDE.md` that is a symlink to the home file
+    /// is not read as a project file.
+    #[cfg(unix)]
+    #[test]
+    fn test_load_known_files_skips_project_symlink_to_home_claude_md() {
+        let home = fake_home_with_claude_md("MARKER-HOME-CLAUDE-MD-367");
+        let project = tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            home.path().join(".claude/CLAUDE.md"),
+            project.path().join("CLAUDE.md"),
+        )
+        .unwrap();
+
+        let files = LocalContextLoader::with_home_dir(home.path()).load_known_files(project.path());
+
+        assert!(files.is_empty(), "got {files:?}");
+    }
+
+    /// #367 review: a symlink under `docs/` that points to the home file is
+    /// left out of the docs collection; other docs are still read.
+    #[cfg(unix)]
+    #[test]
+    fn test_docs_collection_skips_symlink_to_home_claude_md() {
+        let home = fake_home_with_claude_md("MARKER-HOME-CLAUDE-MD-367");
+        let project = tempdir().unwrap();
+        fs::create_dir_all(project.path().join("docs")).unwrap();
+        fs::write(project.path().join("docs/guide.md"), "# Guide").unwrap();
+        std::os::unix::fs::symlink(
+            home.path().join(".claude/CLAUDE.md"),
+            project.path().join("docs/personal.md"),
+        )
+        .unwrap();
+
+        let files = LocalContextLoader::with_home_dir(home.path()).load_known_files(project.path());
+
+        let docs = files
+            .iter()
+            .find(|f| f.file_type == KnownContextFile::DocsMarkdown)
+            .expect("docs/guide.md is collected");
+        assert!(docs.content.contains("# Guide"));
+        assert!(!docs.content.contains("MARKER-HOME-CLAUDE-MD-367"));
     }
 
     #[test]

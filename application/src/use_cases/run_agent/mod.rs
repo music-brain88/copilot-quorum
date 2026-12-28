@@ -3066,6 +3066,49 @@ mod tests {
         assert!(!planning[0].contains("Primary Context:"));
     }
 
+    /// #367: without a working directory, the home file is still read when
+    /// the key is true (and only then), and reaches the planning prompt.
+    #[tokio::test]
+    async fn test_home_claude_md_is_read_without_working_dir() {
+        for include in [false, true] {
+            let gateway = ScriptedGateway::new();
+            let sent_prompts = Arc::clone(&gateway.sent_prompts);
+            let loader = Arc::new(HomeAwareContextLoader::new(vec![]));
+            let use_case = RunAgentUseCase::with_context_loader(
+                Arc::new(gateway),
+                Arc::new(MockToolExecutor::new()),
+                mock_tool_schema(),
+                loader.clone(),
+            );
+            let mut config = plan_only_config();
+            config.execution_mut().working_dir = None;
+            config
+                .config_set("context.home_claude_md", ConfigValue::Boolean(include))
+                .unwrap();
+
+            use_case
+                .execute_with_progress(
+                    config.to_agent_input("Test request"),
+                    &TrackingProgress::new(),
+                )
+                .await
+                .expect("should succeed");
+
+            assert_eq!(
+                loader.home_reads(),
+                usize::from(include),
+                "include={include}"
+            );
+            let planning = planning_prompts(&sent_prompts);
+            assert_eq!(planning.len(), 1);
+            assert_eq!(
+                planning[0].contains(&home_section()),
+                include,
+                "include={include}"
+            );
+        }
+    }
+
     /// #367: a project `CLAUDE.md` stays the primary context and still skips
     /// exploration when the key is true; the home file is added under its own
     /// heading, not under `Primary Context:`.

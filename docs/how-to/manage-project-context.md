@@ -39,6 +39,10 @@ Context Gathering フェーズでプロジェクトの探索を省き、優先�
 
 copilot-quorum は、既定ではホームの `~/.claude/CLAUDE.md` を読みません。読ませる手順は次の節にあります。
 
+copilot-quorum は、プロジェクトの側で読むファイル（`docs/**/*.md` を含む）のうち、実体のパスが `~/.claude/CLAUDE.md` と同じものを、
+プロジェクトのファイルとして読みません。たとえば、作業ディレクトリが `~/.claude` のときの `CLAUDE.md` と、
+`~/.claude/CLAUDE.md` へのシンボリックリンクがこれに当たります。この文書は、次の節の設定キーで明示したときだけ、補助の文脈として入ります。
+
 定義ファイル: `domain/src/context/`（`ProjectContext`, `KnownContextFile`）、
 `infrastructure/src/context/`（`LocalContextLoader`）
 

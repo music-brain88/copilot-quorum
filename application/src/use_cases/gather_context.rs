@@ -91,11 +91,13 @@ impl GatherContextUseCase {
         let mut user_global_section = None;
 
         // ========== Stage 1: Load known files directly (no LLM needed) ==========
-        if let Some(ref context_loader) = self.context_loader
-            && let Some(ref working_dir) = execution.working_dir
-        {
-            let project_root = Path::new(working_dir);
-            let mut files = context_loader.load_known_files(project_root);
+        if let Some(ref context_loader) = self.context_loader {
+            // Project files need the working directory; the home file does not,
+            // so an opted-in user gets it even without one (#367)
+            let mut files = match execution.working_dir {
+                Some(ref working_dir) => context_loader.load_known_files(Path::new(working_dir)),
+                None => Vec::new(),
+            };
             // Read the home file only when the user opted in, with the value
             // of this run (#367)
             if execution.include_home_claude_md
