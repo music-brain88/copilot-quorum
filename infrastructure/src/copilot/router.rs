@@ -101,8 +101,10 @@ fn decide_permission_result(kind: &str) -> PermissionResult {
 pub enum RoutedMessage {
     /// A `session.event` notification (delta, message, idle, etc.).
     ///
-    /// Used by **all features** — every LLM response is delivered as a stream
-    /// of `assistant.message.delta` events followed by `session.idle`.
+    /// Used by **all features** — every LLM response is delivered as session
+    /// events followed by `session.idle`: the `assistant.message_delta`
+    /// chunks of the text (only to a session created with
+    /// `events.streaming`) and the whole `assistant.message` of each turn.
     SessionEvent {
         event_type: String,
         event: serde_json::Value,
@@ -190,6 +192,166 @@ fn extract_event_text(event: &serde_json::Value) -> Option<String> {
     }
 
     None
+}
+
+/// Names and fields of the session events that carry the assistant's text in
+/// streamed chunks, as the Copilot CLI's `schemas/session-events.schema.json`
+/// defines them (checked against Copilot CLI 1.0.122 — #366).
+///
+/// [`ResponseText::handle_event`] is the only reader of these names: when the
+/// schema changes, change them here.
+mod stream_event {
+    /// A chunk of the assistant's message. The CLI sends it only to a session
+    /// created with `events.streaming: true`.
+    pub(super) const MESSAGE_DELTA: &str = "assistant.message_delta";
+    /// A chunk of the model's reasoning, which is not part of the message.
+    pub(super) const REASONING_DELTA: &str = "assistant.reasoning_delta";
+    /// Sent before the first chunk of a message. Carries no text.
+    pub(super) const MESSAGE_START: &str = "assistant.message_start";
+    /// The cumulative byte count of a streamed response. Carries no text.
+    pub(super) const STREAMING_DELTA: &str = "assistant.streaming_delta";
+    /// The field of a delta's `data` that holds its text chunk.
+    pub(super) const DELTA_CONTENT: &str = "deltaContent";
+    /// The envelope field that only the events of a sub-agent carry.
+    pub(super) const AGENT_ID: &str = "agentId";
+}
+
+/// The assistant's text of one response, which a read loop of
+/// [`SessionChannel`] builds from the session events until `session.idle`.
+///
+/// The three read loops hand every session event to
+/// [`handle_event`](Self::handle_event) first, so they take the text from the
+/// same events in the same way.
+///
+/// The text of each turn comes from its `assistant.message_delta` chunks.
+/// When no chunk arrived in the turn (a session created without
+/// `events.streaming`, or a CLI that does not stream), it comes from the
+/// whole `assistant.message`, or else from `assistant.turn_end`. A turn whose
+/// chunks arrived ignores its whole message, so the text is never doubled.
+#[derive(Debug)]
+struct ResponseText {
+    /// The prefix of the log lines, naming the read loop.
+    label: &'static str,
+    content: String,
+    /// Bytes of the current turn's text that arrived as deltas.
+    turn_delta_bytes: usize,
+}
+
+impl ResponseText {
+    fn new(label: &'static str) -> Self {
+        Self {
+            label,
+            content: String::new(),
+            turn_delta_bytes: 0,
+        }
+    }
+
+    /// Bytes of text collected so far.
+    fn len(&self) -> usize {
+        self.content.len()
+    }
+
+    fn into_content(self) -> String {
+        self.content
+    }
+
+    /// Handle `event` if it carries the assistant's text or delimits a turn,
+    /// passing each new piece of text to `on_chunk`.
+    ///
+    /// Returns `false` for any other event, which the read loop handles.
+    fn handle_event(
+        &mut self,
+        event_type: &str,
+        event: &serde_json::Value,
+        on_chunk: &mut impl FnMut(&str),
+    ) -> bool {
+        match event_type {
+            stream_event::MESSAGE_DELTA => self.on_message_delta(event, on_chunk),
+            "assistant.message" | "assistant.message.completed" => {
+                self.on_whole_message(event, on_chunk)
+            }
+            "assistant.turn_start" => self.turn_delta_bytes = 0,
+            "assistant.turn_end" => self.on_turn_end(event, on_chunk),
+            // Reasoning is not part of the message, and the other two carry no text.
+            stream_event::REASONING_DELTA
+            | stream_event::MESSAGE_START
+            | stream_event::STREAMING_DELTA => {
+                trace!("{}: {}", self.label, event_type);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn push(&mut self, text: &str, on_chunk: &mut impl FnMut(&str)) {
+        on_chunk(text);
+        self.content.push_str(text);
+    }
+
+    fn on_message_delta(&mut self, event: &serde_json::Value, on_chunk: &mut impl FnMut(&str)) {
+        // The text of a sub-agent is not part of this session's response.
+        if event.get(stream_event::AGENT_ID).is_some() {
+            trace!("{}: sub-agent delta ignored", self.label);
+            return;
+        }
+        let chunk = event
+            .get("data")
+            .and_then(|data| data.get(stream_event::DELTA_CONTENT))
+            .and_then(|content| content.as_str());
+        match chunk {
+            Some(chunk) => {
+                if !chunk.is_empty() {
+                    self.push(chunk, on_chunk);
+                    self.turn_delta_bytes += chunk.len();
+                }
+            }
+            None => {
+                let size = serde_json::to_string(event).map(|s| s.len()).unwrap_or(0);
+                debug!(
+                    "{}: delta with unexpected format ({} bytes)",
+                    self.label, size
+                );
+                trace!(
+                    "{}: delta with unexpected format: {}",
+                    self.label,
+                    serde_json::to_string(event).unwrap_or_default()
+                );
+            }
+        }
+    }
+
+    fn on_whole_message(&mut self, event: &serde_json::Value, on_chunk: &mut impl FnMut(&str)) {
+        // Use the whole message only when no deltas were received for this turn.
+        // Unlike checking self.content.is_empty(), using turn_delta_bytes
+        // allows content accumulation across multiple turns.
+        if self.turn_delta_bytes == 0
+            && let Some(data) = event.get("data")
+            && let Some(content) = data.get("content").and_then(|c| c.as_str())
+            && !content.is_empty()
+        {
+            self.push(content, on_chunk);
+        }
+    }
+
+    fn on_turn_end(&mut self, event: &serde_json::Value, on_chunk: &mut impl FnMut(&str)) {
+        // Fallback: extract content from turn_end when no deltas were received
+        if self.turn_delta_bytes == 0
+            && let Some(text) = extract_event_text(event)
+        {
+            debug!(
+                "{}: turn_end fallback content ({} bytes)",
+                self.label,
+                text.len()
+            );
+            self.push(&text, on_chunk);
+        }
+        debug!(
+            "{}: assistant.turn_end (turn_deltas: {}, total: {} bytes)",
+            self.label,
+            self.turn_delta_bytes,
+            self.content.len()
+        );
+    }
 }
 
 /// A per-session channel for receiving routed messages.
@@ -367,107 +529,67 @@ impl SessionChannel {
     /// for regular text-only LLM responses. Tool calls arriving during this
     /// read are logged as warnings and ignored.
     pub async fn read_streaming(&mut self, mut on_chunk: impl FnMut(&str)) -> Result<String> {
-        let mut full_content = String::new();
-        let mut turn_delta_bytes: usize = 0;
+        let mut text = ResponseText::new("Stream");
 
         loop {
             let msg = self.recv().await?;
             match msg {
-                RoutedMessage::SessionEvent { event_type, event } => match event_type.as_str() {
-                    "assistant.message.delta" => {
-                        if let Some(data) = event.get("data")
-                            && let Some(content) = data.get("content").and_then(|c| c.as_str())
-                            && !content.is_empty()
-                        {
-                            on_chunk(content);
-                            full_content.push_str(content);
-                            turn_delta_bytes += content.len();
+                RoutedMessage::SessionEvent { event_type, event } => {
+                    if text.handle_event(&event_type, &event, &mut on_chunk) {
+                        continue;
+                    }
+                    match event_type.as_str() {
+                        "session.idle" => {
+                            debug!("Session idle, streaming complete ({} bytes)", text.len());
+                            return Ok(text.into_content());
+                        }
+                        "session.error" => {
+                            let error_msg = event
+                                .get("data")
+                                .and_then(|d| d.get("message"))
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("Unknown session error");
+                            warn!("Session error: {}", error_msg);
+                            return Err(CopilotError::RpcError {
+                                code: -1,
+                                message: error_msg.to_string(),
+                            });
+                        }
+                        // Known informational events
+                        "pending_messages.modified"
+                        | "user.message"
+                        | "session.usage_info"
+                        | "assistant.usage"
+                        | "assistant.reasoning"
+                        | "tool.execution_partial_result"
+                        | "permission.requested"
+                        | "permission.completed" => {
+                            trace!("Stream: {}", event_type);
+                        }
+                        "tool.execution_start" => {
+                            self.record_tool_start(&event);
+                            trace!("Stream: tool.execution_start");
+                        }
+                        "tool.execution_complete" => {
+                            let size = serde_json::to_string(&event).map(|s| s.len()).unwrap_or(0);
+                            debug!("Stream: tool.execution_complete ({} bytes)", size);
+                            trace!(
+                                "Stream: tool.execution_complete: {}",
+                                serde_json::to_string(&event).unwrap_or_default()
+                            );
+                            self.log_internal_tool_execution(&event);
+                        }
+                        other => {
+                            let size = serde_json::to_string(&event).map(|s| s.len()).unwrap_or(0);
+                            debug!("Stream: unhandled event '{}' ({} bytes)", other, size);
+                            trace!(
+                                "Stream: unhandled event '{}': {}",
+                                other,
+                                serde_json::to_string(&event).unwrap_or_default()
+                            );
                         }
                     }
-                    "assistant.message" | "assistant.message.completed" => {
-                        // Use completed content when no deltas were received for this turn.
-                        // Unlike checking full_content.is_empty(), using turn_delta_bytes
-                        // allows content accumulation across multiple turns.
-                        if turn_delta_bytes == 0
-                            && let Some(data) = event.get("data")
-                            && let Some(content) = data.get("content").and_then(|c| c.as_str())
-                            && !content.is_empty()
-                        {
-                            on_chunk(content);
-                            full_content.push_str(content);
-                        }
-                    }
-                    "assistant.turn_start" => {
-                        turn_delta_bytes = 0;
-                    }
-                    "assistant.turn_end" => {
-                        // Fallback: extract content from turn_end when no deltas were received
-                        if turn_delta_bytes == 0
-                            && let Some(text) = extract_event_text(&event)
-                        {
-                            debug!("Stream: turn_end fallback content ({} bytes)", text.len());
-                            on_chunk(&text);
-                            full_content.push_str(&text);
-                        }
-                        debug!(
-                            "Stream: assistant.turn_end (turn_deltas: {}, total: {} bytes)",
-                            turn_delta_bytes,
-                            full_content.len()
-                        );
-                    }
-                    "session.idle" => {
-                        debug!(
-                            "Session idle, streaming complete ({} bytes)",
-                            full_content.len()
-                        );
-                        return Ok(full_content);
-                    }
-                    "session.error" => {
-                        let error_msg = event
-                            .get("data")
-                            .and_then(|d| d.get("message"))
-                            .and_then(|m| m.as_str())
-                            .unwrap_or("Unknown session error");
-                        warn!("Session error: {}", error_msg);
-                        return Err(CopilotError::RpcError {
-                            code: -1,
-                            message: error_msg.to_string(),
-                        });
-                    }
-                    // Known informational events
-                    "pending_messages.modified"
-                    | "user.message"
-                    | "session.usage_info"
-                    | "assistant.usage"
-                    | "assistant.reasoning"
-                    | "tool.execution_partial_result"
-                    | "permission.requested"
-                    | "permission.completed" => {
-                        trace!("Stream: {}", event_type);
-                    }
-                    "tool.execution_start" => {
-                        self.record_tool_start(&event);
-                        trace!("Stream: tool.execution_start");
-                    }
-                    "tool.execution_complete" => {
-                        let size = serde_json::to_string(&event).map(|s| s.len()).unwrap_or(0);
-                        debug!("Stream: tool.execution_complete ({} bytes)", size);
-                        trace!(
-                            "Stream: tool.execution_complete: {}",
-                            serde_json::to_string(&event).unwrap_or_default()
-                        );
-                        self.log_internal_tool_execution(&event);
-                    }
-                    other => {
-                        let size = serde_json::to_string(&event).map(|s| s.len()).unwrap_or(0);
-                        debug!("Stream: unhandled event '{}' ({} bytes)", other, size);
-                        trace!(
-                            "Stream: unhandled event '{}': {}",
-                            other,
-                            serde_json::to_string(&event).unwrap_or_default()
-                        );
-                    }
-                },
+                }
                 RoutedMessage::ToolCall { request_id, params } => {
                     warn!(
                         "Unexpected tool.call in read_streaming: {}, rejecting",
@@ -514,124 +636,74 @@ impl SessionChannel {
         &mut self,
         mut on_chunk: impl FnMut(&str),
     ) -> Result<StreamingOutcome> {
-        let mut full_content = String::new();
-        let mut turn_delta_bytes: usize = 0;
+        let mut text = ResponseText::new("Tool stream");
 
         loop {
             let msg = self.recv().await?;
             match msg {
-                RoutedMessage::SessionEvent { event_type, event } => match event_type.as_str() {
-                    "assistant.message.delta" => {
-                        if let Some(data) = event.get("data")
-                            && let Some(content) = data.get("content").and_then(|c| c.as_str())
-                            && !content.is_empty()
-                        {
-                            on_chunk(content);
-                            full_content.push_str(content);
-                            turn_delta_bytes += content.len();
-                        } else {
+                RoutedMessage::SessionEvent { event_type, event } => {
+                    if text.handle_event(&event_type, &event, &mut on_chunk) {
+                        continue;
+                    }
+                    match event_type.as_str() {
+                        "tool.execution_complete" => {
                             let size = serde_json::to_string(&event).map(|s| s.len()).unwrap_or(0);
-                            debug!("Tool stream: delta with unexpected format ({} bytes)", size);
+                            debug!("Tool stream: tool.execution_complete ({} bytes)", size);
                             trace!(
-                                "Tool stream: delta with unexpected format: {}",
+                                "Tool stream: tool.execution_complete: {}",
+                                serde_json::to_string(&event).unwrap_or_default()
+                            );
+                            self.log_internal_tool_execution(&event);
+                        }
+                        "session.error" => {
+                            let error_msg = event
+                                .get("data")
+                                .and_then(|d| d.get("message"))
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("Unknown session error");
+                            warn!("Tool stream: session error: {}", error_msg);
+                            return Err(CopilotError::RpcError {
+                                code: -1,
+                                message: error_msg.to_string(),
+                            });
+                        }
+                        "session.idle" => {
+                            debug!("Tool stream: session idle ({} bytes collected)", text.len());
+                            return Ok(StreamingOutcome::Idle(text.into_content()));
+                        }
+                        // Known informational events
+                        "pending_messages.modified"
+                        | "user.message"
+                        | "session.usage_info"
+                        | "assistant.usage"
+                        | "assistant.reasoning"
+                        | "tool.execution_partial_result"
+                        | "permission.requested"
+                        | "permission.completed" => {
+                            trace!("Tool stream: {}", event_type);
+                        }
+                        "tool.execution_start" => {
+                            self.record_tool_start(&event);
+                            trace!("Tool stream: tool.execution_start");
+                        }
+                        other => {
+                            let size = serde_json::to_string(&event).map(|s| s.len()).unwrap_or(0);
+                            debug!("Tool stream: unhandled event '{}' ({} bytes)", other, size);
+                            trace!(
+                                "Tool stream: unhandled event '{}': {}",
+                                other,
                                 serde_json::to_string(&event).unwrap_or_default()
                             );
                         }
                     }
-                    "assistant.message" | "assistant.message.completed" => {
-                        // Use completed content when no deltas were received for this turn.
-                        // Unlike checking full_content.is_empty(), using turn_delta_bytes
-                        // allows content accumulation across multiple turns.
-                        if turn_delta_bytes == 0
-                            && let Some(data) = event.get("data")
-                            && let Some(content) = data.get("content").and_then(|c| c.as_str())
-                            && !content.is_empty()
-                        {
-                            on_chunk(content);
-                            full_content.push_str(content);
-                        }
-                    }
-                    "assistant.turn_start" => {
-                        turn_delta_bytes = 0;
-                    }
-                    "assistant.turn_end" => {
-                        // Fallback: extract content from turn_end when no deltas were received
-                        if turn_delta_bytes == 0
-                            && let Some(text) = extract_event_text(&event)
-                        {
-                            debug!(
-                                "Tool stream: turn_end fallback content ({} bytes)",
-                                text.len()
-                            );
-                            on_chunk(&text);
-                            full_content.push_str(&text);
-                        }
-                        debug!(
-                            "Tool stream: assistant.turn_end (turn_deltas: {}, total: {} bytes)",
-                            turn_delta_bytes,
-                            full_content.len()
-                        );
-                    }
-                    "tool.execution_complete" => {
-                        let size = serde_json::to_string(&event).map(|s| s.len()).unwrap_or(0);
-                        debug!("Tool stream: tool.execution_complete ({} bytes)", size);
-                        trace!(
-                            "Tool stream: tool.execution_complete: {}",
-                            serde_json::to_string(&event).unwrap_or_default()
-                        );
-                        self.log_internal_tool_execution(&event);
-                    }
-                    "session.error" => {
-                        let error_msg = event
-                            .get("data")
-                            .and_then(|d| d.get("message"))
-                            .and_then(|m| m.as_str())
-                            .unwrap_or("Unknown session error");
-                        warn!("Tool stream: session error: {}", error_msg);
-                        return Err(CopilotError::RpcError {
-                            code: -1,
-                            message: error_msg.to_string(),
-                        });
-                    }
-                    "session.idle" => {
-                        debug!(
-                            "Tool stream: session idle ({} bytes collected)",
-                            full_content.len()
-                        );
-                        return Ok(StreamingOutcome::Idle(full_content));
-                    }
-                    // Known informational events
-                    "pending_messages.modified"
-                    | "user.message"
-                    | "session.usage_info"
-                    | "assistant.usage"
-                    | "assistant.reasoning"
-                    | "tool.execution_partial_result"
-                    | "permission.requested"
-                    | "permission.completed" => {
-                        trace!("Tool stream: {}", event_type);
-                    }
-                    "tool.execution_start" => {
-                        self.record_tool_start(&event);
-                        trace!("Tool stream: tool.execution_start");
-                    }
-                    other => {
-                        let size = serde_json::to_string(&event).map(|s| s.len()).unwrap_or(0);
-                        debug!("Tool stream: unhandled event '{}' ({} bytes)", other, size);
-                        trace!(
-                            "Tool stream: unhandled event '{}': {}",
-                            other,
-                            serde_json::to_string(&event).unwrap_or_default()
-                        );
-                    }
-                },
+                }
                 RoutedMessage::ToolCall { request_id, params } => {
                     debug!(
                         "Tool call received: {} (request_id={})",
                         params.tool_name, request_id
                     );
                     return Ok(StreamingOutcome::ToolCall {
-                        text_so_far: full_content,
+                        text_so_far: text.into_content(),
                         request_id,
                         params,
                     });
@@ -648,7 +720,7 @@ impl SessionChannel {
                         tool_name, request_id
                     );
                     return Ok(StreamingOutcome::ExternalToolCall {
-                        text_so_far: full_content,
+                        text_so_far: text.into_content(),
                         request_id,
                         session_id,
                         tool_call_id,
@@ -670,8 +742,7 @@ impl SessionChannel {
         mut on_chunk: impl FnMut(&str),
         cancellation: CancellationToken,
     ) -> Result<String> {
-        let mut full_content = String::new();
-        let mut turn_delta_bytes: usize = 0;
+        let mut text = ResponseText::new("Stream");
 
         loop {
             if cancellation.is_cancelled() {
@@ -689,99 +760,61 @@ impl SessionChannel {
             };
 
             match msg {
-                RoutedMessage::SessionEvent { event_type, event } => match event_type.as_str() {
-                    "assistant.message.delta" => {
-                        if let Some(data) = event.get("data")
-                            && let Some(content) = data.get("content").and_then(|c| c.as_str())
-                            && !content.is_empty()
-                        {
-                            on_chunk(content);
-                            full_content.push_str(content);
-                            turn_delta_bytes += content.len();
+                RoutedMessage::SessionEvent { event_type, event } => {
+                    if text.handle_event(&event_type, &event, &mut on_chunk) {
+                        continue;
+                    }
+                    match event_type.as_str() {
+                        "session.idle" => {
+                            debug!("Session idle, streaming complete ({} bytes)", text.len());
+                            return Ok(text.into_content());
+                        }
+                        "session.error" => {
+                            let error_msg = event
+                                .get("data")
+                                .and_then(|d| d.get("message"))
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("Unknown session error");
+                            warn!("Session error: {}", error_msg);
+                            return Err(CopilotError::RpcError {
+                                code: -1,
+                                message: error_msg.to_string(),
+                            });
+                        }
+                        "pending_messages.modified"
+                        | "user.message"
+                        | "session.usage_info"
+                        | "assistant.usage"
+                        | "assistant.reasoning"
+                        | "tool.execution_partial_result"
+                        | "permission.requested"
+                        | "permission.completed" => {
+                            trace!("Stream: {}", event_type);
+                        }
+                        "tool.execution_start" => {
+                            self.record_tool_start(&event);
+                            trace!("Stream: tool.execution_start");
+                        }
+                        "tool.execution_complete" => {
+                            let size = serde_json::to_string(&event).map(|s| s.len()).unwrap_or(0);
+                            debug!("Stream: tool.execution_complete ({} bytes)", size);
+                            trace!(
+                                "Stream: tool.execution_complete: {}",
+                                serde_json::to_string(&event).unwrap_or_default()
+                            );
+                            self.log_internal_tool_execution(&event);
+                        }
+                        other => {
+                            let size = serde_json::to_string(&event).map(|s| s.len()).unwrap_or(0);
+                            debug!("Stream: unhandled event '{}' ({} bytes)", other, size);
+                            trace!(
+                                "Stream: unhandled event '{}': {}",
+                                other,
+                                serde_json::to_string(&event).unwrap_or_default()
+                            );
                         }
                     }
-                    "assistant.message" | "assistant.message.completed" => {
-                        // Use completed content when no deltas were received for this turn.
-                        // Unlike checking full_content.is_empty(), using turn_delta_bytes
-                        // allows content accumulation across multiple turns.
-                        if turn_delta_bytes == 0
-                            && let Some(data) = event.get("data")
-                            && let Some(content) = data.get("content").and_then(|c| c.as_str())
-                            && !content.is_empty()
-                        {
-                            on_chunk(content);
-                            full_content.push_str(content);
-                        }
-                    }
-                    "assistant.turn_start" => {
-                        turn_delta_bytes = 0;
-                    }
-                    "assistant.turn_end" => {
-                        if turn_delta_bytes == 0
-                            && let Some(text) = extract_event_text(&event)
-                        {
-                            debug!("Stream: turn_end fallback content ({} bytes)", text.len());
-                            on_chunk(&text);
-                            full_content.push_str(&text);
-                        }
-                        debug!(
-                            "Stream: assistant.turn_end (turn_deltas: {}, total: {} bytes)",
-                            turn_delta_bytes,
-                            full_content.len()
-                        );
-                    }
-                    "session.idle" => {
-                        debug!(
-                            "Session idle, streaming complete ({} bytes)",
-                            full_content.len()
-                        );
-                        return Ok(full_content);
-                    }
-                    "session.error" => {
-                        let error_msg = event
-                            .get("data")
-                            .and_then(|d| d.get("message"))
-                            .and_then(|m| m.as_str())
-                            .unwrap_or("Unknown session error");
-                        warn!("Session error: {}", error_msg);
-                        return Err(CopilotError::RpcError {
-                            code: -1,
-                            message: error_msg.to_string(),
-                        });
-                    }
-                    "pending_messages.modified"
-                    | "user.message"
-                    | "session.usage_info"
-                    | "assistant.usage"
-                    | "assistant.reasoning"
-                    | "tool.execution_partial_result"
-                    | "permission.requested"
-                    | "permission.completed" => {
-                        trace!("Stream: {}", event_type);
-                    }
-                    "tool.execution_start" => {
-                        self.record_tool_start(&event);
-                        trace!("Stream: tool.execution_start");
-                    }
-                    "tool.execution_complete" => {
-                        let size = serde_json::to_string(&event).map(|s| s.len()).unwrap_or(0);
-                        debug!("Stream: tool.execution_complete ({} bytes)", size);
-                        trace!(
-                            "Stream: tool.execution_complete: {}",
-                            serde_json::to_string(&event).unwrap_or_default()
-                        );
-                        self.log_internal_tool_execution(&event);
-                    }
-                    other => {
-                        let size = serde_json::to_string(&event).map(|s| s.len()).unwrap_or(0);
-                        debug!("Stream: unhandled event '{}' ({} bytes)", other, size);
-                        trace!(
-                            "Stream: unhandled event '{}': {}",
-                            other,
-                            serde_json::to_string(&event).unwrap_or_default()
-                        );
-                    }
-                },
+                }
                 RoutedMessage::ToolCall { request_id, params } => {
                     warn!(
                         "Unexpected tool.call in read_streaming_with_cancellation: {}, rejecting",
@@ -2162,5 +2195,223 @@ mod tests {
         });
 
         assert!(parse_external_tool_requested("sess-1", &event_no_data).is_none())
+    }
+
+    // ==================== ResponseText (#366) ====================
+    //
+    // The three read loops of SessionChannel hand every session event to
+    // ResponseText::handle_event first, so these tests cover the text
+    // handling of all three loops.
+
+    /// Feed `events` to a fresh [`ResponseText`], asserting that it handles
+    /// each one, and return the chunks passed to the observer and the text.
+    fn feed(events: &[(&str, serde_json::Value)]) -> (Vec<String>, String) {
+        let mut text = ResponseText::new("Test");
+        let mut chunks = Vec::new();
+        for (event_type, event) in events {
+            let handled = text.handle_event(event_type, event, &mut |chunk: &str| {
+                chunks.push(chunk.to_string())
+            });
+            assert!(handled, "{event_type} must be handled by ResponseText");
+        }
+        (chunks, text.into_content())
+    }
+
+    fn turn_start() -> (&'static str, serde_json::Value) {
+        (
+            "assistant.turn_start",
+            serde_json::json!({ "type": "assistant.turn_start", "data": { "turnId": "0" } }),
+        )
+    }
+
+    fn turn_end() -> (&'static str, serde_json::Value) {
+        (
+            "assistant.turn_end",
+            serde_json::json!({ "type": "assistant.turn_end", "data": { "turnId": "0" } }),
+        )
+    }
+
+    fn message_start() -> (&'static str, serde_json::Value) {
+        (
+            stream_event::MESSAGE_START,
+            serde_json::json!({
+                "type": stream_event::MESSAGE_START,
+                "ephemeral": true,
+                "data": { "messageId": "m1" }
+            }),
+        )
+    }
+
+    /// An `assistant.message_delta` event in the form Copilot CLI 1.0.122 sends.
+    fn message_delta(chunk: &str) -> (&'static str, serde_json::Value) {
+        (
+            stream_event::MESSAGE_DELTA,
+            serde_json::json!({
+                "type": stream_event::MESSAGE_DELTA,
+                "ephemeral": true,
+                "data": { "messageId": "m1", "deltaContent": chunk }
+            }),
+        )
+    }
+
+    fn streaming_delta(total: usize) -> (&'static str, serde_json::Value) {
+        (
+            stream_event::STREAMING_DELTA,
+            serde_json::json!({
+                "type": stream_event::STREAMING_DELTA,
+                "ephemeral": true,
+                "data": { "totalResponseSizeBytes": total }
+            }),
+        )
+    }
+
+    fn reasoning_delta(chunk: &str) -> (&'static str, serde_json::Value) {
+        (
+            stream_event::REASONING_DELTA,
+            serde_json::json!({
+                "type": stream_event::REASONING_DELTA,
+                "ephemeral": true,
+                "data": { "reasoningId": "r1", "deltaContent": chunk }
+            }),
+        )
+    }
+
+    fn whole_message(content: &str) -> (&'static str, serde_json::Value) {
+        (
+            "assistant.message",
+            serde_json::json!({
+                "type": "assistant.message",
+                "data": { "messageId": "m1", "content": content, "toolRequests": [] }
+            }),
+        )
+    }
+
+    #[test]
+    fn deltas_reach_observer_and_whole_message_is_not_doubled() {
+        let (chunks, text) = feed(&[
+            turn_start(),
+            message_start(),
+            streaming_delta(3),
+            message_delta("Hel"),
+            streaming_delta(5),
+            message_delta("lo"),
+            whole_message("Hello"),
+            turn_end(),
+        ]);
+
+        assert_eq!(chunks, vec!["Hel", "lo"]);
+        assert_eq!(text, "Hello");
+    }
+
+    #[test]
+    fn turn_without_deltas_passes_whole_message_once() {
+        // A session created without `events.streaming`, or a CLI that does
+        // not stream, sends each message only whole.
+        let (chunks, text) = feed(&[turn_start(), whole_message("Hello"), turn_end()]);
+
+        assert_eq!(chunks, vec!["Hello"]);
+        assert_eq!(text, "Hello");
+    }
+
+    #[test]
+    fn reasoning_deltas_stay_out_of_message_text() {
+        let (chunks, text) = feed(&[
+            turn_start(),
+            reasoning_delta("Thinking about "),
+            reasoning_delta("the answer"),
+            message_start(),
+            message_delta("Hi"),
+            whole_message("Hi"),
+            turn_end(),
+        ]);
+
+        assert_eq!(chunks, vec!["Hi"]);
+        assert_eq!(text, "Hi");
+    }
+
+    #[test]
+    fn reasoning_deltas_do_not_count_as_message_deltas() {
+        // A turn whose only deltas are reasoning still takes its text from
+        // the whole message.
+        let (chunks, text) = feed(&[
+            turn_start(),
+            reasoning_delta("Thinking"),
+            whole_message("Hi"),
+            turn_end(),
+        ]);
+
+        assert_eq!(chunks, vec!["Hi"]);
+        assert_eq!(text, "Hi");
+    }
+
+    #[test]
+    fn text_accumulates_across_turns_with_and_without_deltas() {
+        let (chunks, text) = feed(&[
+            turn_start(),
+            message_delta("First. "),
+            whole_message("First. "),
+            turn_end(),
+            turn_start(),
+            whole_message("Second."),
+            turn_end(),
+        ]);
+
+        assert_eq!(chunks, vec!["First. ", "Second."]);
+        assert_eq!(text, "First. Second.");
+    }
+
+    #[test]
+    fn turn_end_text_is_the_fallback_when_turn_has_no_message() {
+        let turn_end_with_text = (
+            "assistant.turn_end",
+            serde_json::json!({ "type": "assistant.turn_end", "data": { "content": "Late" } }),
+        );
+        let (chunks, text) = feed(&[turn_start(), turn_end_with_text]);
+
+        assert_eq!(chunks, vec!["Late"]);
+        assert_eq!(text, "Late");
+    }
+
+    #[test]
+    fn sub_agent_deltas_are_ignored() {
+        let sub_agent_delta = (
+            stream_event::MESSAGE_DELTA,
+            serde_json::json!({
+                "type": stream_event::MESSAGE_DELTA,
+                "ephemeral": true,
+                "agentId": "sub-1",
+                "data": { "messageId": "s1", "deltaContent": "from a sub-agent" }
+            }),
+        );
+        let (chunks, text) = feed(&[
+            turn_start(),
+            sub_agent_delta,
+            message_delta("Main"),
+            whole_message("Main"),
+            turn_end(),
+        ]);
+
+        assert_eq!(chunks, vec!["Main"]);
+        assert_eq!(text, "Main");
+    }
+
+    #[test]
+    fn other_events_are_left_to_the_read_loop() {
+        let mut text = ResponseText::new("Test");
+        let mut chunks: Vec<String> = Vec::new();
+        for event_type in [
+            "session.idle",
+            "session.error",
+            "tool.execution_start",
+            "assistant.reasoning",
+        ] {
+            let event = serde_json::json!({ "type": event_type, "data": { "content": "x" } });
+            let handled = text.handle_event(event_type, &event, &mut |chunk: &str| {
+                chunks.push(chunk.to_string())
+            });
+            assert!(!handled, "{event_type} must be left to the read loop");
+        }
+        assert!(chunks.is_empty());
+        assert_eq!(text.len(), 0);
     }
 }

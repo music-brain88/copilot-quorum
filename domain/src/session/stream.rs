@@ -22,7 +22,8 @@ use super::response::LlmResponse;
 /// `ToolCallDelta` and `CompletedResponse` are added for the Native Tool Use path.
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
-    /// A text chunk from the model (corresponds to assistant.message.delta).
+    /// A text chunk from the model (corresponds to the Copilot CLI's
+    /// `assistant.message_delta` event).
     Delta(String),
     /// The complete response text (signals stream end).
     Completed(String),

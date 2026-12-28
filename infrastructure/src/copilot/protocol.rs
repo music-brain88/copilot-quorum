@@ -141,6 +141,29 @@ pub struct CreateSessionParams {
     /// `None` = use CLI defaults (all built-in tools available).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub available_tools: Option<Vec<String>>,
+    /// Event delivery options, sent as `events`.
+    /// `None` omits the field, so the CLI defaults apply (no streamed deltas).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<SessionEventOptions>,
+}
+
+/// Event delivery options of `session.create`, sent nested in `events`.
+///
+/// The Copilot CLI sends the chunks of the assistant's message as
+/// `assistant.message_delta` events (and the chunks of its reasoning as
+/// `assistant.reasoning_delta` events) only to a session created with
+/// `streaming: true`. Without it, each message arrives only once, whole, as
+/// `assistant.message` at the end of the turn (#366).
+///
+/// `streaming` is nested in `events` because the SDK bundled with Copilot CLI
+/// 1.0.122 sends it there. CLI 1.0.122 sent the deltas both for this form and
+/// for a top-level `streaming`, and none without the flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEventOptions {
+    /// Ask the CLI to send `assistant.message_delta` and
+    /// `assistant.reasoning_delta` events. The CLI default is `false`.
+    pub streaming: bool,
 }
 
 /// System message configuration matching the official Copilot SDK format.
@@ -476,6 +499,7 @@ mod tests {
                 overrides_built_in_tool: true,
             }]),
             available_tools: None,
+            events: None,
         };
 
         let json = serde_json::to_value(&params).unwrap();
@@ -499,6 +523,7 @@ mod tests {
             system_message: None,
             tools: None,
             available_tools: None,
+            events: None,
         };
 
         let json = serde_json::to_value(&params).unwrap();
@@ -516,6 +541,7 @@ mod tests {
             }),
             tools: None,
             available_tools: None,
+            events: None,
         };
 
         let json = serde_json::to_value(&params).unwrap();
@@ -636,6 +662,7 @@ mod tests {
             system_message: None,
             tools: None,
             available_tools: Some(vec![]),
+            events: None,
         };
 
         let json = serde_json::to_value(&params).unwrap();
@@ -654,6 +681,7 @@ mod tests {
             system_message: None,
             tools: None,
             available_tools: None,
+            events: None,
         };
 
         let json = serde_json::to_value(&params).unwrap();
@@ -661,6 +689,48 @@ mod tests {
             json.get("availableTools").is_none(),
             "None should omit the field entirely"
         );
+    }
+
+    #[test]
+    fn create_session_params_streaming_is_nested_in_events() {
+        // #366: Copilot CLI 1.0.122 sends `assistant.message_delta` events only
+        // when asked; the bundled SDK asks with `events.streaming`.
+        let params = CreateSessionParams {
+            model: Some("gpt-4".to_string()),
+            system_prompt: None,
+            system_message: None,
+            tools: None,
+            available_tools: Some(vec![]),
+            events: Some(SessionEventOptions { streaming: true }),
+        };
+
+        let json = serde_json::to_value(&params).unwrap();
+        assert_eq!(json["events"], serde_json::json!({ "streaming": true }));
+        assert!(
+            json.get("streaming").is_none(),
+            "streaming must not be sent at the top level"
+        );
+        // The other fields keep their top-level position.
+        assert_eq!(json["availableTools"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn create_session_params_events_none_omits_field() {
+        let params = CreateSessionParams {
+            model: Some("gpt-4".to_string()),
+            system_prompt: None,
+            system_message: None,
+            tools: None,
+            available_tools: None,
+            events: None,
+        };
+
+        let json = serde_json::to_value(&params).unwrap();
+        assert!(
+            json.get("events").is_none(),
+            "None should omit the field entirely"
+        );
+        assert!(json.get("streaming").is_none());
     }
 
     #[test]
