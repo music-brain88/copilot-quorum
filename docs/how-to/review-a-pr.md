@@ -129,6 +129,8 @@ quorum.config.set("models.moderator", "claude-opus-5.5")
 - Lua の `quorum.on("QuorumResult", fn)` でも観測できます
 - 内部的には `InteractionForm::Review` の spawn なので、将来 Remote Control API の `interaction.spawn {"form": "review", "query": "<diff>"}` からも同じ経路で呼び出せます（PR メタデータ・focus 込みのヘッドレス起動は `review` サブコマンドが提供）
 
+herdr の pane の中で `review` を実行しても、copilot-quorum は pane の状態（working / idle）を herdr に申告しません。`supervisor.reporter` の値に関係なく、`pane.report_agent` も終了時の `pane.release_agent` も送らないので、`review` を呼んだ agent の pane の状態はそのまま残ります（#354）。
+
 ---
 
 ## Related / 関連

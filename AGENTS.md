@@ -97,7 +97,7 @@ The agent system extends quorum to autonomous task execution with safety through
 - Multi-turn loop: `send_with_tools()` → ToolUse stop → execute → `send_tool_results()` → repeat
 - Low-risk ツールは `futures::join_all()` で並列実行、High-risk は順次 + Quorum Review
 
-**Supervisor Reporting (#309)**: quorum が自分の状態(working/blocked/idle)を herdr 等の艦隊管制へ自己申告する仕組み。`application/src/status_tracker.rs` の `StatusTracker` が複数 interaction を集約し `AppEvent::AgentStatusChanged` を publish、`infrastructure/src/supervisor/` の `HerdrReporterAdapter`(`EventPublisher` 購読者)が herdr のソケットへ橋渡しする。`supervisor.reporter` 設定キー(`auto`/`none`)で制御。
+**Supervisor Reporting (#309)**: quorum が自分の状態(working/blocked/idle)を herdr 等の艦隊管制へ自己申告する仕組み。`application/src/status_tracker.rs` の `StatusTracker` が複数 interaction を集約し `AppEvent::AgentStatusChanged` を publish、`infrastructure/src/supervisor/` の `HerdrReporterAdapter`(`EventPublisher` 購読者)が herdr のソケットへ橋渡しする。`supervisor.reporter` 設定キー(`auto`/`none`)で制御。ただし `review` サブコマンドは、設定値に関係なく申告しない(`cli/src/supervisor.rs` の `should_build_supervisor_reporter()` — #354)。
 
 詳細は [docs/reference/architecture.md](docs/reference/architecture.md) を参照。
 

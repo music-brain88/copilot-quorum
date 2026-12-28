@@ -8,6 +8,7 @@
 //!   Rust defaults → QuorumConfig → Lua engine → init.lua → CLI overrides → DI wiring
 
 mod review;
+mod supervisor;
 
 use anyhow::Result;
 use clap::Parser;
@@ -414,9 +415,15 @@ async fn main() -> Result<()> {
 
     // Supervisor status reporting (Issue #309): infra-agnostic at the
     // application/presentation layers, so the concrete adapter is built
-    // here (DI-assembly) and threaded down as a trait object. `none` skips
-    // construction entirely; `auto` still no-ops unless a herdr env is
-    // actually detected (`HerdrReporterAdapter::from_env`).
+    // here (DI-assembly) and threaded down as a trait object. Whether to
+    // build it at all is decided by `supervisor::should_build_supervisor_reporter`
+    // from the subcommand and `supervisor.reporter`: the `review` (and `rpc`)
+    // subcommand never reports, whatever `supervisor.reporter` says (#354) —
+    // it typically runs inside a pane another agent already owns, so no
+    // `pane.report_agent` and no closing `pane.release_agent` are sent.
+    // Without a subcommand, `none` skips construction entirely and `auto`
+    // still no-ops unless a herdr env is actually detected
+    // (`HerdrReporterAdapter::from_env`).
     //
     // `herdr_reporter` keeps the *concrete* type alongside the trait-object
     // `supervisor_reporter` so every exit path below can call
@@ -428,12 +435,12 @@ async fn main() -> Result<()> {
     // observed to go missing in practice (verified against a live herdr
     // instance, Issue #309 E2E). `shutdown()` is idempotent, so calling it
     // here in addition to whatever `Drop` eventually does is safe.
+    let reporter_mode = shared_config.lock().unwrap().supervisor_reporter();
     let herdr_reporter: Option<Arc<quorum_infrastructure::HerdrReporterAdapter>> =
-        match shared_config.lock().unwrap().supervisor_reporter() {
-            quorum_domain::SupervisorReporterMode::None => None,
-            quorum_domain::SupervisorReporterMode::Auto => {
-                quorum_infrastructure::HerdrReporterAdapter::from_env().map(Arc::new)
-            }
+        if supervisor::should_build_supervisor_reporter(cli.command.as_ref(), reporter_mode) {
+            quorum_infrastructure::HerdrReporterAdapter::from_env().map(Arc::new)
+        } else {
+            None
         };
     let supervisor_reporter: Option<Arc<dyn quorum_application::EventPublisher>> = herdr_reporter
         .clone()
@@ -529,14 +536,10 @@ async fn main() -> Result<()> {
             shared_config,
             conversation_logger,
             scripting_engine,
-            supervisor_reporter,
         )
         .await;
-        // `std::process::exit` below skips destructors — explicit shutdown
-        // so `pane.release_agent` isn't dropped along with them.
-        if let Some(reporter) = &herdr_reporter {
-            reporter.shutdown();
-        }
+        // No supervisor reporter on this path (#354): `herdr_reporter` is
+        // always `None` for `review`, so there is nothing to shut down.
         match exit_code {
             Ok(code) => std::process::exit(code),
             Err(e) => {
