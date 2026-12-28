@@ -164,6 +164,19 @@ impl TabManager {
         }
     }
 
+    /// Make the tab at `index` (0-based) the active one.
+    ///
+    /// Returns `false` and leaves the active tab unchanged when `index` is out
+    /// of range.
+    pub fn set_active_index(&mut self, index: usize) -> bool {
+        if index < self.tabs.len() {
+            self.active_index = index;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Get the active tab (immutable).
     pub fn active_tab(&self) -> &Tab {
         &self.tabs[self.active_index]
@@ -303,6 +316,27 @@ mod tests {
             mgr.active_pane().kind,
             PaneKind::Interaction(InteractionForm::Ask, None)
         );
+    }
+
+    #[test]
+    fn test_set_active_index_in_range_switches() {
+        let mut mgr = TabManager::new();
+        mgr.create_tab(PaneKind::Interaction(InteractionForm::Ask, None));
+        assert_eq!(mgr.active_index(), 1);
+
+        assert!(mgr.set_active_index(0));
+        assert_eq!(mgr.active_index(), 0);
+    }
+
+    #[test]
+    fn test_set_active_index_out_of_range_is_noop() {
+        let mut mgr = TabManager::new();
+        mgr.create_tab(PaneKind::Interaction(InteractionForm::Ask, None));
+        assert_eq!(mgr.active_index(), 1);
+
+        assert!(!mgr.set_active_index(2));
+        assert!(!mgr.set_active_index(usize::MAX));
+        assert_eq!(mgr.active_index(), 1);
     }
 
     #[test]

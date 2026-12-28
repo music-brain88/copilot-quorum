@@ -147,7 +147,7 @@ Error: --listen に指定したソケット /tmp/q/q.sock は、別のインス�
 | `input.send` | `{text}` | アクティブペインへプロンプト送信(`SubmitInput` と同一経路) |
 | `command.exec` | `{command}` | `:` コマンド実行(`solo`, `tabnew ask`, `q` 等)。`q` はタブが複数あれば `{quit: false, flash}` でタブを閉じ、最後の 1 枚で `{quit: true}`。全体終了は `qa` |
 | `interaction.spawn` | `{form, query}` | Agent/Ask/Discuss/Review タブを生成（`form: "review"` の `query` は diff テキストそのもの。PR メタデータ/focus 込みのヘッドレス実行は `copilot-quorum review` サブコマンド — #300） |
-| `interaction.activate` | `{interaction_id}` | 指定インタラクションのタブへフォーカス |
+| `interaction.activate` | `{interaction_id}` | 指定インタラクションに結び付いたタブを TUI のアクティブなタブにし(以後の `input.send` はそのタブに届く)、controller のアクティブなインタラクションもそろえる。タブに結び付いていない id は、controller がその id を知っていても `-32602` のエラーを返し、アクティブなタブは変わらない(#365) |
 | `hil.respond` | `{decision}` | 保留中の HiL モーダルに approve/reject を返す |
 | `screen.capture` | `{width?, height?, styles?}` | オフスクリーン描画した画面をテキスト行(+スタイルラン)で取得 |
 | `layout.get` | `{width?, height?}` | Surface ごとの Rect、preset、splits、route table、overlay 位置 |
