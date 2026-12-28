@@ -90,7 +90,7 @@ pub use quorum::{
     ConsensusOutcome, ConsensusRound, Objection, ObjectionLedger, ObjectionSeverity,
     ObjectionStatus, QUORUM_RESULT_API_VERSION, QUORUM_RESULT_EVENT_TYPE, QuorumResultPayload,
     QuorumRule, QuorumTarget, QuorumTopic, Vote, VoteResult, VoteVerdict,
-    parse_final_review_response, parse_review_response, parse_vote_score,
+    parse_final_review_response, parse_vote_score,
 };
 
 // Re-export plan parser

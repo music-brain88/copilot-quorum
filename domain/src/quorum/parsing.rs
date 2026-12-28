@@ -8,8 +8,7 @@
 //!
 //! | Function | Use Case | Keywords |
 //! |----------|----------|----------|
-//! | [`parse_review_response`] | Plan/action review | APPROVE / REJECT |
-//! | [`parse_review_verdict`] | Headless `review` vote | VERDICT: APPROVE / REJECT |
+//! | [`parse_review_verdict`] | Agent plan/action review, headless `review` vote | VERDICT: APPROVE / REJECT |
 //! | [`parse_final_review_response`] | Final outcome review | SUCCESS / FAILURE |
 //! | [`parse_vote_score`] | Ensemble plan voting | Numeric score 1-10 |
 //! | [`parse_debate_verdict`] | Debate moderator checkpoint | VERDICT: SETTLED / CONTINUE |
@@ -41,76 +40,15 @@ fn label_rest<'a>(line: &'a str, label: &str) -> Option<&'a str> {
     }
 }
 
-/// Parse a review response to extract approval status and feedback.
+/// The verdict a reviewer declared on its verdict line.
 ///
-/// Checks for explicit APPROVE/REJECT keywords in the response text.
-/// Conservative: defaults to rejection when ambiguous.
+/// [`ReviewVerdict::NoVerdict`] means the model answered but did not declare
+/// a verdict. What that means is the caller's rule:
 ///
-/// # Approval Keywords
-///
-/// `APPROVE`, `PROCEED`, `LGTM`, `LOOKS SAFE`, `ACCEPTABLE`
-/// (excluding negated forms like "NOT APPROVE", "CANNOT APPROVE")
-///
-/// # Rejection Keywords
-///
-/// `REJECT`, `REVISE THIS`, `NEEDS REVISION`, `SHOULD REVISE`,
-/// `UNSAFE`, `DANGEROUS`, `DO NOT APPROVE`, `SHOULD NOT APPROVE`,
-/// `NOT APPROVE`, `CANNOT APPROVE`
-///
-/// Note: `"REVISED"` (past tense / adjective) is NOT treated as rejection.
-/// This prevents false positives like `"The revised plan looks good. APPROVE."`
-///
-/// # Returns
-///
-/// `(approved, full_response_as_feedback)`
-pub fn parse_review_response(response: &str) -> (bool, String) {
-    let response_upper = response.to_uppercase();
-
-    // --- Approval detection ---
-    let approved = (response_upper.contains("APPROVE")
-        || response_upper.contains("PROCEED")
-        || response_upper.contains("LGTM")
-        || response_upper.contains("LOOKS SAFE")
-        || response_upper.contains("ACCEPTABLE"))
-        && !response_upper.contains("NOT APPROVE")
-        && !response_upper.contains("DON'T APPROVE")
-        && !response_upper.contains("CANNOT APPROVE")
-        && !response_upper.contains("DO NOT APPROVE")
-        && !response_upper.contains("SHOULD NOT APPROVE");
-
-    // --- Rejection detection ---
-    // "REVISE" requires action-oriented context to avoid false positives
-    // with "REVISED" (adjective/past tense, e.g. "the revised plan looks good")
-    let has_actionable_revise = response_upper.contains("REVISE THIS")
-        || response_upper.contains("NEEDS REVISION")
-        || response_upper.contains("SHOULD REVISE")
-        || response_upper.contains("MUST REVISE")
-        || response_upper.contains("PLEASE REVISE");
-
-    let rejected = response_upper.contains("REJECT")
-        || has_actionable_revise
-        || response_upper.contains("NOT APPROVE")
-        || response_upper.contains("CANNOT APPROVE")
-        || response_upper.contains("DO NOT APPROVE")
-        || response_upper.contains("SHOULD NOT APPROVE")
-        || response_upper.contains("UNSAFE")
-        || response_upper.contains("DANGEROUS");
-
-    // If explicitly rejected, return false
-    // If explicitly approved and not rejected, return true
-    // Otherwise, default to false (conservative)
-    let is_approved = approved && !rejected;
-
-    (is_approved, response.to_string())
-}
-
-/// The verdict a headless `review` reviewer declared on its verdict line.
-///
-/// Unlike [`parse_review_response`] (agent plan/action review, which treats
-/// anything unreadable as a rejection), a headless review must not turn an
-/// unreadable response into a vote: [`ReviewVerdict::NoVerdict`] means the
-/// model answered but did not declare a verdict, and the caller records it
-/// as a vote that is not cast (#340).
+/// - The headless `review` must not turn an unreadable response into a vote,
+///   so it records `NoVerdict` as a vote that is not cast (#340).
+/// - The agent's plan and action reviews guard high-risk tools, so they count
+///   `NoVerdict` as a rejection (#358).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewVerdict {
     /// The response declared `VERDICT: APPROVE`
@@ -170,21 +108,42 @@ fn verdict_line(line: &str) -> Option<ReviewVerdict> {
     }
 }
 
-/// Parse a headless `review` response by its verdict line (#340).
+/// Parse a review response by its verdict line.
 ///
-/// The review prompt ([`ReviewPromptTemplate`](crate::prompt::ReviewPromptTemplate))
-/// asks every reviewer to end with exactly one `VERDICT: APPROVE` or
+/// Used by the headless `review` (#340) and by the agent's plan and action
+/// reviews (#358). Their prompts
+/// ([`ReviewPromptTemplate`](crate::prompt::ReviewPromptTemplate),
+/// [`AgentPromptTemplate::plan_review`](crate::prompt::AgentPromptTemplate::plan_review),
+/// [`AgentPromptTemplate::action_review`](crate::prompt::AgentPromptTemplate::action_review))
+/// ask every reviewer to end with exactly one `VERDICT: APPROVE` or
 /// `VERDICT: REJECT` line. Only such lines decide the vote — keywords in the
-/// body (`unsafe`, `reject`, `approve`) are ignored, so a Rust review that
-/// mentions `unsafe` and declares `VERDICT: APPROVE` is an approval.
+/// body (`unsafe`, `reject`, `approve`, `revise`) are ignored, so a Rust
+/// review that mentions `unsafe` and declares `VERDICT: APPROVE` is an
+/// approval, and a plan review that says "I would APPROVE once the tests are
+/// added" without a verdict line is not.
+///
+/// The prompts ask for the verdict line as the very last line, so only the
+/// last non-empty line of the response can decide the vote (#361). A verdict
+/// line in the middle of the response — an example, or a verdict followed by
+/// more text — is never the vote. Lines inside a fenced code block are never
+/// verdict lines either, so an example quoted from the prompt
+/// (` ``` ` … `VERDICT: APPROVE` … ` ``` `) does not count. A fence opens on
+/// a line starting with three or more backticks or tildes and closes on a
+/// line of only the same marker, at least as long; a fence that is never
+/// closed runs to the end of the response. The fence tracking is
+/// deliberately simple: when it misjudges a fence, the last line's verdict is
+/// lost (no verdict), never gained. A one-line code span
+/// (`` `VERDICT: APPROVE` ``) outside a fence is still read.
 ///
 /// # Returns
 ///
-/// - [`ReviewVerdict::Approve`] / [`ReviewVerdict::Reject`] when every
-///   verdict line in the response declares the same verdict
-/// - [`ReviewVerdict::NoVerdict`] when the response has no verdict line
-///   (e.g. a preamble followed by tool calls written out as text), or has
-///   verdict lines that disagree
+/// - [`ReviewVerdict::Approve`] / [`ReviewVerdict::Reject`] when the last
+///   non-empty line is a verdict line outside any fence, and no verdict line
+///   outside a fence disagrees with it
+/// - [`ReviewVerdict::NoVerdict`] otherwise: no verdict line on the last
+///   non-empty line (e.g. a preamble followed by tool calls written out as
+///   text, or a verdict followed by more text), the last line inside a
+///   fence, or verdict lines that disagree
 ///
 /// # Examples
 ///
@@ -202,14 +161,76 @@ fn verdict_line(line: &str) -> Option<ReviewVerdict> {
 /// ```
 pub fn parse_review_verdict(response: &str) -> ReviewVerdict {
     let mut declared: Option<ReviewVerdict> = None;
-    for verdict in response.lines().filter_map(verdict_line) {
+    let mut open_fence: Option<CodeFence> = None;
+    // The verdict of the last non-empty line, when that line is a verdict
+    // line outside any fence (#361). Every later non-empty line clears it.
+    let mut last_line_verdict: Option<ReviewVerdict> = None;
+    for line in response.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        last_line_verdict = None;
+        if let Some(fence) = open_fence {
+            if fence.is_closed_by(line) {
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = CodeFence::opened_by(line) {
+            open_fence = Some(fence);
+            continue;
+        }
+        let Some(verdict) = verdict_line(line) else {
+            continue;
+        };
         match declared {
             None => declared = Some(verdict),
             Some(previous) if previous == verdict => {}
             Some(_) => return ReviewVerdict::NoVerdict,
         }
+        last_line_verdict = Some(verdict);
     }
-    declared.unwrap_or(ReviewVerdict::NoVerdict)
+    last_line_verdict.unwrap_or(ReviewVerdict::NoVerdict)
+}
+
+/// An open Markdown fenced code block: its marker (`` ` `` or `~`) and the
+/// length of the marker run that opened it.
+///
+/// [`parse_review_verdict`] skips every line inside one, so a verdict line
+/// quoted as an example is not read as a vote.
+#[derive(Debug, Clone, Copy)]
+struct CodeFence {
+    marker: char,
+    len: usize,
+}
+
+impl CodeFence {
+    /// The fence `line` opens, if it starts (after leading whitespace) with
+    /// three or more backticks or tildes.
+    ///
+    /// As in CommonMark, a backtick run followed by another backtick on the
+    /// same line (```` ```VERDICT: APPROVE``` ````) is a code span, not a
+    /// fence.
+    fn opened_by(line: &str) -> Option<Self> {
+        let trimmed = line.trim_start();
+        let marker = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+        let len = trimmed.chars().take_while(|&c| c == marker).count();
+        if len < 3 {
+            return None;
+        }
+        // `marker` is ASCII, so `len` characters are `len` bytes.
+        if marker == '`' && trimmed[len..].contains('`') {
+            return None;
+        }
+        Some(Self { marker, len })
+    }
+
+    /// Whether `line` closes this fence: nothing but the same marker, at
+    /// least as many as opened it, around optional whitespace.
+    fn is_closed_by(&self, line: &str) -> bool {
+        let trimmed = line.trim();
+        trimmed.len() >= self.len && trimmed.chars().all(|c| c == self.marker)
+    }
 }
 
 /// Parse a final review response looking for SUCCESS/FAILURE indicators.
@@ -738,112 +759,6 @@ Here is my evaluation:
         assert_eq!(parse_vote_score(""), 5.0);
     }
 
-    // ==================== parse_review_response Tests ====================
-
-    #[test]
-    fn test_approve_response() {
-        let (approved, _) = parse_review_response("I APPROVE this plan. It looks good.");
-        assert!(approved);
-    }
-
-    #[test]
-    fn test_reject_response() {
-        let (approved, _) = parse_review_response("I REJECT this plan. It needs changes.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_cannot_approve() {
-        let (approved, _) = parse_review_response("I CANNOT APPROVE this plan.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_revise_response() {
-        let (approved, _) = parse_review_response("Please REVISE this approach.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_ambiguous_defaults_to_reject() {
-        let (approved, _) = parse_review_response("This plan has some issues.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_proceed_response() {
-        let (approved, _) = parse_review_response("PROCEED with this plan. It looks fine.");
-        assert!(approved);
-    }
-
-    #[test]
-    fn test_lgtm_response() {
-        let (approved, _) = parse_review_response("LGTM, this command is safe to execute.");
-        assert!(approved);
-    }
-
-    #[test]
-    fn test_looks_safe_response() {
-        let (approved, _) = parse_review_response("This LOOKS SAFE to me. Go ahead.");
-        assert!(approved);
-    }
-
-    #[test]
-    fn test_acceptable_response() {
-        let (approved, _) = parse_review_response("This is ACCEPTABLE. No concerns.");
-        assert!(approved);
-    }
-
-    #[test]
-    fn test_revised_adjective_not_rejection() {
-        // "REVISED" as adjective — should NOT be treated as rejection
-        let (approved, _) =
-            parse_review_response("The revised plan looks good. I APPROVE this approach.");
-        assert!(approved);
-    }
-
-    #[test]
-    fn test_revise_this_is_rejection() {
-        let (approved, _) = parse_review_response("Please REVISE THIS approach. It has issues.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_needs_revision_is_rejection() {
-        let (approved, _) = parse_review_response("This plan NEEDS REVISION before proceeding.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_should_revise_is_rejection() {
-        let (approved, _) = parse_review_response("You SHOULD REVISE the error handling.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_dangerous_is_rejection() {
-        let (approved, _) = parse_review_response("This command is DANGEROUS. Do not run it.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_unsafe_is_rejection() {
-        let (approved, _) = parse_review_response("The operation is UNSAFE for production.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_do_not_approve() {
-        let (approved, _) = parse_review_response("I DO NOT APPROVE this action.");
-        assert!(!approved);
-    }
-
-    #[test]
-    fn test_should_not_approve() {
-        let (approved, _) = parse_review_response("We SHOULD NOT APPROVE this plan.");
-        assert!(!approved);
-    }
-
     // ==================== parse_review_verdict Tests (#340) ====================
 
     #[test]
@@ -1025,6 +940,140 @@ Here is my evaluation:
             parse_review_verdict("確認するね。"),
             ReviewVerdict::NoVerdict
         );
+    }
+
+    // ==================== parse_review_verdict: fenced code blocks (#361) ====================
+
+    #[test]
+    fn test_review_verdict_fenced_approve_without_outside_line_is_no_verdict() {
+        // A quoted prompt example is not a vote; the closing sentence asks
+        // for a change but declares no verdict.
+        let response = "The prompt asks for a line like this:\n\n\
+                        ```\nVERDICT: APPROVE\n```\n\n\
+                        This action is unsafe; please change it before running.";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+    }
+
+    #[test]
+    fn test_review_verdict_fenced_approve_with_outside_reject_is_reject() {
+        let response = "Example of the format:\n\n```text\nVERDICT: APPROVE\n```\n\n\
+                        Step 2 deletes the backup.\n\nVERDICT: REJECT";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Reject);
+    }
+
+    #[test]
+    fn test_review_verdict_outside_approve_with_fenced_reject_example_is_approve() {
+        let response = "If it were unsafe I would write:\n\n```\nVERDICT: REJECT\n```\n\n\
+                        It is safe.\n\nVERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Approve);
+    }
+
+    #[test]
+    fn test_review_verdict_unclosed_fence_hides_its_lines() {
+        let response = "Here is the format:\n\n```\nVERDICT: APPROVE\n";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+        // A line after the unclosed fence is inside it too.
+        let response = "```markdown\nVERDICT: APPROVE\n\nVERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+    }
+
+    #[test]
+    fn test_review_verdict_tilde_fence_hides_its_lines() {
+        let response = "~~~\nVERDICT: APPROVE\n~~~\n\nNeeds a test first.";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+        let response = "~~~\nVERDICT: REJECT\n~~~\n\nVERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Approve);
+    }
+
+    #[test]
+    fn test_review_verdict_fence_closes_only_on_same_marker_run() {
+        // A `~~~` line does not close a backtick fence, and a shorter or
+        // labelled backtick line does not close a longer one.
+        for response in [
+            "```\n~~~\nVERDICT: APPROVE\n",
+            "````\n```\nVERDICT: APPROVE\n",
+            "```\n```rust\nVERDICT: APPROVE\n",
+        ] {
+            assert_eq!(
+                parse_review_verdict(response),
+                ReviewVerdict::NoVerdict,
+                "{response:?}"
+            );
+        }
+        // A longer closing run closes the fence.
+        let response = "```\nVERDICT: REJECT\n`````\n\nVERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Approve);
+    }
+
+    #[test]
+    fn test_review_verdict_one_line_code_span_is_still_read() {
+        assert_eq!(
+            parse_review_verdict("Looks fine.\n\n`VERDICT: APPROVE`"),
+            ReviewVerdict::Approve
+        );
+        // Three backticks on both sides of the line make a code span, not a
+        // fence (as in CommonMark).
+        assert_eq!(
+            parse_review_verdict("Looks fine.\n\n```VERDICT: REJECT```"),
+            ReviewVerdict::Reject
+        );
+    }
+
+    // ==================== parse_review_verdict: last line only (#361) ====================
+
+    /// The two responses from the second #361 review: a fence the simple
+    /// tracker misjudges lets a quoted `VERDICT: APPROVE` count and hides the
+    /// real `VERDICT: REJECT`.
+    const FENCE_TRACKER_MISJUDGED: [&str; 2] = [
+        // A fence opened after a list marker is not recognized; its closer
+        // then opens a fence that hides the outside rejection.
+        "Format:\n\n- ```\n  VERDICT: APPROVE\n  ```\n\nVERDICT: REJECT",
+        // A four-space-indented marker inside a fence is read as its closer.
+        "```\n    ```\nVERDICT: APPROVE\n```\n\nVERDICT: REJECT",
+    ];
+
+    #[test]
+    fn test_review_verdict_misjudged_fences_are_not_approvals() {
+        for response in FENCE_TRACKER_MISJUDGED {
+            assert_eq!(
+                parse_review_verdict(response),
+                ReviewVerdict::NoVerdict,
+                "{response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_review_verdict_last_non_empty_line_decides() {
+        assert_eq!(
+            parse_review_verdict("Looks fine.\n\nVERDICT: APPROVE\n\n  \n"),
+            ReviewVerdict::Approve
+        );
+        assert_eq!(
+            parse_review_verdict("Step 2 is risky.\n\nVERDICT: REJECT\n"),
+            ReviewVerdict::Reject
+        );
+    }
+
+    #[test]
+    fn test_review_verdict_followed_by_text_is_no_verdict() {
+        let response = "Looks fine.\n\nVERDICT: APPROVE\n\nLet me know if you need more.";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+    }
+
+    #[test]
+    fn test_review_verdict_mid_response_example_disagreeing_with_last_line_is_no_verdict() {
+        let response = "The format is:\nVERDICT: APPROVE\n\nThe path is wrong.\n\nVERDICT: REJECT";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+    }
+
+    #[test]
+    fn test_review_verdict_last_line_inside_unclosed_fence_is_no_verdict() {
+        let response = "Safe to run.\n\n```\nVERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+        // A closing fence as the last line is not a verdict line either.
+        let response = "Format:\n\n```\nVERDICT: APPROVE\n```";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
     }
 
     // ==================== parse_final_review_response Tests ====================

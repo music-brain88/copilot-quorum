@@ -67,8 +67,7 @@ pub mod vote;
 pub use consensus::{ConsensusOutcome, ConsensusRound};
 pub use objection::{Objection, ObjectionLedger, ObjectionSeverity, ObjectionStatus};
 pub use parsing::{
-    ReviewVerdict, parse_final_review_response, parse_review_response, parse_review_verdict,
-    parse_vote_score,
+    ReviewVerdict, parse_final_review_response, parse_review_verdict, parse_vote_score,
 };
 pub use result_event::{
     QUORUM_RESULT_API_VERSION, QUORUM_RESULT_EVENT_TYPE, QuorumResultPayload, QuorumTarget,

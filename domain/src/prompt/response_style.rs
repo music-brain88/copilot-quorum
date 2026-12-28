@@ -79,8 +79,7 @@ mod tests {
     use crate::quorum::ObjectionSeverity;
     use crate::quorum::parsing::{
         ReviewVerdict, parse_debate_verdict, parse_divergence_check, parse_final_review_response,
-        parse_moderator_rulings, parse_opponent_rebuttals, parse_review_response,
-        parse_review_verdict, parse_vote_score,
+        parse_moderator_rulings, parse_opponent_rebuttals, parse_review_verdict, parse_vote_score,
     };
 
     const STYLE: &str = "日本語で、くだけた口調で答える。敬語は使わない";
@@ -211,13 +210,13 @@ mod tests {
     }
 
     #[test]
-    fn japanese_plan_review_with_keyword_is_read() {
-        let approve =
-            "計画は筋がいいし、手順の順番も妥当だね。\n\n- Overall recommendation: APPROVE";
-        assert!(parse_review_response(approve).0);
+    fn japanese_plan_review_with_verdict_line_is_read() {
+        // The agent's plan and action reviews read the verdict line (#358).
+        let approve = "計画は筋がいいし、手順の順番も妥当だね。\n\nVERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(approve), ReviewVerdict::Approve);
 
-        let reject = "書き込みの前に確認が無いのが気になる。\n\n- Recommendation: REJECT";
-        assert!(!parse_review_response(reject).0);
+        let reject = "書き込みの前に確認が無いのが気になる。\n\nVERDICT: REJECT";
+        assert_eq!(parse_review_verdict(reject), ReviewVerdict::Reject);
     }
 
     #[test]
