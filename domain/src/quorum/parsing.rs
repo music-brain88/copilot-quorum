@@ -130,20 +130,50 @@ fn verdict_line(line: &str) -> Option<ReviewVerdict> {
 /// (` ``` ` … `VERDICT: APPROVE` … ` ``` `) does not count. A fence opens on
 /// a line starting with three or more backticks or tildes and closes on a
 /// line of only the same marker, at least as long; a fence that is never
-/// closed runs to the end of the response. The fence tracking is
-/// deliberately simple: when it misjudges a fence, the last line's verdict is
-/// lost (no verdict), never gained. A one-line code span
+/// closed runs to the end of the response. A one-line code span
 /// (`` `VERDICT: APPROVE` ``) outside a fence is still read.
+///
+/// The fence tracking is deliberately simple: it does not follow list items,
+/// block quotes or HTML blocks, and it reads a marker line indented four or
+/// more spaces as a fence line. When it misjudges a fence, the last line's
+/// verdict can be lost (no verdict). It can also be gained: a fence the
+/// tracking does not see, or closes too early, can hold a last line that
+/// CommonMark puts inside a code block (#362). So a `VERDICT: APPROVE` on
+/// the last line counts only when the response's fences pass a stricter
+/// check (`fences_read_reliably`). The check reads the response as no
+/// verdict when it holds a line with three or more backticks or tildes whose
+/// CommonMark reading depends on that nesting or indentation, or when the
+/// response ends inside a fence. Such lines are a marker after a list marker
+/// or `>` (`` - ``` ``), a marker indented four or more spaces or after a
+/// tab outside a fence, a marker in the middle of a text line, a closing
+/// line indented one to three spaces more than its opening line, and a
+/// non-blank line inside a fence indented less than its opening line. A
+/// fence that opens with zero to three spaces of indentation and closes
+/// with a line of the same indentation passes, and so does a shorter marker
+/// line inside a fence (a fence of four backticks quoting a line of three).
+/// `VERDICT: REJECT` is read without this check.
+///
+/// One misreading remains. A marker line inside an HTML block — a comment
+/// (`<!--` … ` ``` ` … `-->`) or a block started by a tag such as `<div>` —
+/// opens no fence in CommonMark, but both the tracking and the check read it
+/// as an opening line. They then read the next marker line, which opens a
+/// fence in CommonMark, as its closing line, so a `VERDICT: APPROVE` inside
+/// that fence is still an approval.
 ///
 /// # Returns
 ///
-/// - [`ReviewVerdict::Approve`] / [`ReviewVerdict::Reject`] when the last
-///   non-empty line is a verdict line outside any fence, and no verdict line
-///   outside a fence disagrees with it
+/// - [`ReviewVerdict::Approve`] when the last non-empty line is a
+///   `VERDICT: APPROVE` line outside any fence, no verdict line outside a
+///   fence disagrees with it, and the response's fences pass the stricter
+///   check above
+/// - [`ReviewVerdict::Reject`] when the last non-empty line is a
+///   `VERDICT: REJECT` line outside any fence, and no verdict line outside a
+///   fence disagrees with it
 /// - [`ReviewVerdict::NoVerdict`] otherwise: no verdict line on the last
 ///   non-empty line (e.g. a preamble followed by tool calls written out as
 ///   text, or a verdict followed by more text), the last line inside a
-///   fence, or verdict lines that disagree
+///   fence, verdict lines that disagree, or a `VERDICT: APPROVE` in a
+///   response whose fences fail the stricter check
 ///
 /// # Examples
 ///
@@ -190,14 +220,29 @@ pub fn parse_review_verdict(response: &str) -> ReviewVerdict {
         }
         last_line_verdict = Some(verdict);
     }
-    last_line_verdict.unwrap_or(ReviewVerdict::NoVerdict)
+    match last_line_verdict {
+        // The fence tracking above can misjudge a fence into exposing a
+        // quoted approval, so an approval also needs fences the stricter
+        // check can read (#362). A rejection is read as before.
+        Some(ReviewVerdict::Approve) => {
+            if fences_read_reliably(response) {
+                ReviewVerdict::Approve
+            } else {
+                ReviewVerdict::NoVerdict
+            }
+        }
+        Some(ReviewVerdict::Reject) => ReviewVerdict::Reject,
+        Some(ReviewVerdict::NoVerdict) | None => ReviewVerdict::NoVerdict,
+    }
 }
 
 /// An open Markdown fenced code block: its marker (`` ` `` or `~`) and the
 /// length of the marker run that opened it.
 ///
 /// [`parse_review_verdict`] skips every line inside one, so a verdict line
-/// quoted as an example is not read as a vote.
+/// quoted as an example is not read as a vote. The tracking does not follow
+/// list items, block quotes or HTML blocks; an approval also needs
+/// [`fences_read_reliably`], which guards against its misreadings (#362).
 #[derive(Debug, Clone, Copy)]
 struct CodeFence {
     marker: char,
@@ -230,6 +275,189 @@ impl CodeFence {
     fn is_closed_by(&self, line: &str) -> bool {
         let trimmed = line.trim();
         trimmed.len() >= self.len && trimmed.chars().all(|c| c == self.marker)
+    }
+}
+
+/// Whether the fences of `response` can be trusted for an approval (#362).
+///
+/// [`CodeFence`] does not follow list items, block quotes or HTML blocks, so
+/// it can misjudge where a fence ends and expose a `VERDICT: APPROVE` that
+/// CommonMark puts inside a code block. This check tracks the fences again,
+/// accepting only marker lines whose CommonMark reading does not depend on
+/// that nesting or on indentation. It returns `false` when a line holding a
+/// [`MarkerRun`] is not one of those, or when the response ends inside a
+/// fence; [`parse_review_verdict`] then reads the last line's
+/// `VERDICT: APPROVE` as no verdict.
+///
+/// "Indentation" counts the spaces at the start of a line, and a "blank"
+/// line holds nothing but spaces and tabs. Outside a fence, a line holding a
+/// marker run is read as ([`read_line_outside_fence`]):
+///
+/// - a one-line code span when the first run is backticks followed by
+///   another backtick on the same line (```` ```x``` ````). CommonMark reads
+///   it as a code span in any nesting, as [`CodeFence::opened_by`] does.
+/// - an opening line when the first run starts right after zero to three
+///   spaces of indentation.
+/// - unreliable otherwise: a run after a list marker or `>`
+///   (`` - ``` ``, `` > ``` ``), after a tab, after four or more spaces, or
+///   in the middle of text.
+///
+/// Inside a fence, a line is read by [`ReliableFence::read_line`].
+///
+/// One misreading remains: a marker line inside an HTML block (a comment, or
+/// a block started by a tag such as `<div>`) opens no fence in CommonMark,
+/// but this check reads it as an opening line.
+fn fences_read_reliably(response: &str) -> bool {
+    let mut open: Option<ReliableFence> = None;
+    for line in response.lines() {
+        open = match open {
+            None => match read_line_outside_fence(line) {
+                LineOutsideFence::Text => None,
+                LineOutsideFence::Opens(fence) => Some(fence),
+                LineOutsideFence::Unreliable => return false,
+            },
+            Some(fence) => match fence.read_line(line) {
+                LineInsideFence::Content => Some(fence),
+                LineInsideFence::Closes => None,
+                LineInsideFence::Unreliable => return false,
+            },
+        };
+    }
+    open.is_none()
+}
+
+/// The first run of three or more backticks or tildes on a line: where it
+/// starts, its marker and its length. Checked by [`fences_read_reliably`].
+#[derive(Debug, Clone, Copy)]
+struct MarkerRun {
+    /// Byte offset of the run's first marker
+    start: usize,
+    /// `` b'`' `` or `b'~'`
+    marker: u8,
+    len: usize,
+}
+
+impl MarkerRun {
+    /// The first marker run in `line`, if it has one.
+    fn first_in(line: &str) -> Option<Self> {
+        // The markers are ASCII, and no byte of a multi-byte UTF-8 character
+        // is ASCII, so scanning bytes finds only real markers.
+        let bytes = line.as_bytes();
+        let mut start = 0;
+        while start < bytes.len() {
+            let marker = bytes[start];
+            if marker != b'`' && marker != b'~' {
+                start += 1;
+                continue;
+            }
+            let len = bytes[start..].iter().take_while(|&&b| b == marker).count();
+            if len >= 3 {
+                return Some(Self { start, marker, len });
+            }
+            start += len;
+        }
+        None
+    }
+}
+
+/// How [`fences_read_reliably`] reads a line outside any fence.
+#[derive(Debug, Clone, Copy)]
+enum LineOutsideFence {
+    /// No marker run, or a one-line code span
+    Text,
+    /// An opening line with zero to three spaces of indentation
+    Opens(ReliableFence),
+    /// A marker run whose reading depends on list, quote or indentation
+    Unreliable,
+}
+
+/// Read `line`, outside any fence, as described in [`fences_read_reliably`].
+fn read_line_outside_fence(line: &str) -> LineOutsideFence {
+    let Some(run) = MarkerRun::first_in(line) else {
+        return LineOutsideFence::Text;
+    };
+    // The run is ASCII, so the byte offsets around it are char boundaries.
+    if run.marker == b'`' && line[run.start + run.len..].contains('`') {
+        return LineOutsideFence::Text;
+    }
+    let indent = &line[..run.start];
+    if indent.len() <= 3 && indent.bytes().all(|b| b == b' ') {
+        LineOutsideFence::Opens(ReliableFence {
+            indent: indent.len(),
+            marker: run.marker,
+            len: run.len,
+        })
+    } else {
+        LineOutsideFence::Unreliable
+    }
+}
+
+/// How [`fences_read_reliably`] reads a line inside an open fence.
+#[derive(Debug, Clone, Copy)]
+enum LineInsideFence {
+    /// A line of the fence's content
+    Content,
+    /// The fence's closing line, with the same indentation as its opening line
+    Closes,
+    /// A line whose reading depends on list or indentation context
+    Unreliable,
+}
+
+/// A fence [`fences_read_reliably`] opened: the indentation of its opening
+/// line, its marker and the length of its marker run.
+#[derive(Debug, Clone, Copy)]
+struct ReliableFence {
+    indent: usize,
+    /// `` b'`' `` or `b'~'`
+    marker: u8,
+    len: usize,
+}
+
+impl ReliableFence {
+    /// Read `line` inside this fence.
+    ///
+    /// A *closing-shaped* line holds, after leading spaces and tabs, this
+    /// fence's marker at least as many times as opened it, followed by
+    /// nothing but spaces and tabs. With `n` the indentation of the opening
+    /// line, a closing-shaped line:
+    ///
+    /// - closes the fence when indented exactly `n` spaces, with no tab;
+    /// - is unreliable when indented `n + 1` to `n + 3` spaces or after a tab:
+    ///   whether CommonMark closes the fence there depends on whether the
+    ///   fence sits in a list item;
+    /// - is content when indented `n + 4` or more spaces;
+    /// - is unreliable when indented fewer than `n` spaces, like any other
+    ///   non-blank line.
+    ///
+    /// Any other non-blank line indented fewer than `n` spaces is unreliable:
+    /// in a list item it ends the item and its fence. A line indented with a
+    /// tab counts as indented four or more spaces. Every other line — a blank
+    /// line, a shorter marker run, the other marker, a run in the middle of
+    /// code — is content.
+    fn read_line(&self, line: &str) -> LineInsideFence {
+        let spaces = line.bytes().take_while(|&b| b == b' ').count();
+        let rest = line.trim_start_matches([' ', '\t']);
+        // The leading whitespace holds a tab when it is longer than the spaces.
+        let after_tab = line.len() - rest.len() > spaces;
+        let run = rest.bytes().take_while(|&b| b == self.marker).count();
+        // The run is ASCII, so `run` is a char boundary of `rest`.
+        let closing_shaped =
+            run >= self.len && rest[run..].bytes().all(|b| b == b' ' || b == b'\t');
+        if closing_shaped {
+            if after_tab {
+                return LineInsideFence::Unreliable;
+            }
+            return match spaces.checked_sub(self.indent) {
+                Some(0) => LineInsideFence::Closes,
+                Some(1..=3) | None => LineInsideFence::Unreliable,
+                Some(_) => LineInsideFence::Content,
+            };
+        }
+        if rest.is_empty() || after_tab || spaces >= self.indent {
+            LineInsideFence::Content
+        } else {
+            LineInsideFence::Unreliable
+        }
     }
 }
 
@@ -1074,6 +1302,250 @@ Here is my evaluation:
         // A closing fence as the last line is not a verdict line either.
         let response = "Format:\n\n```\nVERDICT: APPROVE\n```";
         assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+    }
+
+    // ==================== parse_review_verdict: approvals need reliable fences (#362) ====================
+
+    /// Responses whose last line CommonMark (cmark 0.31.2) puts inside a code
+    /// block. The simple fence tracking misses a fence in each: it reads the
+    /// last line of the first, second and fourth as outside any fence, and
+    /// the third's as inside only because it misses the quoted fence and
+    /// opens one on the third line.
+    const APPROVALS_IN_MISJUDGED_FENCES: [&str; 4] = [
+        // A marker indented four spaces does not close the fence.
+        "```\n    ```\nVERDICT: APPROVE",
+        // A fence opened after a list marker is never closed.
+        "Format:\n\n- ```\n  VERDICT: APPROVE",
+        // The quote ends its fence; the unquoted marker opens a new one.
+        "> ```\n> sample\n```\nVERDICT: APPROVE",
+        // The unindented line ends the list item and its fence; the next
+        // marker opens a new one.
+        "- item\n  ```\n  code\ntext\n  ```\nVERDICT: APPROVE",
+    ];
+
+    #[test]
+    fn test_review_verdict_approval_in_misjudged_fence_is_no_verdict() {
+        for response in APPROVALS_IN_MISJUDGED_FENCES {
+            assert_eq!(
+                parse_review_verdict(response),
+                ReviewVerdict::NoVerdict,
+                "{response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_review_verdict_approval_with_reliable_fences_is_approve() {
+        for response in [
+            // A top-level fence closed by a line of the same shape.
+            "Checked the call site:\n\n```rust\nlet n = parse(s)?;\n```\n\nVERDICT: APPROVE",
+            // A fence under a list item, indented two spaces, with its
+            // content and closing line at the same indentation.
+            "- The new helper:\n\n  ```rust\n  fn helper() {}\n  ```\n\nVERDICT: APPROVE",
+            // No marker line at all.
+            "Looks fine; the tests cover the boundary.\n\nVERDICT: APPROVE",
+            // A four-backtick fence quoting three-backtick lines.
+            "The prompt shows:\n\n````markdown\n```\nVERDICT: REJECT\n```\n````\n\nVERDICT: APPROVE",
+            // Code lines with a marker run in the middle.
+            "```rust\nlet fence = \"```\";\nlet tilde = s.contains(\"~~~\");\n```\n\nVERDICT: APPROVE",
+        ] {
+            assert_eq!(
+                parse_review_verdict(response),
+                ReviewVerdict::Approve,
+                "{response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_review_verdict_approval_with_unreliable_marker_line_is_no_verdict() {
+        // CommonMark puts each last line outside any code block, and the
+        // simple tracking reads each as an approval, but the stricter check
+        // cannot tell these marker lines from misjudged ones.
+        for response in [
+            // A marker run in the middle of a text line.
+            "Use ``` to open a fence.\n\nVERDICT: APPROVE",
+            // Fences opened on list marker lines.
+            "- ```sh\n  cargo test\n  ```\n- ```sh\n  cargo fmt\n  ```\n\nVERDICT: APPROVE",
+            // A fence in a block quote.
+            "> ```\n> let x = 1;\n> ```\n\nVERDICT: APPROVE",
+            // A fence indented four spaces (under a nested list item).
+            "- a\n  - b\n\n    ```\n    code\n    ```\n\nVERDICT: APPROVE",
+        ] {
+            assert_eq!(
+                parse_review_verdict(response),
+                ReviewVerdict::NoVerdict,
+                "{response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_review_verdict_rejection_skips_fence_reliability_check() {
+        // Each response holds a marker line the stricter check cannot read;
+        // its rejection is read as before (#362).
+        for response in [
+            "Use ``` to open a fence.\n\nVERDICT: REJECT",
+            "    ```\ncode\n    ```\n\nVERDICT: REJECT",
+            "> ```\n> sample\n\nVERDICT: REJECT",
+            "- item\n  ```\n  code\ntext\n  ```\nVERDICT: REJECT",
+        ] {
+            assert_eq!(
+                parse_review_verdict(response),
+                ReviewVerdict::Reject,
+                "{response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_review_verdict_fence_in_html_block_is_a_known_misreading() {
+        // CommonMark opens no fence inside the HTML block (a comment, or a
+        // `</div>` block that runs to the blank line), so the fourth line
+        // opens one that holds the last line. Both fence trackings read the
+        // second line as the opening line and the fourth as its closing
+        // line, so these approvals are still read (documented on
+        // `parse_review_verdict`).
+        for response in [
+            "<!--\n```\n-->\n```\nVERDICT: APPROVE",
+            "</div>\n```\n\n```\nVERDICT: APPROVE",
+        ] {
+            assert_eq!(
+                parse_review_verdict(response),
+                ReviewVerdict::Approve,
+                "{response:?}"
+            );
+        }
+    }
+
+    // ==================== fences_read_reliably: rule boundaries (#362) ====================
+
+    #[test]
+    fn test_fences_read_reliably_tilde_fence() {
+        assert!(fences_read_reliably("~~~\nVERDICT: REJECT\n~~~"));
+        assert!(fences_read_reliably("~~~~\n~~~\n~~~~"));
+        // A backtick line does not close a tilde fence, which then runs to
+        // the end of the response.
+        assert!(!fences_read_reliably("~~~\n```"));
+        // A tilde marker after a list marker is unreliable too.
+        assert!(!fences_read_reliably("- ~~~\n  code\n  ~~~"));
+    }
+
+    #[test]
+    fn test_fences_read_reliably_marker_after_tab() {
+        // Outside a fence: a tab before the marker.
+        assert!(!fences_read_reliably("\t```\ncode\n```"));
+        assert!(!fences_read_reliably("  \t```\ncode\n  ```"));
+        // Inside a fence: a closing-shaped line after a tab.
+        assert!(!fences_read_reliably("```\ncode\n\t```"));
+        // Inside a fence: a tab-indented code line is content, and counts as
+        // indented at least as much as the opening line.
+        assert!(fences_read_reliably("```\n\tif ok {\n```"));
+        assert!(fences_read_reliably("  ```\n\tcode\n  ```"));
+        // The simple tracking reads these as closed fences; CommonMark puts
+        // the last line inside a fence.
+        for response in [
+            "\t```\ncode\n```\n\nVERDICT: APPROVE",
+            "```\ncode\n\t```\n\nVERDICT: APPROVE",
+        ] {
+            assert_eq!(
+                parse_review_verdict(response),
+                ReviewVerdict::NoVerdict,
+                "{response:?}"
+            );
+        }
+        assert_eq!(
+            parse_review_verdict("```go\n\tif ok {\n```\n\nVERDICT: APPROVE"),
+            ReviewVerdict::Approve
+        );
+    }
+
+    #[test]
+    fn test_fences_read_reliably_opening_indent() {
+        assert!(fences_read_reliably("```\ncode\n```"));
+        assert!(fences_read_reliably("   ```\n   code\n   ```"));
+        assert!(!fences_read_reliably("    ```\ncode\n    ```"));
+        assert_eq!(
+            parse_review_verdict("   ```\n   code\n   ```\n\nVERDICT: APPROVE"),
+            ReviewVerdict::Approve
+        );
+        assert_eq!(
+            parse_review_verdict("    ```\ncode\n    ```\n\nVERDICT: APPROVE"),
+            ReviewVerdict::NoVerdict
+        );
+    }
+
+    #[test]
+    fn test_fences_read_reliably_blank_lines_inside_fence() {
+        // Blank lines (spaces and tabs only) are content, even when indented
+        // less than the opening line.
+        let body = "- item:\n\n  ```\n  a\n\n \n\t\n  b\n  ```";
+        assert!(fences_read_reliably(body));
+        assert_eq!(
+            parse_review_verdict(&format!("{body}\n\nVERDICT: APPROVE")),
+            ReviewVerdict::Approve
+        );
+    }
+
+    #[test]
+    fn test_fences_read_reliably_closing_line_marker_count() {
+        // Fewer markers than the opening line: content.
+        assert!(fences_read_reliably("````\n```\n````"));
+        assert!(!fences_read_reliably("````\ncode\n```"));
+        // As many: closes.
+        assert!(fences_read_reliably("```\ncode\n```"));
+        // More: closes.
+        assert!(fences_read_reliably("```\ncode\n`````"));
+        // Trailing spaces and tabs still close.
+        assert!(fences_read_reliably("```\ncode\n``` \t"));
+        // Text after the markers: content, so the fence never closes.
+        assert!(!fences_read_reliably("```\ncode\n```rust"));
+    }
+
+    #[test]
+    fn test_fences_read_reliably_closing_line_indent() {
+        // The same indentation as the opening line: closes.
+        assert!(fences_read_reliably("  ```\n  code\n  ```"));
+        // One to three spaces more: unreliable.
+        for response in [
+            "```\ncode\n ```",
+            "```\ncode\n   ```",
+            "  ```\n  code\n   ```",
+            "  ```\n  code\n     ```",
+        ] {
+            assert!(!fences_read_reliably(response), "{response:?}");
+        }
+        // Four or more spaces more: content, so a later line closes.
+        assert!(fences_read_reliably("```\n    ```\n```"));
+        assert!(fences_read_reliably("  ```\n      ```\n  ```"));
+        assert!(!fences_read_reliably("```\n    ```"));
+        // Fewer spaces than the opening line: unreliable.
+        assert!(!fences_read_reliably("  ```\n  code\n```"));
+        // Top level, CommonMark does not close a fence opened with two spaces
+        // on a line indented five, so the last line is inside it.
+        assert_eq!(
+            parse_review_verdict("  ```\n  code\n     ```\n\nVERDICT: APPROVE"),
+            ReviewVerdict::NoVerdict
+        );
+    }
+
+    #[test]
+    fn test_fences_read_reliably_line_indented_less_than_opening_line() {
+        assert!(!fences_read_reliably("  ```\n  a\nb\n  ```"));
+        assert!(!fences_read_reliably("   ```\n  a\n   ```"));
+        assert!(fences_read_reliably("  ```\n  a\n    b\n  ```"));
+    }
+
+    #[test]
+    fn test_fences_read_reliably_code_span_lines() {
+        // A backtick run followed by another backtick is a code span in any
+        // nesting, so it opens no fence.
+        assert!(fences_read_reliably("```x```"));
+        assert!(fences_read_reliably("- ```x```\n> ```y```"));
+        // A tilde run is not a code span: after a list marker, unreliable.
+        assert!(!fences_read_reliably("- ~~~x~~~"));
+        // No marker run at all.
+        assert!(fences_read_reliably("`a` and ``b``\n- item"));
     }
 
     // ==================== parse_final_review_response Tests ====================
