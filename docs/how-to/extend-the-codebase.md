@@ -11,20 +11,36 @@
 
 ## Adding a New LLM Provider / 新しいLLMプロバイダーの追加
 
-`infrastructure/` に新しいアダプターを追加：
+`cli/src/main.rs` は、プロバイダーを `ProviderAdapter` の実装として受け取り、`RoutingGateway` に渡します。`RoutingGateway` はモデルごとにプロバイダーを選び、`LlmGateway` の各メソッドをそのプロバイダーの同名のメソッドへ渡します。新しいプロバイダーは、次の手順で足します。
+
+**Step 1**: `infrastructure/src/providers/` に `ProviderAdapter` を実装するアダプターを追加します。`ProviderAdapter` のメソッドには既定の実装が無いので、セッションを作るメソッドをすべて書きます(#359)。逐次の出力を持たないプロバイダーは、`create_streaming_session` で observer を使わず、通常のセッションを返します(Bedrock と同じ)。
 
 ```rust
-// infrastructure/src/ollama/gateway.rs
-pub struct OllamaLlmGateway { ... }
+// infrastructure/src/providers/ollama/adapter.rs
+pub struct OllamaProviderAdapter { ... }
 
 #[async_trait]
-impl LlmGateway for OllamaLlmGateway {
+impl ProviderAdapter for OllamaProviderAdapter {
+    fn kind(&self) -> ProviderKind { ProviderKind::Ollama }
+    fn supports_model(&self, model: &Model) -> bool { ... }
     async fn create_session(&self, model: &Model) -> Result<Box<dyn LlmSession>, GatewayError> {
         // Ollama API implementation
     }
-    // ...
+    async fn create_session_with_system_prompt(...) -> Result<Box<dyn LlmSession>, GatewayError> { ... }
+    async fn create_text_only_session(...) -> Result<Box<dyn LlmSession>, GatewayError> { ... }
+    async fn create_streaming_session(
+        &self,
+        model: &Model,
+        system_prompt: &str,
+        observer: StreamObserver,
+    ) -> Result<Box<dyn LlmSession>, GatewayError> { ... }
+    async fn available_models(&self) -> Result<Vec<Model>, GatewayError> { ... }
 }
 ```
+
+**Step 2**: 新しい種類のプロバイダーなら、`ProviderKind`(`infrastructure/src/providers/mod.rs`)にバリアントを足し、`RoutingGateway::new`(`infrastructure/src/providers/routing.rs`)の設定の名前からの対応に加えます。
+
+**Step 3**: `cli/src/main.rs` の `providers` のリストにアダプターを登録します。
 
 ## Adding a New Orchestration Strategy / 新しいオーケストレーション戦略の追加
 

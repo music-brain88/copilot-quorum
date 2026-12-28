@@ -8,7 +8,7 @@ use super::session::BedrockSession;
 use crate::providers::{ProviderAdapter, ProviderKind};
 use async_trait::async_trait;
 use aws_sdk_bedrockruntime::Client as BedrockClient;
-use quorum_application::ports::llm_gateway::{GatewayError, LlmSession};
+use quorum_application::ports::llm_gateway::{GatewayError, LlmSession, StreamObserver};
 use quorum_domain::BedrockProviderConfig;
 use quorum_domain::Model;
 use std::sync::Arc;
@@ -114,6 +114,17 @@ impl ProviderAdapter for BedrockProviderAdapter {
     ) -> Result<Box<dyn LlmSession>, GatewayError> {
         // Bedrock doesn't have a special "text-only" mode,
         // so we just create a normal session without tool config.
+        self.create_bedrock_session(model, Some(system_prompt.to_string()))
+    }
+
+    async fn create_streaming_session(
+        &self,
+        model: &Model,
+        system_prompt: &str,
+        _observer: StreamObserver,
+    ) -> Result<Box<dyn LlmSession>, GatewayError> {
+        // Bedrock sessions do not stream chunks yet, so the observer is not
+        // used and the session is the same as a normal one (#359).
         self.create_bedrock_session(model, Some(system_prompt.to_string()))
     }
 

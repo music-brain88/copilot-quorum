@@ -1025,7 +1025,7 @@ mod tests {
 
     use crate::config::ExecutionParams;
     use crate::ports::conversation_logger::NoConversationLogger;
-    use crate::ports::llm_gateway::GatewayError;
+    use crate::ports::llm_gateway::{GatewayError, StreamObserver};
     use async_trait::async_trait;
     use quorum_domain::session::response::{ContentBlock, LlmResponse, StopReason};
     use quorum_domain::tool::entities::{
@@ -1097,6 +1097,25 @@ mod tests {
             _system_prompt: &str,
         ) -> Result<Box<dyn LlmSession>, GatewayError> {
             self.create_session(model).await
+        }
+
+        async fn create_text_only_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.create_session_with_system_prompt(model, system_prompt)
+                .await
+        }
+
+        async fn create_streaming_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+            _observer: StreamObserver,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.create_session_with_system_prompt(model, system_prompt)
+                .await
         }
 
         async fn available_models(&self) -> Result<Vec<Model>, GatewayError> {

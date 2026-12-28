@@ -5,7 +5,7 @@ pub mod routing;
 pub mod bedrock;
 
 use async_trait::async_trait;
-use quorum_application::ports::llm_gateway::{GatewayError, LlmSession};
+use quorum_application::ports::llm_gateway::{GatewayError, LlmSession, StreamObserver};
 use quorum_domain::Model;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -32,6 +32,17 @@ pub trait ProviderAdapter: Send + Sync {
         &self,
         model: &Model,
         system_prompt: &str,
+    ) -> Result<Box<dyn LlmSession>, GatewayError>;
+    /// Create a session whose text chunks are passed to `observer` as they
+    /// arrive. [`RoutingGateway`](routing::RoutingGateway) passes
+    /// [`LlmGateway::create_streaming_session`](quorum_application::ports::llm_gateway::LlmGateway::create_streaming_session)
+    /// here with the observer. No default implementation, so a new provider
+    /// has to decide what to do with the observer (#359).
+    async fn create_streaming_session(
+        &self,
+        model: &Model,
+        system_prompt: &str,
+        observer: StreamObserver,
     ) -> Result<Box<dyn LlmSession>, GatewayError>;
     async fn available_models(&self) -> Result<Vec<Model>, GatewayError>;
 }

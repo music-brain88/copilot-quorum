@@ -125,9 +125,12 @@ pub struct CopilotSession {
 enum SessionKind<'a> {
     /// [`CopilotSession::new_with_system_prompt`]: built-in tools available.
     BuiltInTools(Option<&'a str>),
-    /// [`CopilotSession::new_with_observer`]: built-in tools disabled, but
-    /// `send_with_tools()` may still pass tools (e.g. `create_plan` in
-    /// Ensemble Planning), so the system prompt is appended to the default.
+    /// [`CopilotSession::new_with_observer`]: built-in tools disabled for the
+    /// session itself, which `send()` uses (Quorum Discussion). The system
+    /// prompt is still appended to the default, because `send_with_tools()`
+    /// (e.g. `create_plan` in Ensemble Planning) passes the same prompt to a
+    /// separate tool session, which `create_tool_session_and_send` creates
+    /// without `availableTools`, so built-in tools stay available there.
     Streaming(Option<&'a str>),
     /// [`CopilotSession::new_text_only`]: no tools at all, so the system prompt
     /// replaces the default one that encourages tool use (#349).
@@ -192,11 +195,14 @@ impl CopilotSession {
     /// The observer receives each text chunk as it arrives from the LLM,
     /// enabling per-model live streaming in the TUI.
     ///
-    /// Sends `availableTools: []` to disable Copilot CLI built-in tools,
-    /// preventing the model from executing commands during streaming sessions
-    /// (e.g., Ensemble Planning, Quorum Discussion). User-defined tools
-    /// passed via `send_with_tools()` still work normally, which is why the
-    /// system prompt is still appended to the CLI's default one.
+    /// Sends `availableTools: []` to disable Copilot CLI built-in tools in
+    /// this session, so a model answering through `send()` (the three phases
+    /// of Quorum Discussion) cannot execute commands. `send_with_tools()`
+    /// does not use this session: it creates a separate tool session without
+    /// `availableTools`, so in Ensemble Planning the built-in tools stay
+    /// available next to the passed tools. The observer receives the chunks
+    /// of both sessions, and the system prompt is appended to the CLI's
+    /// default one because the tool session reuses it.
     pub async fn new_with_observer(
         router: Arc<MessageRouter>,
         model: Model,

@@ -52,7 +52,7 @@ infrastructure/ --> application/   # Adapters --> Use cases + ports
 
 ### Adding New Features
 
-- New LLM provider: Add to `infrastructure/` implementing `LlmGateway`
+- New LLM provider: Add to `infrastructure/src/providers/` implementing `ProviderAdapter`, then register it in the `providers` list in `cli/src/main.rs`, which `RoutingGateway` routes by model
 - New orchestration strategy: Add variant to `domain/orchestration/strategy.rs`'s `OrchestrationStrategy`, then implement `StrategyExecutor` in `application/use_cases/run_quorum/` and add it to `RunQuorumUseCase`'s exhaustive match
 - New output format: Add to `presentation/output/`
 - New model: Add variant to `domain/src/core/model.rs` Model enum

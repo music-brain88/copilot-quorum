@@ -13,6 +13,7 @@ use quorum_domain::{
     AgentContext, AgentPromptTemplate, EnsemblePlanResult, Model, Plan, PlanCandidate,
     PromptTemplate, StreamContext,
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -168,6 +169,10 @@ impl RunAgentUseCase {
         let mut text_responses: Vec<(String, String)> = Vec::new();
         let mut retryable_models: Vec<Model> = Vec::new();
         let mut failed_count = 0usize;
+        // Models whose observer already put text in their stream pane. A
+        // Copilot streaming session forwards every chunk to the observer; a
+        // Bedrock session never calls it (#359).
+        let mut streamed_models: HashSet<String> = HashSet::new();
 
         loop {
             // Use select! to drain streaming chunks while waiting for task completion
@@ -180,6 +185,9 @@ impl RunAgentUseCase {
                     }
                     Some((model, chunk)) = agg_rx.recv() => {
                         progress.on_model_stream_chunk(&model, &chunk);
+                        if !chunk.is_empty() {
+                            streamed_models.insert(model);
+                        }
                         continue;
                     }
                     result = join_set.join_next() => result,
@@ -189,6 +197,9 @@ impl RunAgentUseCase {
                     biased;
                     Some((model, chunk)) = agg_rx.recv() => {
                         progress.on_model_stream_chunk(&model, &chunk);
+                        if !chunk.is_empty() {
+                            streamed_models.insert(model);
+                        }
                         continue;
                     }
                     result = join_set.join_next() => result,
@@ -228,7 +239,11 @@ impl RunAgentUseCase {
                         failed_count += 1;
                     } else {
                         info!("Model {} returned text response (no plan)", model);
-                        progress.on_model_stream_chunk(&model_str, &text);
+                        // Show the text only if the observer did not stream it
+                        // already, so that it appears once in the pane (#359).
+                        if !streamed_models.contains(&model_str) {
+                            progress.on_model_stream_chunk(&model_str, &text);
+                        }
                         progress.on_model_stream_end(&model_str);
                         progress.on_ensemble_plan_generated(&model);
                         text_responses.push((model_str, text));
