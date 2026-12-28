@@ -831,7 +831,7 @@ fn chrono_lite_timestamp() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quorum_domain::{HilMode, Plan};
+    use quorum_domain::{HilMode, Plan, StreamContext};
 
     #[test]
     fn test_run_agent_error_cancelled() {
@@ -865,7 +865,9 @@ mod tests {
 
     use crate::config::ExecutionParams;
     use crate::ports::human_intervention::{HumanInterventionError, HumanInterventionPort};
-    use crate::ports::llm_gateway::{GatewayError, LlmGateway, LlmSession, ToolResultMessage};
+    use crate::ports::llm_gateway::{
+        GatewayError, LlmGateway, LlmSession, StreamObserver, ToolResultMessage,
+    };
     use crate::ports::tool_executor::ToolExecutorPort;
     use crate::ports::tool_schema::ToolSchemaPort;
     use async_trait::async_trait;
@@ -914,6 +916,9 @@ mod tests {
         Response(LlmResponse),
         /// Return an error
         Error(String),
+        /// Pass the text to the observer (if any), then return an error, like
+        /// a streaming session that fails after it streamed some text
+        StreamThenError { text: String, error: String },
     }
 
     /// Mock session that returns scripted responses in order
@@ -923,6 +928,10 @@ mod tests {
         /// Prompts sent through `send` / `send_with_tools`, shared with the
         /// gateway that created this session
         sent_prompts: Arc<Mutex<Vec<String>>>,
+        /// When set, the text of every response is passed to it before the
+        /// response is returned, as the Copilot session does with the
+        /// observer of a streaming session
+        observer: Option<StreamObserver>,
     }
 
     impl ScriptedSession {
@@ -935,6 +944,7 @@ mod tests {
                 model,
                 responses: Mutex::new(responses.into()),
                 sent_prompts,
+                observer: None,
             }
         }
 
@@ -944,6 +954,31 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .unwrap_or(ScriptedResponse::Text("(no more responses)".to_string()))
+        }
+
+        /// Pass the text of a response to the observer, if there is one.
+        fn stream(&self, text: &str) {
+            if let Some(observer) = &self.observer
+                && !text.is_empty()
+            {
+                observer(text);
+            }
+        }
+
+        /// Turn the next scripted response into an [`LlmResponse`], streaming
+        /// its text first.
+        fn next_llm_response(&self) -> Result<LlmResponse, GatewayError> {
+            let response = match self.next_response() {
+                ScriptedResponse::Text(t) => LlmResponse::from_text(t),
+                ScriptedResponse::Response(r) => r,
+                ScriptedResponse::Error(e) => return Err(GatewayError::RequestFailed(e)),
+                ScriptedResponse::StreamThenError { text, error } => {
+                    self.stream(&text);
+                    return Err(GatewayError::RequestFailed(error));
+                }
+            };
+            self.stream(&response.text_content());
+            Ok(response)
         }
     }
 
@@ -955,11 +990,17 @@ mod tests {
 
         async fn send(&self, content: &str) -> Result<String, GatewayError> {
             self.sent_prompts.lock().unwrap().push(content.to_string());
-            match self.next_response() {
-                ScriptedResponse::Text(t) => Ok(t),
-                ScriptedResponse::Response(r) => Ok(r.text_content()),
-                ScriptedResponse::Error(e) => Err(GatewayError::RequestFailed(e)),
-            }
+            let text = match self.next_response() {
+                ScriptedResponse::Text(t) => t,
+                ScriptedResponse::Response(r) => r.text_content(),
+                ScriptedResponse::Error(e) => return Err(GatewayError::RequestFailed(e)),
+                ScriptedResponse::StreamThenError { text, error } => {
+                    self.stream(&text);
+                    return Err(GatewayError::RequestFailed(error));
+                }
+            };
+            self.stream(&text);
+            Ok(text)
         }
 
         async fn send_with_tools(
@@ -968,22 +1009,14 @@ mod tests {
             _tools: &[serde_json::Value],
         ) -> Result<LlmResponse, GatewayError> {
             self.sent_prompts.lock().unwrap().push(content.to_string());
-            match self.next_response() {
-                ScriptedResponse::Text(t) => Ok(LlmResponse::from_text(t)),
-                ScriptedResponse::Response(r) => Ok(r),
-                ScriptedResponse::Error(e) => Err(GatewayError::RequestFailed(e)),
-            }
+            self.next_llm_response()
         }
 
         async fn send_tool_results(
             &self,
             _results: &[ToolResultMessage],
         ) -> Result<LlmResponse, GatewayError> {
-            match self.next_response() {
-                ScriptedResponse::Text(t) => Ok(LlmResponse::from_text(t)),
-                ScriptedResponse::Response(r) => Ok(r),
-                ScriptedResponse::Error(e) => Err(GatewayError::RequestFailed(e)),
-            }
+            self.next_llm_response()
         }
     }
 
@@ -1001,6 +1034,10 @@ mod tests {
         /// `(model, system_prompt)` of every session created with a system
         /// prompt, in order
         system_prompts: Arc<Mutex<Vec<(String, String)>>>,
+        /// When true, a streaming session passes the text of its responses
+        /// to the observer, like a Copilot streaming session. When false
+        /// (the default), the observer is ignored, like a Bedrock session.
+        stream_to_observer: bool,
     }
 
     impl ScriptedGateway {
@@ -1011,6 +1048,7 @@ mod tests {
                 created_sessions: Mutex::new(Vec::new()),
                 sent_prompts: Arc::new(Mutex::new(Vec::new())),
                 system_prompts: Arc::new(Mutex::new(Vec::new())),
+                stream_to_observer: false,
             }
         }
 
@@ -1066,6 +1104,44 @@ mod tests {
                 .unwrap()
                 .push((model.to_string(), system_prompt.to_string()));
             self.create_session(model).await
+        }
+
+        async fn create_text_only_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.create_session_with_system_prompt(model, system_prompt)
+                .await
+        }
+
+        async fn create_streaming_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+            observer: StreamObserver,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            if !self.stream_to_observer {
+                return self
+                    .create_session_with_system_prompt(model, system_prompt)
+                    .await;
+            }
+            self.system_prompts
+                .lock()
+                .unwrap()
+                .push((model.to_string(), system_prompt.to_string()));
+            let model_str = model.to_string();
+            self.created_sessions
+                .lock()
+                .unwrap()
+                .push(model_str.clone());
+            let mut session = ScriptedSession::new(
+                model.clone(),
+                self.get_session_responses(&model_str),
+                Arc::clone(&self.sent_prompts),
+            );
+            session.observer = Some(observer);
+            Ok(Box::new(session))
         }
 
         async fn available_models(&self) -> Result<Vec<Model>, GatewayError> {
@@ -1162,6 +1238,16 @@ mod tests {
     struct TrackingProgress {
         phases: Mutex<Vec<AgentPhase>>,
         execution_confirmation_count: Mutex<usize>,
+        /// Every model stream callback with its model, in order
+        stream_log: Mutex<Vec<(String, StreamCall)>>,
+    }
+
+    /// A model stream callback that [`TrackingProgress`] received.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum StreamCall {
+        Start,
+        Chunk(String),
+        End,
     }
 
     impl TrackingProgress {
@@ -1169,11 +1255,35 @@ mod tests {
             Self {
                 phases: Mutex::new(Vec::new()),
                 execution_confirmation_count: Mutex::new(0),
+                stream_log: Mutex::new(Vec::new()),
             }
         }
 
         fn has_phase(&self, phase: &AgentPhase) -> bool {
             self.phases.lock().unwrap().contains(phase)
+        }
+
+        /// The model's stream callbacks, in order.
+        fn stream_calls(&self, model: &Model) -> Vec<StreamCall> {
+            let model = model.to_string();
+            self.stream_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| *m == model)
+                .map(|(_, call)| call.clone())
+                .collect()
+        }
+
+        /// Every chunk sent to the model's stream pane, joined in order.
+        fn streamed_text(&self, model: &Model) -> String {
+            self.stream_calls(model)
+                .into_iter()
+                .filter_map(|call| match call {
+                    StreamCall::Chunk(chunk) => Some(chunk),
+                    _ => None,
+                })
+                .collect()
         }
     }
 
@@ -1184,6 +1294,27 @@ mod tests {
 
         fn on_execution_confirmation_required(&self, _request: &str, _plan: &Plan) {
             *self.execution_confirmation_count.lock().unwrap() += 1;
+        }
+
+        fn on_model_stream_start(&self, model: &str, _context: &StreamContext) {
+            self.stream_log
+                .lock()
+                .unwrap()
+                .push((model.to_string(), StreamCall::Start));
+        }
+
+        fn on_model_stream_chunk(&self, model: &str, chunk: &str) {
+            self.stream_log
+                .lock()
+                .unwrap()
+                .push((model.to_string(), StreamCall::Chunk(chunk.to_string())));
+        }
+
+        fn on_model_stream_end(&self, model: &str) {
+            self.stream_log
+                .lock()
+                .unwrap()
+                .push((model.to_string(), StreamCall::End));
         }
     }
 
@@ -2441,6 +2572,136 @@ mod tests {
             "Summary should contain synthesized text, got: {}",
             output.summary
         );
+    }
+
+    /// Builder where both ensemble models answer with text instead of a plan,
+    /// and the moderator synthesizes the two texts.
+    fn ensemble_text_responses_builder() -> FlowTestBuilder {
+        let mut builder = FlowTestBuilder::ensemble_fast().with_ensemble_plan_responses(vec![
+            (
+                Model::ClaudeHaiku45,
+                ScriptedResponse::Text("Hello! I can help you with that.".into()),
+            ),
+            (
+                Model::ClaudeSonnet45,
+                ScriptedResponse::Text("Hi there! What do you need?".into()),
+            ),
+        ]);
+        builder.gateway.add_session(
+            &Model::ClaudeSonnet45.to_string(),
+            vec![ScriptedResponse::Text(
+                "Synthesized: Both models offered to help.".into(),
+            )],
+        );
+        builder
+    }
+
+    #[tokio::test]
+    async fn test_ensemble_text_response_is_shown_once_when_the_observer_streamed_it() {
+        // #359: with a Copilot streaming session the observer already put the
+        // text in the model's pane, so the text must not be sent again.
+        let mut builder = ensemble_text_responses_builder();
+        builder.gateway.stream_to_observer = true;
+
+        let (result, progress) = builder.execute().await;
+
+        result.expect("should succeed via text synthesis");
+        assert_eq!(
+            progress.streamed_text(&Model::ClaudeHaiku45),
+            "Hello! I can help you with that."
+        );
+        assert_eq!(
+            progress.streamed_text(&Model::ClaudeSonnet45),
+            "Hi there! What do you need?"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ensemble_text_response_is_shown_once_without_the_observer() {
+        // A provider whose sessions never call the observer (Bedrock): the
+        // text sent after the session returns is the only way it is shown.
+        let builder = ensemble_text_responses_builder();
+
+        let (result, progress) = builder.execute().await;
+
+        result.expect("should succeed via text synthesis");
+        assert_eq!(
+            progress.streamed_text(&Model::ClaudeHaiku45),
+            "Hello! I can help you with that."
+        );
+        assert_eq!(
+            progress.streamed_text(&Model::ClaudeSonnet45),
+            "Hi there! What do you need?"
+        );
+    }
+
+    /// Builder where ClaudeHaiku45 streams some text and then fails on the
+    /// first attempt, and answers with `retry_response` on the retry.
+    /// ClaudeSonnet45 returns a plan on the first attempt.
+    fn ensemble_stream_then_fail_builder(retry_response: ScriptedResponse) -> FlowTestBuilder {
+        let mut builder = FlowTestBuilder::ensemble_fast().with_ensemble_plan_responses(vec![
+            (
+                Model::ClaudeHaiku45,
+                ScriptedResponse::StreamThenError {
+                    text: "Partial text from the failed attempt".into(),
+                    error: "transport closed".into(),
+                },
+            ),
+            (Model::ClaudeSonnet45, make_plan_response("Sonnet plan")),
+        ]);
+        // The retry creates a non-streaming session for ClaudeHaiku45.
+        builder
+            .gateway
+            .add_session(&Model::ClaudeHaiku45.to_string(), vec![retry_response]);
+        builder.gateway.stream_to_observer = true;
+        builder
+    }
+
+    /// Assert that the model's output is started over between the failed
+    /// attempt's text and the retry's result, and return the retry's chunk.
+    fn assert_output_started_over_before_retry_result(progress: &TrackingProgress) -> String {
+        let calls = progress.stream_calls(&Model::ClaudeHaiku45);
+        let [
+            StreamCall::Start,
+            StreamCall::Chunk(failed),
+            StreamCall::End,
+            StreamCall::Start,
+            StreamCall::Chunk(retried),
+            StreamCall::End,
+        ] = calls.as_slice()
+        else {
+            panic!("unexpected stream calls for the retried model: {calls:?}");
+        };
+        assert_eq!(failed, "Partial text from the failed attempt");
+        retried.clone()
+    }
+
+    #[tokio::test]
+    async fn test_ensemble_retry_plan_starts_the_output_over() {
+        // #359: the failed streaming attempt's text must not stay in the pane
+        // in front of the plan the retry returned.
+        let builder = ensemble_stream_then_fail_builder(make_plan_response("Haiku retry plan"));
+
+        let (result, progress) = builder.execute().await;
+
+        result.expect("should succeed with the plans");
+        let retried = assert_output_started_over_before_retry_result(&progress);
+        assert!(
+            retried.contains("Haiku retry plan"),
+            "the retry's chunk should be the plan summary, got: {retried}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ensemble_retry_text_starts_the_output_over() {
+        let builder =
+            ensemble_stream_then_fail_builder(ScriptedResponse::Text("Text from the retry".into()));
+
+        let (result, progress) = builder.execute().await;
+
+        result.expect("should succeed with the other model's plan");
+        let retried = assert_output_started_over_before_retry_result(&progress);
+        assert_eq!(retried, "Text from the retry");
     }
 
     #[tokio::test]

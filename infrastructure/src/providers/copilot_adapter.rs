@@ -1,7 +1,9 @@
 use super::{ProviderAdapter, ProviderKind};
 use crate::CopilotLlmGateway;
 use async_trait::async_trait;
-use quorum_application::ports::llm_gateway::{GatewayError, LlmGateway, LlmSession};
+use quorum_application::ports::llm_gateway::{
+    GatewayError, LlmGateway, LlmSession, StreamObserver,
+};
 use quorum_domain::Model;
 
 pub struct CopilotProviderAdapter {
@@ -50,6 +52,20 @@ impl ProviderAdapter for CopilotProviderAdapter {
         // disabling CLI built-in tools.
         self.inner
             .create_text_only_session(model, system_prompt)
+            .await
+    }
+
+    async fn create_streaming_session(
+        &self,
+        model: &Model,
+        system_prompt: &str,
+        observer: StreamObserver,
+    ) -> Result<Box<dyn LlmSession>, GatewayError> {
+        // `CopilotLlmGateway` creates the session with
+        // `CopilotSession::new_with_observer`, which forwards each chunk to
+        // the observer (#359).
+        self.inner
+            .create_streaming_session(model, system_prompt, observer)
             .await
     }
 

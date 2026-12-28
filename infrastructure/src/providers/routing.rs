@@ -1,6 +1,8 @@
 use super::{ProviderAdapter, ProviderKind};
 use async_trait::async_trait;
-use quorum_application::ports::llm_gateway::{GatewayError, LlmGateway, LlmSession};
+use quorum_application::ports::llm_gateway::{
+    GatewayError, LlmGateway, LlmSession, StreamObserver,
+};
 use quorum_domain::{Model, ProviderConfig};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -120,6 +122,17 @@ impl LlmGateway for RoutingGateway {
             .await
     }
 
+    async fn create_streaming_session(
+        &self,
+        model: &Model,
+        system_prompt: &str,
+        observer: StreamObserver,
+    ) -> Result<Box<dyn LlmSession>, GatewayError> {
+        self.resolve_provider(model)?
+            .create_streaming_session(model, system_prompt, observer)
+            .await
+    }
+
     async fn available_models(&self) -> Result<Vec<Model>, GatewayError> {
         let mut all_models = Vec::new();
         for provider in &self.providers {
@@ -134,6 +147,7 @@ impl LlmGateway for RoutingGateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     // -- Mock ProviderAdapter --------------------------------------------------
 
@@ -191,9 +205,117 @@ mod tests {
             Err(GatewayError::RequestFailed(format!("{:?}", self.kind)))
         }
 
+        async fn create_streaming_session(
+            &self,
+            _model: &Model,
+            _system_prompt: &str,
+            _observer: StreamObserver,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            Err(GatewayError::RequestFailed(format!("{:?}", self.kind)))
+        }
+
         async fn available_models(&self) -> Result<Vec<Model>, GatewayError> {
             Ok(self.models.clone())
         }
+    }
+
+    // -- Recording ProviderAdapter ---------------------------------------------
+
+    /// Which provider method received the call.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Call {
+        Plain,
+        WithSystemPrompt,
+        TextOnly,
+        Streaming,
+    }
+
+    struct DummySession(Model);
+
+    #[async_trait]
+    impl LlmSession for DummySession {
+        fn model(&self) -> &Model {
+            &self.0
+        }
+
+        async fn send(&self, _content: &str) -> Result<String, GatewayError> {
+            Ok(String::new())
+        }
+    }
+
+    /// Records every call with the system prompt it received, and passes one
+    /// chunk to the observer of a streaming session. Unlike [`MockProvider`],
+    /// it tells apart which method the gateway called.
+    #[derive(Default)]
+    struct RecordingProvider {
+        calls: Mutex<Vec<(Call, Option<String>)>>,
+    }
+
+    impl RecordingProvider {
+        fn record(&self, call: Call, model: &Model, prompt: Option<&str>) -> Box<dyn LlmSession> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((call, prompt.map(str::to_string)));
+            Box::new(DummySession(model.clone()))
+        }
+
+        fn calls(&self) -> Vec<(Call, Option<String>)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ProviderAdapter for RecordingProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Copilot
+        }
+
+        fn supports_model(&self, _model: &Model) -> bool {
+            true
+        }
+
+        async fn create_session(&self, model: &Model) -> Result<Box<dyn LlmSession>, GatewayError> {
+            Ok(self.record(Call::Plain, model, None))
+        }
+
+        async fn create_session_with_system_prompt(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            Ok(self.record(Call::WithSystemPrompt, model, Some(system_prompt)))
+        }
+
+        async fn create_text_only_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            Ok(self.record(Call::TextOnly, model, Some(system_prompt)))
+        }
+
+        async fn create_streaming_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+            observer: StreamObserver,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            observer("chunk");
+            Ok(self.record(Call::Streaming, model, Some(system_prompt)))
+        }
+
+        async fn available_models(&self) -> Result<Vec<Model>, GatewayError> {
+            Ok(vec![])
+        }
+    }
+
+    const SYSTEM: &str = "You are a helpful assistant.";
+
+    fn recording_gateway() -> (RoutingGateway, Arc<RecordingProvider>) {
+        let provider = Arc::new(RecordingProvider::default());
+        let providers: Vec<Arc<dyn ProviderAdapter>> = vec![provider.clone()];
+        (RoutingGateway::new(providers, &default_config()), provider)
     }
 
     // -- Helpers ---------------------------------------------------------------
@@ -333,5 +455,54 @@ mod tests {
         assert!(models.contains(&Model::Gpt56Sol));
         assert!(models.contains(&Model::Gpt56Luna));
         assert!(models.contains(&Model::ClaudeSonnet45));
+    }
+
+    #[tokio::test]
+    async fn streaming_session_is_passed_to_the_provider_with_its_observer() {
+        // #359: RoutingGateway used to leave create_streaming_session to the
+        // trait's default, which dropped the observer and created a session
+        // with built-in tools through create_session_with_system_prompt.
+        let (gw, provider) = recording_gateway();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&seen);
+        let observer: StreamObserver = Arc::new(move |chunk: &str| {
+            sink.lock().unwrap().push(chunk.to_string());
+        });
+
+        gw.create_streaming_session(&Model::Gpt56Sol, SYSTEM, observer)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            provider.calls(),
+            vec![(Call::Streaming, Some(SYSTEM.to_string()))]
+        );
+        assert_eq!(*seen.lock().unwrap(), vec!["chunk".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn each_session_method_reaches_the_same_provider_method() {
+        let (gw, provider) = recording_gateway();
+        let model = Model::Gpt56Sol;
+
+        gw.create_session(&model).await.unwrap();
+        gw.create_session_with_system_prompt(&model, SYSTEM)
+            .await
+            .unwrap();
+        gw.create_text_only_session(&model, SYSTEM).await.unwrap();
+        gw.create_streaming_session(&model, SYSTEM, Arc::new(|_: &str| {}))
+            .await
+            .unwrap();
+
+        let system = Some(SYSTEM.to_string());
+        assert_eq!(
+            provider.calls(),
+            vec![
+                (Call::Plain, None),
+                (Call::WithSystemPrompt, system.clone()),
+                (Call::TextOnly, system.clone()),
+                (Call::Streaming, system),
+            ]
+        );
     }
 }

@@ -1627,7 +1627,7 @@ mod tests {
     use crate::ports::agent_progress::NoAgentProgress;
     use crate::ports::context_loader::ContextLoaderPort;
     use crate::ports::human_intervention::{HumanInterventionError, HumanInterventionPort};
-    use crate::ports::llm_gateway::{GatewayError, LlmGateway, LlmSession};
+    use crate::ports::llm_gateway::{GatewayError, LlmGateway, LlmSession, StreamObserver};
     use crate::ports::tool_executor::ToolExecutorPort;
     use crate::ports::tool_schema::ToolSchemaPort;
     use async_trait::async_trait;
@@ -1672,6 +1672,25 @@ mod tests {
             _system_prompt: &str,
         ) -> Result<Box<dyn LlmSession>, GatewayError> {
             self.create_session(_model).await
+        }
+
+        async fn create_text_only_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.create_session_with_system_prompt(model, system_prompt)
+                .await
+        }
+
+        async fn create_streaming_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+            _observer: StreamObserver,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.create_session_with_system_prompt(model, system_prompt)
+                .await
         }
 
         async fn available_models(&self) -> Result<Vec<Model>, GatewayError> {

@@ -13,6 +13,7 @@ use quorum_domain::{
     AgentContext, AgentPromptTemplate, EnsemblePlanResult, Model, Plan, PlanCandidate,
     PromptTemplate, StreamContext,
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -168,6 +169,10 @@ impl RunAgentUseCase {
         let mut text_responses: Vec<(String, String)> = Vec::new();
         let mut retryable_models: Vec<Model> = Vec::new();
         let mut failed_count = 0usize;
+        // Models whose observer already put text in their stream pane. A
+        // Copilot streaming session forwards every chunk to the observer; a
+        // Bedrock session never calls it (#359).
+        let mut streamed_models: HashSet<String> = HashSet::new();
 
         loop {
             // Use select! to drain streaming chunks while waiting for task completion
@@ -179,7 +184,7 @@ impl RunAgentUseCase {
                         return Err(RunAgentError::Cancelled(None));
                     }
                     Some((model, chunk)) = agg_rx.recv() => {
-                        progress.on_model_stream_chunk(&model, &chunk);
+                        relay_stream_chunk(progress, &mut streamed_models, model, &chunk);
                         continue;
                     }
                     result = join_set.join_next() => result,
@@ -188,7 +193,7 @@ impl RunAgentUseCase {
                 tokio::select! {
                     biased;
                     Some((model, chunk)) = agg_rx.recv() => {
-                        progress.on_model_stream_chunk(&model, &chunk);
+                        relay_stream_chunk(progress, &mut streamed_models, model, &chunk);
                         continue;
                     }
                     result = join_set.join_next() => result,
@@ -198,6 +203,15 @@ impl RunAgentUseCase {
             let Some(result) = task_result else {
                 break;
             };
+
+            // A task can queue its last chunks and finish between the
+            // select's poll of agg_rx and its poll of join_next. Drain the
+            // queue before showing the result, so that the model is in
+            // streamed_models before its text is checked, and no chunk
+            // arrives after on_model_stream_end (#359).
+            while let Ok((model, chunk)) = agg_rx.try_recv() {
+                relay_stream_chunk(progress, &mut streamed_models, model, &chunk);
+            }
 
             match result {
                 Ok((model, Ok(PlanningResult::Plan(plan)))) => {
@@ -228,7 +242,11 @@ impl RunAgentUseCase {
                         failed_count += 1;
                     } else {
                         info!("Model {} returned text response (no plan)", model);
-                        progress.on_model_stream_chunk(&model_str, &text);
+                        // Show the text only if the observer did not stream it
+                        // already, so that it appears once in the pane (#359).
+                        if !streamed_models.contains(&model_str) {
+                            progress.on_model_stream_chunk(&model_str, &text);
+                        }
                         progress.on_model_stream_end(&model_str);
                         progress.on_ensemble_plan_generated(&model);
                         text_responses.push((model_str, text));
@@ -293,6 +311,11 @@ impl RunAgentUseCase {
                             "Model {} generated plan on retry: {}",
                             model, plan.objective
                         );
+                        // Start the model's output over, so that text the
+                        // failed streaming attempt left is not shown with
+                        // the retry's result (#359).
+                        progress
+                            .on_model_stream_start(&model_str, &StreamContext::EnsemblePlanning);
                         progress.on_model_stream_chunk(&model_str, &format_plan_summary(&plan));
                         progress.on_model_stream_end(&model_str);
                         progress.on_ensemble_plan_generated(&model);
@@ -309,6 +332,11 @@ impl RunAgentUseCase {
                         } else {
                             let model_str = model.to_string();
                             info!("Model {} returned text response on retry (no plan)", model);
+                            // Start the model's output over (see the plan arm).
+                            progress.on_model_stream_start(
+                                &model_str,
+                                &StreamContext::EnsemblePlanning,
+                            );
                             progress.on_model_stream_chunk(&model_str, &text);
                             progress.on_model_stream_end(&model_str);
                             progress.on_ensemble_plan_generated(&model);
@@ -566,6 +594,20 @@ pub(super) async fn generate_plan_from_session(
     }
 
     Ok(PlanningResult::TextResponse(String::new()))
+}
+
+/// Show a chunk an observer streamed in the model's pane, and remember that
+/// the model's observer put text there (#359).
+fn relay_stream_chunk(
+    progress: &dyn AgentProgressNotifier,
+    streamed_models: &mut HashSet<String>,
+    model: String,
+    chunk: &str,
+) {
+    progress.on_model_stream_chunk(&model, chunk);
+    if !chunk.is_empty() {
+        streamed_models.insert(model);
+    }
 }
 
 /// Format a plan's content for display in a per-model streaming pane.

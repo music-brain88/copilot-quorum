@@ -67,35 +67,35 @@ pub trait LlmGateway: Send + Sync {
     /// Used for review sessions where the model should only produce text
     /// and must not trigger any side-effects (file writes, commands, etc.).
     ///
-    /// Default implementation delegates to `create_session_with_system_prompt`.
-    /// The Copilot adapter overrides this to send `availableTools: []`,
-    /// disabling CLI built-in tools.
+    /// There is no default implementation: every gateway states how it
+    /// creates this session, so a wrapper that forgets to pass it on fails to
+    /// compile instead of silently falling back to a session with tools (#359).
+    /// The Copilot adapter sends `availableTools: []`, disabling CLI built-in
+    /// tools. A provider without a text-only mode (Bedrock, test mocks)
+    /// delegates to `create_session_with_system_prompt`.
     async fn create_text_only_session(
         &self,
         model: &Model,
         system_prompt: &str,
-    ) -> Result<Box<dyn LlmSession>, GatewayError> {
-        self.create_session_with_system_prompt(model, system_prompt)
-            .await
-    }
+    ) -> Result<Box<dyn LlmSession>, GatewayError>;
 
     /// Create a new session with a stream observer for real-time chunk delivery.
     ///
     /// The observer receives each text chunk during streaming, enabling per-model
     /// live output in the TUI (Ensemble Planning, Quorum Discussion, etc.).
     ///
-    /// Default implementation ignores the observer and delegates to
-    /// [`create_session_with_system_prompt`](Self::create_session_with_system_prompt),
-    /// so existing providers (Bedrock, test mocks) work without changes.
+    /// There is no default implementation: a gateway that wraps another one
+    /// must pass the observer on, and a missing pass-through fails to compile
+    /// instead of silently dropping the observer (#359). A provider whose
+    /// sessions do not stream (Bedrock, test mocks) ignores the observer and
+    /// delegates to
+    /// [`create_session_with_system_prompt`](Self::create_session_with_system_prompt).
     async fn create_streaming_session(
         &self,
         model: &Model,
         system_prompt: &str,
-        _observer: StreamObserver,
-    ) -> Result<Box<dyn LlmSession>, GatewayError> {
-        self.create_session_with_system_prompt(model, system_prompt)
-            .await
-    }
+        observer: StreamObserver,
+    ) -> Result<Box<dyn LlmSession>, GatewayError>;
 
     /// Get available models
     async fn available_models(&self) -> Result<Vec<Model>, GatewayError>;
