@@ -831,7 +831,7 @@ fn chrono_lite_timestamp() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quorum_domain::{HilMode, Plan};
+    use quorum_domain::{HilMode, Plan, StreamContext};
 
     #[test]
     fn test_run_agent_error_cancelled() {
@@ -916,6 +916,9 @@ mod tests {
         Response(LlmResponse),
         /// Return an error
         Error(String),
+        /// Pass the text to the observer (if any), then return an error, like
+        /// a streaming session that fails after it streamed some text
+        StreamThenError { text: String, error: String },
     }
 
     /// Mock session that returns scripted responses in order
@@ -969,6 +972,10 @@ mod tests {
                 ScriptedResponse::Text(t) => LlmResponse::from_text(t),
                 ScriptedResponse::Response(r) => r,
                 ScriptedResponse::Error(e) => return Err(GatewayError::RequestFailed(e)),
+                ScriptedResponse::StreamThenError { text, error } => {
+                    self.stream(&text);
+                    return Err(GatewayError::RequestFailed(error));
+                }
             };
             self.stream(&response.text_content());
             Ok(response)
@@ -987,6 +994,10 @@ mod tests {
                 ScriptedResponse::Text(t) => t,
                 ScriptedResponse::Response(r) => r.text_content(),
                 ScriptedResponse::Error(e) => return Err(GatewayError::RequestFailed(e)),
+                ScriptedResponse::StreamThenError { text, error } => {
+                    self.stream(&text);
+                    return Err(GatewayError::RequestFailed(error));
+                }
             };
             self.stream(&text);
             Ok(text)
@@ -1227,8 +1238,16 @@ mod tests {
     struct TrackingProgress {
         phases: Mutex<Vec<AgentPhase>>,
         execution_confirmation_count: Mutex<usize>,
-        /// `(model, chunk)` of every `on_model_stream_chunk`, in order
-        stream_chunks: Mutex<Vec<(String, String)>>,
+        /// Every model stream callback with its model, in order
+        stream_log: Mutex<Vec<(String, StreamCall)>>,
+    }
+
+    /// A model stream callback that [`TrackingProgress`] received.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum StreamCall {
+        Start,
+        Chunk(String),
+        End,
     }
 
     impl TrackingProgress {
@@ -1236,7 +1255,7 @@ mod tests {
             Self {
                 phases: Mutex::new(Vec::new()),
                 execution_confirmation_count: Mutex::new(0),
-                stream_chunks: Mutex::new(Vec::new()),
+                stream_log: Mutex::new(Vec::new()),
             }
         }
 
@@ -1244,15 +1263,26 @@ mod tests {
             self.phases.lock().unwrap().contains(phase)
         }
 
-        /// Everything shown in the model's stream pane, in order.
-        fn streamed_text(&self, model: &Model) -> String {
+        /// The model's stream callbacks, in order.
+        fn stream_calls(&self, model: &Model) -> Vec<StreamCall> {
             let model = model.to_string();
-            self.stream_chunks
+            self.stream_log
                 .lock()
                 .unwrap()
                 .iter()
                 .filter(|(m, _)| *m == model)
-                .map(|(_, chunk)| chunk.as_str())
+                .map(|(_, call)| call.clone())
+                .collect()
+        }
+
+        /// Every chunk sent to the model's stream pane, joined in order.
+        fn streamed_text(&self, model: &Model) -> String {
+            self.stream_calls(model)
+                .into_iter()
+                .filter_map(|call| match call {
+                    StreamCall::Chunk(chunk) => Some(chunk),
+                    _ => None,
+                })
                 .collect()
         }
     }
@@ -1266,11 +1296,25 @@ mod tests {
             *self.execution_confirmation_count.lock().unwrap() += 1;
         }
 
-        fn on_model_stream_chunk(&self, model: &str, chunk: &str) {
-            self.stream_chunks
+        fn on_model_stream_start(&self, model: &str, _context: &StreamContext) {
+            self.stream_log
                 .lock()
                 .unwrap()
-                .push((model.to_string(), chunk.to_string()));
+                .push((model.to_string(), StreamCall::Start));
+        }
+
+        fn on_model_stream_chunk(&self, model: &str, chunk: &str) {
+            self.stream_log
+                .lock()
+                .unwrap()
+                .push((model.to_string(), StreamCall::Chunk(chunk.to_string())));
+        }
+
+        fn on_model_stream_end(&self, model: &str) {
+            self.stream_log
+                .lock()
+                .unwrap()
+                .push((model.to_string(), StreamCall::End));
         }
     }
 
@@ -2589,6 +2633,75 @@ mod tests {
             progress.streamed_text(&Model::ClaudeSonnet45),
             "Hi there! What do you need?"
         );
+    }
+
+    /// Builder where ClaudeHaiku45 streams some text and then fails on the
+    /// first attempt, and answers with `retry_response` on the retry.
+    /// ClaudeSonnet45 returns a plan on the first attempt.
+    fn ensemble_stream_then_fail_builder(retry_response: ScriptedResponse) -> FlowTestBuilder {
+        let mut builder = FlowTestBuilder::ensemble_fast().with_ensemble_plan_responses(vec![
+            (
+                Model::ClaudeHaiku45,
+                ScriptedResponse::StreamThenError {
+                    text: "Partial text from the failed attempt".into(),
+                    error: "transport closed".into(),
+                },
+            ),
+            (Model::ClaudeSonnet45, make_plan_response("Sonnet plan")),
+        ]);
+        // The retry creates a non-streaming session for ClaudeHaiku45.
+        builder
+            .gateway
+            .add_session(&Model::ClaudeHaiku45.to_string(), vec![retry_response]);
+        builder.gateway.stream_to_observer = true;
+        builder
+    }
+
+    /// Assert that the model's output is started over between the failed
+    /// attempt's text and the retry's result, and return the retry's chunk.
+    fn assert_output_started_over_before_retry_result(progress: &TrackingProgress) -> String {
+        let calls = progress.stream_calls(&Model::ClaudeHaiku45);
+        let [
+            StreamCall::Start,
+            StreamCall::Chunk(failed),
+            StreamCall::End,
+            StreamCall::Start,
+            StreamCall::Chunk(retried),
+            StreamCall::End,
+        ] = calls.as_slice()
+        else {
+            panic!("unexpected stream calls for the retried model: {calls:?}");
+        };
+        assert_eq!(failed, "Partial text from the failed attempt");
+        retried.clone()
+    }
+
+    #[tokio::test]
+    async fn test_ensemble_retry_plan_starts_the_output_over() {
+        // #359: the failed streaming attempt's text must not stay in the pane
+        // in front of the plan the retry returned.
+        let builder = ensemble_stream_then_fail_builder(make_plan_response("Haiku retry plan"));
+
+        let (result, progress) = builder.execute().await;
+
+        result.expect("should succeed with the plans");
+        let retried = assert_output_started_over_before_retry_result(&progress);
+        assert!(
+            retried.contains("Haiku retry plan"),
+            "the retry's chunk should be the plan summary, got: {retried}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ensemble_retry_text_starts_the_output_over() {
+        let builder =
+            ensemble_stream_then_fail_builder(ScriptedResponse::Text("Text from the retry".into()));
+
+        let (result, progress) = builder.execute().await;
+
+        result.expect("should succeed with the other model's plan");
+        let retried = assert_output_started_over_before_retry_result(&progress);
+        assert_eq!(retried, "Text from the retry");
     }
 
     #[tokio::test]
