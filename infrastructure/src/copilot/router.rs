@@ -227,7 +227,13 @@ mod stream_event {
 /// When no chunk arrived in the turn (a session created without
 /// `events.streaming`, or a CLI that does not stream), it comes from the
 /// whole `assistant.message`, or else from `assistant.turn_end`. A turn whose
-/// chunks arrived ignores its whole message, so the text is never doubled.
+/// chunks arrived ignores its whole message, and a turn whose text came from
+/// its whole message ignores the text of its `assistant.turn_end`, so the
+/// text is never doubled.
+///
+/// The text and turns of a sub-agent (events carrying `agentId`) are not part
+/// of this session's response: they change neither the text nor the state of
+/// the current turn.
 #[derive(Debug)]
 struct ResponseText {
     /// The prefix of the log lines, naming the read loop.
@@ -235,6 +241,8 @@ struct ResponseText {
     content: String,
     /// Bytes of the current turn's text that arrived as deltas.
     turn_delta_bytes: usize,
+    /// Whether the current turn's text came from a whole message.
+    turn_has_whole_message: bool,
 }
 
 impl ResponseText {
@@ -243,6 +251,7 @@ impl ResponseText {
             label,
             content: String::new(),
             turn_delta_bytes: 0,
+            turn_has_whole_message: false,
         }
     }
 
@@ -266,11 +275,25 @@ impl ResponseText {
         on_chunk: &mut impl FnMut(&str),
     ) -> bool {
         match event_type {
+            // The text and turns of a sub-agent are not part of this
+            // session's response.
+            stream_event::MESSAGE_DELTA
+            | "assistant.message"
+            | "assistant.message.completed"
+            | "assistant.turn_start"
+            | "assistant.turn_end"
+                if event.get(stream_event::AGENT_ID).is_some() =>
+            {
+                trace!("{}: sub-agent {} ignored", self.label, event_type);
+            }
             stream_event::MESSAGE_DELTA => self.on_message_delta(event, on_chunk),
             "assistant.message" | "assistant.message.completed" => {
                 self.on_whole_message(event, on_chunk)
             }
-            "assistant.turn_start" => self.turn_delta_bytes = 0,
+            "assistant.turn_start" => {
+                self.turn_delta_bytes = 0;
+                self.turn_has_whole_message = false;
+            }
             "assistant.turn_end" => self.on_turn_end(event, on_chunk),
             // Reasoning is not part of the message, and the other two carry no text.
             stream_event::REASONING_DELTA
@@ -289,11 +312,6 @@ impl ResponseText {
     }
 
     fn on_message_delta(&mut self, event: &serde_json::Value, on_chunk: &mut impl FnMut(&str)) {
-        // The text of a sub-agent is not part of this session's response.
-        if event.get(stream_event::AGENT_ID).is_some() {
-            trace!("{}: sub-agent delta ignored", self.label);
-            return;
-        }
         let chunk = event
             .get("data")
             .and_then(|data| data.get(stream_event::DELTA_CONTENT))
@@ -330,12 +348,15 @@ impl ResponseText {
             && !content.is_empty()
         {
             self.push(content, on_chunk);
+            self.turn_has_whole_message = true;
         }
     }
 
     fn on_turn_end(&mut self, event: &serde_json::Value, on_chunk: &mut impl FnMut(&str)) {
-        // Fallback: extract content from turn_end when no deltas were received
+        // Fallback: extract content from turn_end when the turn received
+        // neither deltas nor the text of a whole message
         if self.turn_delta_bytes == 0
+            && !self.turn_has_whole_message
             && let Some(text) = extract_event_text(event)
         {
             debug!(
@@ -2393,6 +2414,63 @@ mod tests {
 
         assert_eq!(chunks, vec!["Main"]);
         assert_eq!(text, "Main");
+    }
+
+    /// The same event as sent by a sub-agent, which carries `agentId` in the
+    /// envelope (`schemas/session-events.schema.json` of Copilot CLI 1.0.122).
+    fn from_sub_agent(
+        (event_type, mut event): (&'static str, serde_json::Value),
+    ) -> (&'static str, serde_json::Value) {
+        event[stream_event::AGENT_ID] = serde_json::json!("sub-1");
+        (event_type, event)
+    }
+
+    #[test]
+    fn sub_agent_turn_does_not_reset_the_parent_turn() {
+        // A sub-agent's turn_start must not make the parent's whole message
+        // look like the message of a turn without deltas.
+        let (chunks, text) = feed(&[
+            turn_start(),
+            message_delta("Main"),
+            from_sub_agent(turn_start()),
+            from_sub_agent(message_delta("Child")),
+            from_sub_agent(whole_message("Child")),
+            from_sub_agent(turn_end()),
+            whole_message("Main"),
+            turn_end(),
+        ]);
+
+        assert_eq!(chunks, vec!["Main"]);
+        assert_eq!(text, "Main");
+    }
+
+    #[test]
+    fn sub_agent_whole_message_stays_out_of_turn_without_deltas() {
+        // A session created without `events.streaming` receives no deltas, so
+        // a sub-agent's whole message must not be taken as the parent's text.
+        let (chunks, text) = feed(&[
+            turn_start(),
+            from_sub_agent(turn_start()),
+            from_sub_agent(whole_message("Child")),
+            from_sub_agent(turn_end()),
+            whole_message("Main"),
+            turn_end(),
+        ]);
+
+        assert_eq!(chunks, vec!["Main"]);
+        assert_eq!(text, "Main");
+    }
+
+    #[test]
+    fn turn_end_text_is_not_added_after_whole_message() {
+        let turn_end_with_text = (
+            "assistant.turn_end",
+            serde_json::json!({ "type": "assistant.turn_end", "data": { "content": "Hello" } }),
+        );
+        let (chunks, text) = feed(&[turn_start(), whole_message("Hello"), turn_end_with_text]);
+
+        assert_eq!(chunks, vec!["Hello"]);
+        assert_eq!(text, "Hello");
     }
 
     #[test]
