@@ -151,7 +151,17 @@ fn verdict_line(line: &str) -> Option<ReviewVerdict> {
 /// fence that opens with zero to three spaces of indentation and closes
 /// with a line of the same indentation passes, and so does a shorter marker
 /// line inside a fence (a fence of four backticks quoting a line of three).
-/// `VERDICT: REJECT` is read without this check.
+///
+/// The check also reads the response as no verdict in two more cases (PR
+/// #370 review). The first is a response with a lone carriage return (a
+/// `\r` not followed by `\n`): CommonMark ends a line there, but the
+/// tracking does not, so it can read two lines as one. A `\r\n` is still one
+/// line ending. The second is a `VERDICT: REJECT` line outside the check's
+/// fences: the tracking skipped it inside a fence it misjudged (for example
+/// one it closed on a marker indented four spaces, or padded with U+00A0 or
+/// U+3000), so the verdict lines really disagree. A `VERDICT: REJECT` quoted
+/// inside a fence that the check also sees does not block an approval.
+/// `VERDICT: REJECT` itself is read without this check.
 ///
 /// One misreading remains. A marker line inside an HTML block — a comment
 /// (`<!--` … ` ``` ` … `-->`) or a block started by a tag such as `<div>` —
@@ -289,6 +299,20 @@ impl CodeFence {
 /// fence; [`parse_review_verdict`] then reads the last line's
 /// `VERDICT: APPROVE` as no verdict.
 ///
+/// It also returns `false` in two more cases:
+///
+/// - The response holds a lone carriage return (a `\r` not followed by
+///   `\n`). CommonMark ends a line there, but [`str::lines`] does not, so
+///   both trackings would read two lines as one (```` "```\r    ```" ````).
+///   A `\r\n` is read as one line ending, as before.
+/// - A line outside this check's fences is a `VERDICT: REJECT` line. The
+///   simple tracking reads every verdict line it sees, and a rejection it saw
+///   would already have turned the approval into no verdict; so a rejection
+///   here is one it skipped inside a fence it misjudged — a marker line
+///   indented four or more spaces, or padded with whitespace such as U+00A0
+///   or U+3000 that its `trim` drops. A rejection quoted inside a fence this
+///   check also sees does not count.
+///
 /// "Indentation" counts the spaces at the start of a line, and a "blank"
 /// line holds nothing but spaces and tabs. Outside a fence, a line holding a
 /// marker run is read as ([`read_line_outside_fence`]):
@@ -308,11 +332,19 @@ impl CodeFence {
 /// a block started by a tag such as `<div>`) opens no fence in CommonMark,
 /// but this check reads it as an opening line.
 fn fences_read_reliably(response: &str) -> bool {
+    if has_lone_carriage_return(response) {
+        return false;
+    }
     let mut open: Option<ReliableFence> = None;
     for line in response.lines() {
         open = match open {
             None => match read_line_outside_fence(line) {
-                LineOutsideFence::Text => None,
+                LineOutsideFence::Text => match verdict_line(line) {
+                    // A rejection the simple tracking skipped inside a fence
+                    // it misjudged: the verdict lines disagree.
+                    Some(ReviewVerdict::Reject) => return false,
+                    Some(ReviewVerdict::Approve | ReviewVerdict::NoVerdict) | None => None,
+                },
                 LineOutsideFence::Opens(fence) => Some(fence),
                 LineOutsideFence::Unreliable => return false,
             },
@@ -324,6 +356,18 @@ fn fences_read_reliably(response: &str) -> bool {
         };
     }
     open.is_none()
+}
+
+/// Whether `response` holds a carriage return not followed by a line feed.
+///
+/// CommonMark ends a line at such a `\r`, but [`str::lines`] splits only at
+/// `\n` and `\r\n`, so [`fences_read_reliably`] cannot trust its lines.
+fn has_lone_carriage_return(response: &str) -> bool {
+    let bytes = response.as_bytes();
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
 }
 
 /// The first run of three or more backticks or tildes on a line: where it
@@ -1416,6 +1460,66 @@ Here is my evaluation:
                 "{response:?}"
             );
         }
+    }
+
+    // ==================== parse_review_verdict: line endings (PR #370 review) ====================
+
+    #[test]
+    fn test_review_verdict_lone_carriage_return_is_no_verdict() {
+        // CommonMark ends the first line at the lone CR, so the indented
+        // marker is fence content and the last line is inside the fence;
+        // `str::lines` reads the two marker runs as one line.
+        let response = "```\r    ```\nVERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+        assert!(!fences_read_reliably("Looks fine.\r\nOK\r"));
+    }
+
+    #[test]
+    fn test_review_verdict_crlf_response_is_read() {
+        let response = "Checked the call site:\r\n\r\n```rust\r\nlet n = parse(s)?;\r\n```\r\n\r\nVERDICT: APPROVE\r\n";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Approve);
+        let response = "Step 2 deletes the backup.\r\n\r\nVERDICT: REJECT\r\n";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::Reject);
+    }
+
+    // ==================== parse_review_verdict: rejections the simple tracking hides (PR #370 review) ====================
+
+    /// A response with a rejection between two fences whose middle lines
+    /// (`mid`) the simple tracking reads as closing lines. CommonMark reads
+    /// `mid` as fence content, so the rejection is outside any fence and
+    /// disagrees with the last line.
+    fn rejection_between_fences(mid: &str) -> String {
+        format!("```\n{mid}\n```\nVERDICT: REJECT\n```\n{mid}\n```\n\nVERDICT: APPROVE")
+    }
+
+    #[test]
+    fn test_review_verdict_rejection_hidden_by_misjudged_fence_is_no_verdict() {
+        for mid in [
+            // A marker indented four spaces.
+            "    ```",
+            // A marker padded with U+00A0 (no-break space) after or before it.
+            "```\u{00A0}",
+            "\u{00A0}```",
+            // A marker padded with U+3000 (ideographic space) after or before it.
+            "```\u{3000}",
+            "\u{3000}```",
+        ] {
+            let response = rejection_between_fences(mid);
+            assert_eq!(
+                parse_review_verdict(&response),
+                ReviewVerdict::NoVerdict,
+                "{response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_review_verdict_rejection_outside_code_span_line_blocks_approval() {
+        // A one-line code span outside any fence is still a verdict line, so
+        // the check sees this rejection; the simple tracking sees it too.
+        let response = "```x```\n```VERDICT: REJECT```\n\nVERDICT: APPROVE";
+        assert_eq!(parse_review_verdict(response), ReviewVerdict::NoVerdict);
+        assert!(!fences_read_reliably(response));
     }
 
     // ==================== fences_read_reliably: rule boundaries (#362) ====================
