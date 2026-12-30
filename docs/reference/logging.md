@@ -131,9 +131,28 @@ struct JsonlConversationLogger {
 
 ```rust
 let logger = JsonlConversationLogger::new("path/to/conversation.jsonl");
-// → 親ディレクトリを自動作成
+// → 無い親ディレクトリを 0700 で作成（既に在る親の権限は変えない）
+// → ファイルを新規に 0600 で作成。同じ名前のファイルかシンボリックリンクが在れば開かずに None
 // → ファイル作成失敗時は None を返す（panic しない）
 ```
+
+### ログのファイルとディレクトリの権限
+
+ログのファイルには、プロンプトの全文が書かれます。会話ログ（`.conversation.jsonl`）に加えて、通常のログ（`.log`）にも、既定の水準（`debug`）でプロンプトの全文が書かれます。このため copilot-quorum は、ログを持ち主だけが読める権限で作ります（#373）。
+
+| 対象 | 権限 | 扱い |
+|------|------|------|
+| 会話ログ・通常のログのファイル | `0600` | 作るときに権限を指定します（作った後に `chmod` しません）。同じ名前のファイルかシンボリックリンクが既に在るときは、それを開かず、警告を出してそのファイルのログなしで続けます |
+| 既定の置き場（`~/.local/share/copilot-quorum/logs` など）が無いとき | `0700` | 無い親のディレクトリも `0700` で作ります |
+| 既定の置き場が既に在り、権限が広いとき | `0700` に直す | 古いバージョンが `0755` で作った置き場を、起動時に `0700` に直します。置き場の中の既存のファイルの権限は 1 つずつ変えません（ディレクトリの権限で守ります） |
+| 既定の置き場がシンボリックリンクのとき | 変えない | リンク先の権限は変えません。リンク先の権限が広ければ、stderr に警告を出します |
+| `--log-dir` で指定したディレクトリが無いとき | `0700` | 新しく作ります |
+| `--log-dir` で指定したディレクトリが既に在るとき | 変えない | 権限は変えません。権限が広ければ、stderr に警告を 1 回出します |
+
+- 「権限が広い」とは、group か other の権限のビットが 1 つでも立っていることです（`mode & 0o077 != 0`）。数の大小では決めないので、`0555` も、書き込みのビットだけが立っている `0720` も、広いと読みます。
+- 既定の置き場の権限は、最後の成分のリンクを辿らない形（`O_NOFOLLOW | O_DIRECTORY`）で開いた同じ記述子に対して読み、直します。
+- ディレクトリの用意（既定の置き場の権限を直す操作を含む）に失敗したときは、警告を出して、ファイルのログなしで続けます（panic しません）。
+- 実装は `infrastructure/src/logging/permissions.rs` の `prepare_log_dir` と `create_private_log_file` です。
 
 ---
 
@@ -301,6 +320,7 @@ cast 票を数える利用者は `approve` と `reject` だけを数える（除
 | `application/src/ports/conversation_logger.rs` | ConversationLogger trait, ConversationEvent, NoConversationLogger |
 | `infrastructure/src/logging/mod.rs` | Module re-exports |
 | `infrastructure/src/logging/jsonl_logger.rs` | JsonlConversationLogger (JSONL 実装) |
+| `infrastructure/src/logging/permissions.rs` | ログのディレクトリ（0700）とファイル（0600）を用意する `prepare_log_dir` / `create_private_log_file` |
 
 
 ## Related / 関連

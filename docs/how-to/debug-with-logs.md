@@ -37,6 +37,20 @@ copilot-quorum --log-dir ./my-logs "Your task"
 copilot-quorum --no-log-file "Your task"
 ```
 
+ログのファイルにはプロンプトの全文が書かれるため、copilot-quorum はログを持ち主だけが読める権限で作ります。
+
+- ログのファイル（`.log` と `.conversation.jsonl`）は `0600` で作られます。
+- 既定の置き場（`~/.local/share/copilot-quorum/logs`）は `0700` で作られます。古いバージョンが作った置き場が `0755` などの広い権限で在るときは、起動時に `0700` に直されます。
+- `--log-dir` に既に在るディレクトリを渡したときは、copilot-quorum はその権限を変えません。権限が広い（group か other のビットが立っている）ときは、stderr に次のような警告が 1 回出ます。必要なら自分で `chmod 700 <ディレクトリ>` を実行してください。
+
+```
+Warning: Log directory ./my-logs is accessible by other users (mode 755). Log files contain the full text of prompts; consider `chmod 700 ./my-logs`.
+```
+
+- `--log-dir` に無いディレクトリを渡したときは、copilot-quorum がそのディレクトリを `0700` で作ります。
+
+詳細は [Logging リファレンスの「ログのファイルとディレクトリの権限」](../reference/logging.md#ログのファイルとディレクトリの権限) を参照してください。
+
 ---
 
 ## Which log to look at / どのログを見るべきか
