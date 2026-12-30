@@ -138,9 +138,9 @@ fn verdict_line(line: &str) -> Option<ReviewVerdict> {
 /// more spaces as a fence line. When it misjudges a fence, the last line's
 /// verdict can be lost (no verdict). It can also be gained: a fence the
 /// tracking does not see, or closes too early, can hold a last line that
-/// CommonMark puts inside a code block (#362). So a `VERDICT: APPROVE` on
-/// the last line counts only when the response's fences pass a stricter
-/// check (`fences_read_reliably`). The check reads the response as no
+/// CommonMark puts inside a code block (#362, #377). So a `VERDICT: APPROVE`
+/// on the last line counts only when the response passes a stricter check
+/// (`fences_read_reliably`). The check reads the response as no
 /// verdict when it holds a line with three or more backticks or tildes whose
 /// CommonMark reading depends on that nesting or indentation, or when the
 /// response ends inside a fence. Such lines are a marker after a list marker
@@ -163,19 +163,32 @@ fn verdict_line(line: &str) -> Option<ReviewVerdict> {
 /// inside a fence that the check also sees does not block an approval.
 /// `VERDICT: REJECT` itself is read without this check.
 ///
-/// One misreading remains. A marker line inside an HTML block — a comment
-/// (`<!--` … ` ``` ` … `-->`) or a block started by a tag such as `<div>` —
-/// opens no fence in CommonMark, but both the tracking and the check read it
-/// as an opening line. They then read the next marker line, which opens a
-/// fence in CommonMark, as its closing line, so a `VERDICT: APPROVE` inside
-/// that fence is still an approval.
+/// The check also reads the response as no verdict when, outside its
+/// fences, a line can start an HTML block (#377): what is left of the line
+/// after stripping, again and again, leading spaces and tabs and container
+/// markers (`>`, with or without a space after it, and a list marker `-`,
+/// `+`, `*`, `1.` or `1)` followed by a space or a tab) starts with `<`. A
+/// marker line inside an HTML block — a comment (`<!--` … ` ``` ` … `-->`)
+/// or a block started by a tag such as `<div>` — opens no fence in
+/// CommonMark, but both trackings read it as an opening line, and then read
+/// the next marker line, which opens a fence in CommonMark, as its closing
+/// line. The check does not follow HTML blocks, so it reads every response
+/// that may hold one as no verdict. This also catches HTML that holds no
+/// marker line (`<details>`) and an autolink at the start of a line
+/// (`<https://example.com>`), which starts no HTML block in CommonMark. A
+/// `<` inside a fence the check also sees, or in the middle of a line
+/// (`a < b`, `` `Vec<T>` ``, `- x < 3`), does not block an approval.
+/// Compared with cmark 0.31.2 over responses built from a fixed set of
+/// candidate lines, no approval this function reads has its last line
+/// inside a code block in CommonMark; the result holds only for those
+/// candidate lines.
 ///
 /// # Returns
 ///
 /// - [`ReviewVerdict::Approve`] when the last non-empty line is a
 ///   `VERDICT: APPROVE` line outside any fence, no verdict line outside a
-///   fence disagrees with it, and the response's fences pass the stricter
-///   check above
+///   fence disagrees with it, and the response passes the stricter check
+///   above
 /// - [`ReviewVerdict::Reject`] when the last non-empty line is a
 ///   `VERDICT: REJECT` line outside any fence, and no verdict line outside a
 ///   fence disagrees with it
@@ -183,7 +196,8 @@ fn verdict_line(line: &str) -> Option<ReviewVerdict> {
 ///   non-empty line (e.g. a preamble followed by tool calls written out as
 ///   text, or a verdict followed by more text), the last line inside a
 ///   fence, verdict lines that disagree, or a `VERDICT: APPROVE` in a
-///   response whose fences fail the stricter check
+///   response that fails the stricter check (its fences, or a line that can
+///   start an HTML block)
 ///
 /// # Examples
 ///
@@ -288,7 +302,8 @@ impl CodeFence {
     }
 }
 
-/// Whether the fences of `response` can be trusted for an approval (#362).
+/// Whether the fences of `response` can be trusted for an approval (#362,
+/// #377).
 ///
 /// [`CodeFence`] does not follow list items, block quotes or HTML blocks, so
 /// it can misjudge where a fence ends and expose a `VERDICT: APPROVE` that
@@ -299,7 +314,7 @@ impl CodeFence {
 /// fence; [`parse_review_verdict`] then reads the last line's
 /// `VERDICT: APPROVE` as no verdict.
 ///
-/// It also returns `false` in two more cases:
+/// It also returns `false` in three more cases:
 ///
 /// - The response holds a lone carriage return (a `\r` not followed by
 ///   `\n`). CommonMark ends a line there, but [`str::lines`] does not, so
@@ -312,10 +327,22 @@ impl CodeFence {
 ///   indented four or more spaces, or padded with whitespace such as U+00A0
 ///   or U+3000 that its `trim` drops. A rejection quoted inside a fence this
 ///   check also sees does not count.
+/// - A line outside this check's fences can start an HTML block
+///   ([`may_start_html_block`]). Neither tracking follows HTML blocks, and a
+///   marker line inside one opens no fence in CommonMark, so both would read
+///   it as an opening line and the next marker line as its closing line
+///   (#377). The test is broader than CommonMark's start conditions: it
+///   also catches a line such as `<https://example.com>`, an autolink that
+///   starts no HTML block.
 ///
 /// "Indentation" counts the spaces at the start of a line, and a "blank"
-/// line holds nothing but spaces and tabs. Outside a fence, a line holding a
-/// marker run is read as ([`read_line_outside_fence`]):
+/// line holds nothing but spaces and tabs. Outside a fence, a line is read
+/// as ([`read_line_outside_fence`]):
+///
+/// - unreliable when it can start an HTML block, whether or not it holds a
+///   marker run (`<!--` alone, `- <!--`, `> <div>`).
+///
+/// Otherwise, a line holding a marker run is read as:
 ///
 /// - a one-line code span when the first run is backticks followed by
 ///   another backtick on the same line (```` ```x``` ````). CommonMark reads
@@ -328,9 +355,11 @@ impl CodeFence {
 ///
 /// Inside a fence, a line is read by [`ReliableFence::read_line`].
 ///
-/// One misreading remains: a marker line inside an HTML block (a comment, or
-/// a block started by a tag such as `<div>`) opens no fence in CommonMark,
-/// but this check reads it as an opening line.
+/// No misreading of an HTML block is known to remain. Compared with cmark
+/// 0.31.2 over responses built from a fixed set of candidate lines (HTML
+/// lines after container markers and indentation included), no response
+/// passed this check while CommonMark put its last line inside a code block
+/// (#377). The result holds only for those candidate lines.
 fn fences_read_reliably(response: &str) -> bool {
     if has_lone_carriage_return(response) {
         return false;
@@ -411,12 +440,18 @@ enum LineOutsideFence {
     Text,
     /// An opening line with zero to three spaces of indentation
     Opens(ReliableFence),
-    /// A marker run whose reading depends on list, quote or indentation
+    /// A marker run whose reading depends on list, quote or indentation, or
+    /// a line that can start an HTML block
     Unreliable,
 }
 
 /// Read `line`, outside any fence, as described in [`fences_read_reliably`].
 fn read_line_outside_fence(line: &str) -> LineOutsideFence {
+    // Checked before the marker run, so that a line with no run, such as
+    // `<!--` alone, is still caught (#377).
+    if may_start_html_block(line) {
+        return LineOutsideFence::Unreliable;
+    }
     let Some(run) = MarkerRun::first_in(line) else {
         return LineOutsideFence::Text;
     };
@@ -433,6 +468,51 @@ fn read_line_outside_fence(line: &str) -> LineOutsideFence {
         })
     } else {
         LineOutsideFence::Unreliable
+    }
+}
+
+/// Whether `line`, outside any fence, can start an HTML block (#377).
+///
+/// The line can when what is left after stripping, again and again, leading
+/// spaces and tabs and container markers starts with `<`. The container
+/// markers are a block quote's `>` (with or without a space after it, since
+/// CommonMark reads `><!--` as a quote), and a list marker followed by a
+/// space or a tab: `-`, `+` or `*`, or one to nine digits followed by `.` or
+/// `)`. Every leading space is stripped, four or more included, so that a
+/// line in a nested list item is not missed.
+///
+/// The test is deliberately broader than CommonMark's start conditions for
+/// HTML blocks: it does not follow the blocks, so a line it cannot rule out
+/// makes the approval no verdict. An autolink at the start of a line
+/// (`<https://example.com>`) starts no HTML block in CommonMark but is caught
+/// too.
+fn may_start_html_block(line: &str) -> bool {
+    let mut rest = line;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t']);
+        rest = match (rest.strip_prefix('>'), list_marker_len(rest)) {
+            (Some(after_quote), _) => after_quote,
+            (None, Some(len)) => &rest[len..],
+            (None, None) => return rest.starts_with('<'),
+        };
+    }
+}
+
+/// The byte length of the list marker `rest` starts with, when a space or a
+/// tab follows it: `-`, `+` or `*`, or one to nine digits followed by `.` or
+/// `)`. Used by [`may_start_html_block`].
+fn list_marker_len(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    let len = match (digits, bytes.first(), bytes.get(digits)) {
+        (0, Some(b'-' | b'+' | b'*'), _) => 1,
+        (1..=9, _, Some(b'.' | b')')) => digits + 1,
+        _ => return None,
+    };
+    // The marker is ASCII, so `len` is a char boundary of `rest`.
+    match bytes.get(len) {
+        Some(b' ' | b'\t') => Some(len),
+        Some(_) | None => None,
     }
 }
 
@@ -1443,20 +1523,95 @@ Here is my evaluation:
     }
 
     #[test]
-    fn test_review_verdict_fence_in_html_block_is_a_known_misreading() {
+    fn test_review_verdict_fence_in_html_block_is_no_verdict() {
         // CommonMark opens no fence inside the HTML block (a comment, or a
         // `</div>` block that runs to the blank line), so the fourth line
         // opens one that holds the last line. Both fence trackings read the
         // second line as the opening line and the fourth as its closing
-        // line, so these approvals are still read (documented on
-        // `parse_review_verdict`).
+        // line; the stricter check now reads a line that can start an HTML
+        // block as unreliable, so these approvals are no verdict (#377).
         for response in [
+            // Issue #377.
             "<!--\n```\n-->\n```\nVERDICT: APPROVE",
+            // A `</div>` block that runs to the blank line.
             "</div>\n```\n\n```\nVERDICT: APPROVE",
+            // A comment in a list item.
+            "- <!--\n  ```\n  -->\n  ```\n  VERDICT: APPROVE",
+            // A comment in an ordered list item.
+            "1. <!--\n   ```\n   -->\n   ```\n   VERDICT: APPROVE",
+            // A comment indented three spaces.
+            "   <!--\n```\n-->\n```\nVERDICT: APPROVE",
+        ] {
+            assert_eq!(
+                parse_review_verdict(response),
+                ReviewVerdict::NoVerdict,
+                "{response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_review_verdict_approval_with_line_that_can_start_html_block_is_no_verdict() {
+        // Each line below can start an HTML block (or, for the autolink,
+        // starts with `<` after its container markers), so the stricter
+        // check reads the approval as no verdict even with no marker line
+        // (#377).
+        for response in [
+            // A `<details>` block outside any fence.
+            "<details>\n<summary>Log</summary>\n\nAll green.\n\n</details>\n\nVERDICT: APPROVE",
+            // An autolink at the start of a line: CommonMark starts no HTML
+            // block here, but the check does not tell it apart.
+            "<https://example.com> documents the API.\n\nVERDICT: APPROVE",
+            // A block quote with no space before the HTML line.
+            "><details>\n\nVERDICT: APPROVE",
+            // Stacked containers, a tab after a list marker, and deep
+            // indentation in a nested list.
+            "> - <!-- note -->\n\nVERDICT: APPROVE",
+            "-\t<div>\n\nVERDICT: APPROVE",
+            "- a\n  - b\n\n      <div>\n\nVERDICT: APPROVE",
+            "1) <p>\n\nVERDICT: APPROVE",
+        ] {
+            assert_eq!(
+                parse_review_verdict(response),
+                ReviewVerdict::NoVerdict,
+                "{response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_review_verdict_approval_with_angle_bracket_not_at_line_start_is_approve() {
+        // `<` only inside a fence, in the middle of a line, or nowhere: the
+        // approval is read as before (#377).
+        for response in [
+            // A `<div>` line inside a fence that closes on the same marker.
+            "```html\n<div>\n  <!-- x -->\n</div>\n```\n\nVERDICT: APPROVE",
+            // `<` in the middle of a text line.
+            "Check that a < b holds.\n\nReturns `Vec<T>` now.\n\nVERDICT: APPROVE",
+            // `<` in the middle of a list item.
+            "- 条件は x < 3 である\n- 1. は Option<u8> を返す\n\nVERDICT: APPROVE",
+            // No `<` at all.
+            "Looks good.\n\n```\ncargo test\n```\n\nVERDICT: APPROVE",
         ] {
             assert_eq!(
                 parse_review_verdict(response),
                 ReviewVerdict::Approve,
+                "{response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_review_verdict_rejection_with_line_that_can_start_html_block_is_reject() {
+        // A rejection is read without the stricter check (#377).
+        for response in [
+            "<!--\n```\n-->\n```\nVERDICT: REJECT",
+            "<details>\n\nMissing tests.\n\n</details>\n\nVERDICT: REJECT",
+            "- <!--\n  ```\n  -->\n  ```\n  VERDICT: REJECT",
+        ] {
+            assert_eq!(
+                parse_review_verdict(response),
+                ReviewVerdict::Reject,
                 "{response:?}"
             );
         }
