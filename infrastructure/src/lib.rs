@@ -24,7 +24,9 @@ pub use copilot::{
     router::MessageRouter,
     session::CopilotSession,
 };
-pub use logging::JsonlConversationLogger;
+pub use logging::{
+    JsonlConversationLogger, LogDirKind, LogDirOutcome, create_private_log_file, prepare_log_dir,
+};
 #[cfg(feature = "bedrock")]
 pub use providers::bedrock::BedrockProviderAdapter;
 pub use providers::{

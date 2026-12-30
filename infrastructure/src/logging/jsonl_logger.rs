@@ -3,6 +3,7 @@
 //! Each [`ConversationEvent`] is serialized as a single JSON line with a
 //! `type` field and `timestamp`, appended to the file via a buffered writer.
 
+use super::permissions::{create_private_log_file, create_private_parent_dirs};
 use quorum_application::ports::conversation_logger::{ConversationEvent, ConversationLogger};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -21,23 +22,24 @@ pub struct JsonlConversationLogger {
 impl JsonlConversationLogger {
     /// Create a new logger writing to the given path.
     ///
-    /// Creates the file (and parent directories) if they don't exist.
+    /// Missing parent directories are created with mode `0700`; existing
+    /// parents are left unchanged. The file is created new with mode `0600`
+    /// (see [`create_private_log_file`]): if an entry with that name already
+    /// exists (a file or a symlink), it is not opened and `None` is returned.
     /// Returns `None` if the file cannot be created.
     pub fn new(path: impl AsRef<Path>) -> Option<Self> {
         let path = path.as_ref();
 
-        if let Some(parent) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
+        if let Err(e) = create_private_parent_dirs(path) {
             warn!(
-                "Could not create conversation log directory {}: {}",
-                parent.display(),
+                "Could not create conversation log directory for {}: {}",
+                path.display(),
                 e
             );
             return None;
         }
 
-        let file = match File::create(path) {
+        let file = match create_private_log_file(path) {
             Ok(f) => f,
             Err(e) => {
                 warn!(
@@ -186,6 +188,48 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(content.trim()).unwrap();
         assert_eq!(value["type"], "simple_event");
         assert_eq!(value["data"], "just a string");
+    }
+
+    #[test]
+    fn test_jsonl_logger_creates_missing_parent_0700_and_file_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("new-parent");
+        let path = parent.join("test.conversation.jsonl");
+
+        let logger = JsonlConversationLogger::new(&path).unwrap();
+        drop(logger);
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&parent), 0o700);
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    #[test]
+    fn test_jsonl_logger_keeps_existing_parent_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("existing-parent");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = parent.join("test.conversation.jsonl");
+
+        let logger = JsonlConversationLogger::new(&path).unwrap();
+        drop(logger);
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&parent), 0o755);
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    #[test]
+    fn test_jsonl_logger_does_not_open_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.conversation.jsonl");
+        std::fs::write(&path, "previous content").unwrap();
+
+        assert!(JsonlConversationLogger::new(&path).is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous content");
     }
 
     #[test]
