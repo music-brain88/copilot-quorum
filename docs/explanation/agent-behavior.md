@@ -137,7 +137,7 @@ HTML のブロックを追わないので、`<details>` の行や行頭が自動
 なります。フェンスの中の `<` の行と、行の途中の `<`（`a < b` や `` `Vec<T>` ``）は、承認を妨げません。
 headless の `review` は、同じ応答を `no_verdict` の票にします。`VERDICT: REJECT` は、この検査をせずに今までどおり読みます。
 実装担当が CommonMark の参照実装 cmark 0.31.2 と突き合わせたところ、この関数が承認として読み、cmark では最後の行がコードブロックの
-中に在る応答は 0 件でした。この 0 件は、PR #PRNUM の本文に書いた候補の行から作った応答の範囲での結果です。検査の決まりの一覧は
+中に在る応答は 0 件でした。この 0 件は、PR #385 の本文に書いた候補の行から作った応答の範囲での結果です。検査の決まりの一覧は
 [ヘッドレスで PR/diff レビューを実行する](../how-to/review-a-pr.md) の「フェンスの読み違いへの備え」にあります。
 
 実装: `application/src/use_cases/run_agent/review.rs` — `review_plan()`, `agent_review_vote()`, `query_model_for_review()`
