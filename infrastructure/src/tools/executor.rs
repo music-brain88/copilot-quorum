@@ -32,7 +32,7 @@ use quorum_domain::tool::{
 
 use quorum_application::ports::scripting_engine::CustomToolDef;
 
-use super::{command, custom_provider::CustomToolProvider, file, search};
+use super::{command, custom_provider::CustomToolProvider, file, project_root::ReadRoot, search};
 
 /// Executor that runs tools on the local machine.
 ///
@@ -46,6 +46,14 @@ use super::{command, custom_provider::CustomToolProvider, file, search};
 /// | [`new()`](Self::new) | All tools (5 + 2 web) | Full agent execution |
 /// | [`read_only()`](Self::read_only) | Read-only tools only | Context gathering phase |
 /// | [`with_tools()`](Self::with_tools) | Custom [`ToolSpec`] | Testing / specialized setups |
+///
+/// # Project Root (Issue #372)
+///
+/// [`with_working_dir()`](Self::with_working_dir) also fixes the project root
+/// for the read tools (`read_file`, `glob_search`, `grep_search`): they only
+/// read paths inside it, and resolve relative paths against it. An executor
+/// without a working directory, or whose working directory cannot be
+/// canonicalized, refuses the read tools.
 ///
 /// # Custom Tools
 ///
@@ -61,8 +69,12 @@ use super::{command, custom_provider::CustomToolProvider, file, search};
 pub struct LocalToolExecutor {
     /// Available tools
     tool_spec: ToolSpec,
-    /// Working directory for commands (None = current directory)
+    /// Working directory for `run_command` and custom tools, passed as given
+    /// (None = current directory)
     working_dir: Option<String>,
+    /// Project root for the read tools, canonicalized from `working_dir`
+    /// when it was set (Issue #372)
+    read_root: ReadRoot,
     /// Custom tool provider for user-defined tools
     custom_provider: Option<CustomToolProvider>,
     /// HTTP client for web tools (only available with web-tools feature)
@@ -79,6 +91,7 @@ impl LocalToolExecutor {
         Self {
             tool_spec: super::default_tool_spec(),
             working_dir: None,
+            read_root: ReadRoot::Unset,
             custom_provider: None,
             #[cfg(feature = "web-tools")]
             http_client: reqwest::Client::builder()
@@ -96,6 +109,7 @@ impl LocalToolExecutor {
         Self {
             tool_spec: super::read_only_tool_spec(),
             working_dir: None,
+            read_root: ReadRoot::Unset,
             custom_provider: None,
             #[cfg(feature = "web-tools")]
             http_client: reqwest::Client::builder()
@@ -110,6 +124,7 @@ impl LocalToolExecutor {
         Self {
             tool_spec,
             working_dir: None,
+            read_root: ReadRoot::Unset,
             custom_provider: None,
             #[cfg(feature = "web-tools")]
             http_client: reqwest::Client::builder()
@@ -119,9 +134,15 @@ impl LocalToolExecutor {
         }
     }
 
-    /// Set the working directory for commands
+    /// Set the working directory.
+    ///
+    /// `run_command` and custom tools receive the value as given. The read
+    /// tools are confined to its canonical form, fixed here: a later change
+    /// of the process's current directory does not move it (Issue #372).
     pub fn with_working_dir(mut self, dir: impl Into<String>) -> Self {
-        self.working_dir = Some(dir.into());
+        let dir = dir.into();
+        self.read_root = ReadRoot::from_dir(&dir);
+        self.working_dir = Some(dir);
         self
     }
 
@@ -183,7 +204,7 @@ impl LocalToolExecutor {
 
         // Execute the appropriate tool
         match call.tool_name.as_str() {
-            file::READ_FILE => file::execute_read_file(call),
+            file::READ_FILE => self.read_root.run(call, file::execute_read_file),
             file::WRITE_FILE => file::execute_write_file(call),
             command::RUN_COMMAND => {
                 // Inject working directory if set and not already specified
@@ -197,8 +218,8 @@ impl LocalToolExecutor {
                     command::execute_run_command(call)
                 }
             }
-            search::GLOB_SEARCH => search::execute_glob_search(call),
-            search::GREP_SEARCH => search::execute_grep_search(call),
+            search::GLOB_SEARCH => self.read_root.run(call, search::execute_glob_search),
+            search::GREP_SEARCH => self.read_root.run(call, search::execute_grep_search),
             _ => ToolResult::failure(
                 &call.tool_name,
                 ToolError::execution_failed(format!(
@@ -368,11 +389,12 @@ mod tests {
 
     #[test]
     fn test_executor_read_file() {
-        let mut temp_file = NamedTempFile::new().unwrap();
+        let temp_dir = tempdir().unwrap();
+        let mut temp_file = NamedTempFile::new_in(temp_dir.path()).unwrap();
         writeln!(temp_file, "test content").unwrap();
         let path = temp_file.path().to_str().unwrap();
 
-        let executor = LocalToolExecutor::new();
+        let executor = LocalToolExecutor::new().with_working_dir(temp_dir.path().to_str().unwrap());
         let call = ToolCall::new("read_file").with_arg("path", path);
         let result = executor.execute_sync(&call);
 
@@ -423,16 +445,149 @@ mod tests {
 
     #[tokio::test]
     async fn test_executor_async() {
-        let mut temp_file = NamedTempFile::new().unwrap();
+        let temp_dir = tempdir().unwrap();
+        let mut temp_file = NamedTempFile::new_in(temp_dir.path()).unwrap();
         writeln!(temp_file, "async content").unwrap();
         let path = temp_file.path().to_str().unwrap();
 
-        let executor = LocalToolExecutor::new();
+        let executor = LocalToolExecutor::new().with_working_dir(temp_dir.path().to_str().unwrap());
         let call = ToolCall::new("read_file").with_arg("path", path);
         let result = executor.execute(&call).await;
 
         assert!(result.is_success());
         assert!(result.output().unwrap().contains("async content"));
+    }
+
+    /// #372: without a project root, the read tools are refused.
+    #[test]
+    fn test_executor_without_root_refuses_read_tools() {
+        let temp_dir = tempdir().unwrap();
+        fs::write(temp_dir.path().join("a.txt"), "content").unwrap();
+        let file = temp_dir.path().join("a.txt");
+        let dir = temp_dir.path().to_str().unwrap();
+        let calls = [
+            ToolCall::new("read_file").with_arg("path", file.to_str().unwrap()),
+            ToolCall::new("glob_search")
+                .with_arg("pattern", "*.txt")
+                .with_arg("base_dir", dir),
+            ToolCall::new("grep_search")
+                .with_arg("pattern", "content")
+                .with_arg("path", dir),
+        ];
+
+        let unset = LocalToolExecutor::new();
+        let unresolved = LocalToolExecutor::new().with_working_dir("/no/such/dir/for/issue-372");
+        for call in &calls {
+            let result = unset.execute_sync(call);
+            assert!(!result.is_success(), "{}", call.tool_name);
+            assert!(
+                result
+                    .error()
+                    .unwrap()
+                    .message
+                    .contains("project root is not set"),
+                "{}",
+                result.error().unwrap().message
+            );
+
+            let result = unresolved.execute_sync(call);
+            assert!(!result.is_success(), "{}", call.tool_name);
+            assert!(
+                result
+                    .error()
+                    .unwrap()
+                    .message
+                    .contains("could not be resolved"),
+                "{}",
+                result.error().unwrap().message
+            );
+        }
+
+        let rooted = LocalToolExecutor::new().with_working_dir(dir);
+        for call in &calls {
+            let result = rooted.execute_sync(call);
+            assert!(
+                result.is_success(),
+                "{}: {:?}",
+                call.tool_name,
+                result.error()
+            );
+        }
+    }
+
+    /// #372: the read tools use the root fixed by `with_working_dir`, and
+    /// refuse paths outside it.
+    #[test]
+    fn test_executor_read_tools_confined_to_working_dir() {
+        let temp_dir = tempdir().unwrap();
+        let proj = temp_dir.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("inside.txt"), "inside").unwrap();
+        fs::write(temp_dir.path().join("outside.txt"), "SECRET-372").unwrap();
+        let executor = LocalToolExecutor::new().with_working_dir(proj.to_str().unwrap());
+
+        let result =
+            executor.execute_sync(&ToolCall::new("read_file").with_arg("path", "inside.txt"));
+        assert_eq!(result.output(), Some("inside"));
+
+        let outside = temp_dir.path().join("outside.txt");
+        let result = executor
+            .execute_sync(&ToolCall::new("read_file").with_arg("path", outside.to_str().unwrap()));
+        assert!(!result.is_success());
+        assert!(
+            result
+                .error()
+                .unwrap()
+                .message
+                .contains("outside the project root")
+        );
+    }
+
+    /// #372: an executor whose working directory is a symbolic link reads
+    /// absolute paths that start with the link.
+    #[cfg(unix)]
+    #[test]
+    fn test_executor_working_dir_through_symlink() {
+        let temp_dir = tempdir().unwrap();
+        let proj = temp_dir.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("inside.txt"), "inside").unwrap();
+        let link = temp_dir.path().join("proj_link");
+        std::os::unix::fs::symlink(&proj, &link).unwrap();
+        let executor = LocalToolExecutor::new().with_working_dir(link.to_str().unwrap());
+
+        let path = link.join("inside.txt");
+        let result = executor
+            .execute_sync(&ToolCall::new("read_file").with_arg("path", path.to_str().unwrap()));
+        assert_eq!(result.output(), Some("inside"), "{:?}", result.error());
+
+        let result = executor.execute_sync(
+            &ToolCall::new("glob_search")
+                .with_arg("pattern", "*.txt")
+                .with_arg("base_dir", link.to_str().unwrap()),
+        );
+        assert_eq!(result.output(), Some(path.to_str().unwrap()));
+    }
+
+    /// #372: `run_command` (and custom tools) still receive the working
+    /// directory exactly as given; only the read tools' root is canonical.
+    #[test]
+    fn test_executor_working_dir_value_is_unchanged() {
+        let executor = LocalToolExecutor::new().with_working_dir("relative/dir/./x");
+        assert_eq!(executor.working_dir.as_deref(), Some("relative/dir/./x"));
+
+        let temp_dir = tempdir().unwrap();
+        let given = format!("{}/.", temp_dir.path().display());
+        let executor = LocalToolExecutor::new().with_working_dir(given.as_str());
+        assert_eq!(executor.working_dir.as_deref(), Some(given.as_str()));
+        let result =
+            executor.execute_sync(&ToolCall::new("run_command").with_arg("command", "pwd"));
+        assert!(result.is_success());
+
+        // Without a working directory, run_command still runs (unchanged)
+        let result = LocalToolExecutor::new()
+            .execute_sync(&ToolCall::new("run_command").with_arg("command", "echo ok"));
+        assert!(result.is_success());
     }
 
     #[test]

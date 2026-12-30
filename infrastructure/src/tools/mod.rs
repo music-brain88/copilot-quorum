@@ -14,6 +14,8 @@
 //! ├── builtin.rs          ← BuiltinProvider (wraps all built-in tools)
 //! ├── cli.rs              ← CliToolProvider (external CLI tools)
 //! ├── custom_provider.rs  ← CustomToolProvider (user-defined tools)
+//! ├── project_root.rs     ← ProjectRoot: confines read tools to the project root (#372)
+//! ├── glob_walk.rs        ← ConfinedGlob: glob search that stays inside the root
 //! ├── file/               ← read_file, write_file
 //! ├── command/            ← run_command
 //! ├── search/             ← glob_search, grep_search
@@ -43,6 +45,8 @@ pub mod builtin;
 pub mod cli;
 pub mod command;
 pub mod file;
+mod glob_walk;
+pub mod project_root;
 pub mod search;
 #[cfg(feature = "web-tools")]
 pub mod web;
@@ -57,6 +61,7 @@ pub use builtin::BuiltinProvider;
 pub use cli::CliToolProvider;
 pub use custom_provider::CustomToolProvider;
 pub use executor::LocalToolExecutor;
+pub use project_root::ProjectRoot;
 pub use registry::{RegistryStats, ToolRegistry};
 pub use schema::JsonSchemaToolConverter;
 

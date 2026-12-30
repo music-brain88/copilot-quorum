@@ -25,7 +25,8 @@ use quorum_infrastructure::BedrockProviderAdapter;
 use quorum_infrastructure::{
     ArboardClipboard, CopilotLlmGateway, CopilotProviderAdapter, FallbackClipboard,
     GitHubReferenceResolver, JsonSchemaToolConverter, JsonlConversationLogger, LocalContextLoader,
-    LocalToolExecutor, Osc52Clipboard,
+    LocalToolExecutor, LogDirKind, LogDirOutcome, Osc52Clipboard, create_private_log_file,
+    prepare_log_dir,
 };
 use quorum_infrastructure::{ProviderAdapter, RoutingGateway};
 use quorum_presentation::{
@@ -65,6 +66,20 @@ fn resolve_log_dir(override_path: Option<&Path>) -> PathBuf {
         return data_dir.join("copilot-quorum").join("logs");
     }
     PathBuf::from(".copilot-quorum").join("logs")
+}
+
+/// Warning for a `--log-dir` directory that other users can access (#373).
+///
+/// Deliberately contains no copy-and-paste shell command: the path may
+/// contain spaces or shell metacharacters.
+fn broad_log_dir_warning(log_dir: &Path, mode: u32) -> String {
+    format!(
+        "Warning: Log directory {} is accessible by other users (mode {:03o}). \
+         Log files contain the full text of prompts; restricting the directory \
+         to owner-only access (mode 700) is recommended.",
+        log_dir.display(),
+        mode
+    )
 }
 
 /// Generate a timestamped session prefix for log files.
@@ -114,25 +129,58 @@ fn init_logging(
     }
 
     let log_dir = resolve_log_dir(log_dir_override);
-    if let Err(e) = std::fs::create_dir_all(&log_dir) {
-        eprintln!(
-            "Warning: Could not create log directory {}: {}",
-            log_dir.display(),
-            e
-        );
-        tracing_subscriber::registry().with(console_layer).init();
-        return LoggingOutput {
-            _guard: None,
-            conversation_log_path: None,
-        };
+    // `--log-dir` is the user's directory: never chmod an existing one.
+    // The default location is copilot-quorum's own: tighten it to 0700 (#373).
+    let dir_kind = match log_dir_override {
+        Some(_) => LogDirKind::UserSpecified,
+        None => LogDirKind::Default,
+    };
+    let dir_outcome = match prepare_log_dir(&log_dir, dir_kind) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            eprintln!(
+                "Warning: Could not prepare log directory {}: {} (continuing without log files)",
+                log_dir.display(),
+                e
+            );
+            tracing_subscriber::registry().with(console_layer).init();
+            return LoggingOutput {
+                _guard: None,
+                conversation_log_path: None,
+            };
+        }
+    };
+    match dir_outcome {
+        LogDirOutcome::LeftBroad { mode } => {
+            eprintln!("{}", broad_log_dir_warning(&log_dir, mode))
+        }
+        LogDirOutcome::Created
+        | LogDirOutcome::AlreadyPrivate
+        | LogDirOutcome::Tightened { .. } => {}
     }
 
     let session_prefix = generate_session_prefix();
     let log_filename = format!("{}.log", session_prefix);
     let conversation_filename = format!("{}.conversation.jsonl", session_prefix);
+    let log_path = log_dir.join(&log_filename);
 
-    let file_appender = tracing_appender::rolling::never(&log_dir, &log_filename);
-    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+    // Created new with mode 0600 (never follows or reuses an existing entry).
+    let log_file = match create_private_log_file(&log_path) {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!(
+                "Warning: Could not create log file {}: {} (continuing without it)",
+                log_path.display(),
+                e
+            );
+            tracing_subscriber::registry().with(console_layer).init();
+            return LoggingOutput {
+                _guard: None,
+                conversation_log_path: Some(log_dir.join(conversation_filename)),
+            };
+        }
+    };
+    let (non_blocking, guard) = tracing_appender::non_blocking(log_file);
 
     let file_filter = match verbose {
         0..=2 => EnvFilter::new("debug"),
@@ -151,7 +199,17 @@ fn init_logging(
         .with(file_layer)
         .init();
 
-    info!("Log file: {}", log_dir.join(&log_filename).display());
+    match dir_outcome {
+        LogDirOutcome::Tightened { previous_mode } => info!(
+            "Restricted log directory {} to mode 700 (was {:03o})",
+            log_dir.display(),
+            previous_mode
+        ),
+        LogDirOutcome::Created
+        | LogDirOutcome::AlreadyPrivate
+        | LogDirOutcome::LeftBroad { .. } => {}
+    }
+    info!("Log file: {}", log_path.display());
     info!(
         "Conversation log: {}",
         log_dir.join(&conversation_filename).display()
@@ -737,4 +795,19 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broad_log_dir_warning_has_path_and_mode_but_no_command() {
+        let message = broad_log_dir_warning(Path::new("./my logs"), 0o755);
+
+        assert!(message.contains("./my logs"), "{message}");
+        assert!(message.contains("755"), "{message}");
+        assert!(message.contains("prompts"), "{message}");
+        assert!(!message.contains("chmod"), "{message}");
+    }
 }

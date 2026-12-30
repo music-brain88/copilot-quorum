@@ -23,15 +23,49 @@ Quorum Consensus によるレビューを経てから実行されます。
 
 | Tool | Risk Level | Description | Parameters |
 |------|-----------|-------------|------------|
-| `read_file` | Low | ファイル内容の読み取り | `path` (必須), `offset`, `limit` |
+| `read_file` | Low | ファイル内容の読み取り（プロジェクトのルートの中だけ） | `path` (必須), `offset`, `limit` |
 | `write_file` | **High** | ファイルの書き込み/作成 | `path` (必須), `content` (必須), `create_dirs` |
 | `run_command` | **High** | シェルコマンド実行 | `command` (必須), `working_dir`, `timeout_secs` |
-| `glob_search` | Low | パターンによるファイル検索 | `pattern` (必須), `base_dir`, `max_results` |
-| `grep_search` | Low | ファイル内容の正規表現検索 | `pattern` (必須), `path` (必須), `file_pattern`, `context_lines`, `case_insensitive` |
+| `glob_search` | Low | パターンによるファイル検索（プロジェクトのルートの中だけ） | `pattern` (必須), `base_dir`, `max_results` |
+| `grep_search` | Low | ファイル内容の正規表現検索（プロジェクトのルートの中だけ） | `pattern` (必須), `path` (必須), `file_pattern`, `context_lines`, `case_insensitive` |
 | `web_fetch` | Low | Web ページ取得・テキスト抽出 | `url` (必須), `max_length` |
 | `web_search` | Low | DuckDuckGo で Web 検索 | `query` (必須) |
 
 > **Note**: `web_fetch` と `web_search` は `web-tools` feature flag が有効な場合のみ利用可能です。
+
+### Project Root / 読み取りの道具が読めるパス (#372)
+
+読み取りの道具（`read_file`・`glob_search`・`grep_search`）は、プロジェクトのルートの中のパスだけを読みます。
+
+- プロジェクトのルートは、`-w/--working-dir` の値か、起動したときのカレントディレクトリです。copilot-quorum は git のルートを探しません。サブディレクトリで起動すると、読み取りの道具は親のディレクトリを読めません。
+- `LocalToolExecutor` は、作られるとき（`with_working_dir()`）に作業ディレクトリを実体のパスへ正規化し、それをルートにします。後でプロセスのカレントディレクトリが変わっても、ルートは変わりません。作業ディレクトリを渡されていない executor と、作業ディレクトリを正規化できなかった executor は、読み取りの道具を拒否します。`BuiltinProvider` も同じ決まりに従います。
+- `run_command` とカスタムツールには、作業ディレクトリの値が今までどおり渡されたままの形で渡ります。この 2 つと `write_file` のパスの扱いは変わりません。
+- `write_file` の相対パスの基準は、プロセスのカレントディレクトリのままです。`-w` の値が起動したディレクトリと違うとき、同じ相対パスが、読み取りの道具と `write_file` とで別のファイルを指します。
+- 道具は、相対パスを、プロセスのカレントディレクトリでなく、ルートを基準に解決します。`glob_search` の `./` で始まるパターンと `base_dir` の既定値（`.`）も、ルートを基準にします。
+- 道具は、ルートで始まる絶対パスだけを読みます。ルートは、`-w` に渡した形（シンボリックリンクを含む形）と実体のパスの形の、どちらで書いてもかまいません。
+- 道具は、`.` と `..` を、ファイルシステムに触れずに字句として解決します。途中でルートより上へ出るパスは、最後にルートの中へ戻るとしても拒否します（例: `../proj/Cargo.toml`）。
+- 道具は、参照先がルートの中に在るシンボリックリンクだけを辿ります。参照先がルートの外を指すリンクは、参照先が在っても無くても拒否します。
+- ルートの外を指すパスへのエラー（`INVALID_ARGUMENT`）は、外のファイルが在るかどうかで変わりません。エラーの文は、パスがプロジェクトのルートの外に在ることと、ルートのパスを示します。ルートの中の存在しないパスには、今までどおり `NOT_FOUND` を返します。
+
+探索の道具（`glob_search`・`grep_search`）は、パスを次のように扱います。
+
+- 道具の引数がルートの外を明示しているときは、道具はエラーを返します。当たるのは、`grep_search` の `path`、`glob_search` の `base_dir`、`/` で始まる `pattern` がルートの外を指すときと、パターンの `..` が次の項目の決まりでエラーになるときです。
+- `pattern` と `file_pattern` の最初のワイルドカード（`*`・`?`・`[`）より前に在る `..` は、字句として解決します。解決した結果がルートの外へ出ると、道具はエラーを返します（`../*.rs` はエラーになり、`sub/../*.rs` はルートの中を探します）。ワイルドカードより後ろに在る `..` は、道具がエラーにします（`*/../../*.rs`）。
+- パターンの固定の部分は、最初の `*`・`?`・`[` より前の成分です。ルートのパスに `[`・`*`・`?` を含むプロジェクトでは、ルートを角括弧で書いた絶対パスのパターン（`/work/proj[[]1[]]/*.rs`）は、ルートの外として拒否されます。このときは、ルートからの相対のパターンを使ってください。
+- `glob_search` の `base_dir` と `grep_search` の `path` は、パスとして読み、ワイルドカードとして読みません。
+- 探索の途中で見つかったルートの外の候補（ルートの外を指すシンボリックリンク）は、エラーにせずに結果から除きます。探索は、ルートの外のディレクトリへ降りません。
+- `**` は、シンボリックリンクの輪（降りてきた途中のディレクトリへ戻るリンク）の先へは降りません。輪になったリンク自身は、パターンに当たれば結果に出ます。
+- ワイルドカードの無い `pattern` が、参照先の無いシンボリックリンクを名指すとき、`glob_search` は 0 件を返します。ワイルドカードの有る `pattern` は、ルートの中を指す参照先の無いリンクを結果に残します。
+- 照合の意味と結果の順序は、`glob` クレートの `glob()` と同じです。`*` は `/` を越えず、`**` は越えます。`*` は `.` で始まる名前にも当たります。ただし、ワイルドカードは特別な名前の `.` と `..` に当たりません（以前の `.*` は `<dir>/.` と `<dir>/..` にも当たりました）。
+- 道具が返すパスは、道具が歩いたとおりのパス（シンボリックリンクの名前を含むパス）です。相対パスで探したときはルートからの相対パス、絶対パスで探したときは絶対パスを返します。
+
+**保証の範囲**: 道具は、判定で得た実体のパスをそのまま開き、渡されたパスを解決し直しません。判定と読み取りの間にほかのプロセスがパスを差し替える競合は、保証の外です。
+
+この制限が掛かるのは、copilot-quorum 自身の読み取りの道具だけです。次の経路は、この制限の外に残ります。
+
+- Copilot CLI の組み込みの道具がプロジェクトの外を読む経路（Issue #381）
+- 文脈の読み込み（`infrastructure/src/context/loader.rs`）がシンボリックリンクを辿ってプロジェクトの外を読む経路（Issue #382）
+- `CliToolProvider`（外部のコマンドで `grep_search`・`glob_search` を実行する provider）。この provider はパスを限りませんが、本番では使われていません。
 
 ### Risk Classification / リスク分類
 
@@ -143,6 +177,8 @@ CLI エイリアス（`grep_search` → `rg` 等）は現在 infrastructure 内�
 | `infrastructure/src/tools/file.rs` | `read_file`, `write_file` 実装 |
 | `infrastructure/src/tools/command.rs` | `run_command` 実装 |
 | `infrastructure/src/tools/search.rs` | `glob_search`, `grep_search` 実装 |
+| `infrastructure/src/tools/project_root.rs` | `ProjectRoot`（読み取りの道具をプロジェクトのルートの中に限る判定、#372） |
+| `infrastructure/src/tools/glob_walk.rs` | `ConfinedGlob`（ルートの外へ降りない glob 探索、#372） |
 | `infrastructure/src/tools/web/mod.rs` | Web ツールモジュール (`web-tools` feature) |
 | `infrastructure/src/tools/web/fetch.rs` | `web_fetch` 実装 |
 | `infrastructure/src/tools/web/search.rs` | `web_search` 実装 |

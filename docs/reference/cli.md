@@ -29,7 +29,7 @@
 | `--no-quorum` | | Quorum レビューをスキップ（高速実行） |
 | `--model <MODEL>` | `-m` | モデル指定（複数可） |
 | `--final-review` | | 実行後の Final Review を有効化 |
-| `--working-dir <PATH>` | `-w` | エージェントの作業ディレクトリ |
+| `--working-dir <PATH>` | `-w` | エージェントの作業ディレクトリ。読み取りの道具（`read_file`・`glob_search`・`grep_search`）は、このディレクトリをプロジェクトのルートにし、ルートの中だけを読みます。相対パスもこのディレクトリを基準に解決します。省略すると、起動したときのカレントディレクトリがルートになります（[tool-system.md](./tool-system.md#project-root--読み取りの道具が読めるパス-372)、#372） |
 | `--output <FORMAT>` | `-o` | 出力形式 (`full` / `synthesis` / `json`) |
 | `--verbose` | `-v` | 詳細ログ（`-vv`, `-vvv` で段階的に増加） |
 | `--show-votes` | | 投票の詳細を表示 |
