@@ -104,7 +104,8 @@ pub fn execute_glob_search(call: &ToolCall, root: &ProjectRoot) -> ToolResult {
     };
 
     // Get optional base directory (relative to the project root)
-    let base_dir = call.get_string("base_dir").unwrap_or(".");
+    let given_base_dir = call.get_string("base_dir");
+    let base_dir = given_base_dir.unwrap_or(".");
 
     // Get max results
     let max_results = call
@@ -117,6 +118,26 @@ pub fn execute_glob_search(call: &ToolCall, root: &ProjectRoot) -> ToolResult {
         Ok(parsed) => parsed,
         Err(issue) => return ToolResult::failure(GLOB_SEARCH, issue.to_tool_error(pattern, root)),
     };
+
+    // A given base_dir is checked by itself, whatever the pattern's form:
+    // an outside base_dir is refused even when the pattern does not use it
+    // (`/`, `./`) or its fixed part leads back into the root. Any other
+    // answer (a missing directory, ...) is left to the check of the search
+    // path below.
+    if let Some(dir) = given_base_dir {
+        match root.resolve(Path::new(dir)) {
+            Err(PathAccessError::OutsideRoot) => {
+                return ToolResult::failure(
+                    GLOB_SEARCH,
+                    outside_root_error(&format!("base_dir '{}'", dir), root),
+                );
+            }
+            Ok(_)
+            | Err(
+                PathAccessError::NotFound | PathAccessError::TooManyLinks | PathAccessError::Io(_),
+            ) => {}
+        }
+    }
 
     // Where the pattern starts: as before, a pattern starting with `/` or
     // `./` ignores `base_dir`. `./` and relative `base_dir` values are now
@@ -248,7 +269,20 @@ pub fn execute_grep_search(call: &ToolCall, root: &ProjectRoot) -> ToolResult {
 
     // Collect files to search: (path as walked, real path to open)
     let files = if resolved.metadata.is_file() {
-        vec![(path_str.to_string(), resolved.real)]
+        // The file is searched by itself, but a given file_pattern gets the
+        // same checks as for a directory, from the file's parent directory.
+        if let Some(pattern) = file_pattern
+            && let Err(e) = check_file_pattern(
+                root,
+                resolved.display.parent().unwrap_or(Path::new("")),
+                pattern,
+            )
+        {
+            return ToolResult::failure(GREP_SEARCH, e);
+        }
+        // Shown with `.` and `..` resolved, like the files found in a
+        // directory, so that the path names the file that is read.
+        vec![(display_string(&resolved.display), resolved.real)]
     } else {
         match collect_files(root, resolved, file_pattern) {
             Ok(files) => files,
@@ -341,27 +375,9 @@ fn collect_files(
     file_pattern: Option<&str>,
 ) -> Result<Vec<(String, PathBuf)>, ToolError> {
     let pattern = file_pattern.unwrap_or("**/*");
-    let parsed =
-        SearchPattern::parse(pattern, false).map_err(|issue| issue.to_tool_error(pattern, root))?;
-
+    let (parsed, fixed) = check_file_pattern(root, &dir.display, pattern)?;
     let scope = if parsed.has_fixed_part() {
-        let fixed = parsed.fixed_path(&dir.display);
-        match root.resolve(&fixed) {
-            Ok(resolved) => Some(resolved),
-            Err(PathAccessError::OutsideRoot) => {
-                return Err(outside_root_error(
-                    &format!(
-                        "Search path '{}' (file_pattern '{}')",
-                        display_string(&fixed),
-                        pattern
-                    ),
-                    root,
-                ));
-            }
-            Err(
-                PathAccessError::NotFound | PathAccessError::TooManyLinks | PathAccessError::Io(_),
-            ) => None,
-        }
+        fixed
     } else {
         Some(dir)
     };
@@ -380,6 +396,48 @@ fn collect_files(
     }
 
     Ok(files)
+}
+
+/// Parse `file_pattern` and resolve its fixed part under `base`, the
+/// directory the pattern applies to: `grep_search`'s directory, or the
+/// parent directory of its file.
+///
+/// Refuses a pattern that is not valid, that uses `..` after a wildcard, or
+/// whose fixed part leads outside the project root. A single-file `path`
+/// and a directory go through these same checks.
+///
+/// Returns the parsed pattern and `base` followed by the fixed part,
+/// resolved. The resolved path is `None` when the pattern has no fixed part,
+/// or when the path does not exist or cannot be examined (nothing matches).
+fn check_file_pattern(
+    root: &ProjectRoot,
+    base: &Path,
+    pattern: &str,
+) -> Result<(SearchPattern, Option<ResolvedPath>), ToolError> {
+    let parsed =
+        SearchPattern::parse(pattern, false).map_err(|issue| issue.to_tool_error(pattern, root))?;
+    if !parsed.has_fixed_part() {
+        return Ok((parsed, None));
+    }
+
+    let fixed = parsed.fixed_path(base);
+    let resolved = match root.resolve(&fixed) {
+        Ok(resolved) => Some(resolved),
+        Err(PathAccessError::OutsideRoot) => {
+            return Err(outside_root_error(
+                &format!(
+                    "Search path '{}' (file_pattern '{}')",
+                    display_string(&fixed),
+                    pattern
+                ),
+                root,
+            ));
+        }
+        Err(PathAccessError::NotFound | PathAccessError::TooManyLinks | PathAccessError::Io(_)) => {
+            None
+        }
+    };
+    Ok((parsed, resolved))
 }
 
 #[cfg(test)]
@@ -974,5 +1032,115 @@ mod tests {
                 .message
                 .contains("Invalid glob pattern")
         );
+    }
+
+    // ---- PR #386 review: base_dir, single-file path and file_pattern ----
+
+    /// `glob_search`'s base_dir is checked by itself, whatever the pattern:
+    /// an outside base_dir is refused even when joining the pattern's fixed
+    /// part would lead back into the root.
+    #[test]
+    fn test_glob_search_refuses_outside_base_dir_leading_back_inside() {
+        let project = Project::new();
+        let base = project.base.display().to_string();
+        let result = project.glob("proj/*.rs", Some(&base));
+        assert_outside(&result);
+        assert!(result.error().unwrap().message.contains("base_dir"));
+    }
+
+    /// A pattern starting with `./` does not use base_dir, but an outside
+    /// base_dir is still refused.
+    #[test]
+    fn test_glob_search_refuses_outside_base_dir_with_dot_slash_pattern() {
+        let project = Project::new();
+        let base = project.base.display().to_string();
+        let result = project.glob("./*.rs", Some(&base));
+        assert_outside(&result);
+        assert!(result.error().unwrap().message.contains("base_dir"));
+    }
+
+    /// A base_dir inside the root that does not exist does not end the search
+    /// with no results: the pattern's `..` leading outside is still refused.
+    #[test]
+    fn test_glob_search_missing_base_dir_still_refuses_outside_pattern() {
+        let project = Project::new();
+        assert_outside(&project.glob("../../outside/*.rs", Some("no-such-dir")));
+    }
+
+    /// The file a single-file `path` is searched in and the path shown for it
+    /// are the same file: `link/../target` is read as the root's `target`
+    /// (`.` and `..` resolved lexically) and shown as `target`, not as the
+    /// argument, which the file system resolves to `nested/target`.
+    #[cfg(unix)]
+    #[test]
+    fn test_grep_search_single_file_shows_lexically_resolved_path() {
+        use std::os::unix::fs::symlink;
+        let project = Project::new();
+        let proj = project.proj();
+        fs::create_dir_all(proj.join("nested/child")).unwrap();
+        fs::write(proj.join("target"), "ROOT-TARGET-MARK\n").unwrap();
+        fs::write(proj.join("nested/target"), "NESTED-TARGET-MARK\n").unwrap();
+        symlink("nested/child", proj.join("link")).unwrap();
+
+        let grep = |pattern: &str| {
+            let call = ToolCall::new(GREP_SEARCH)
+                .with_arg("pattern", pattern)
+                .with_arg("path", "link/../target");
+            execute_grep_search(&call, &project.root)
+        };
+
+        let root_target = grep("ROOT-TARGET-MARK");
+        assert_eq!(root_target.metadata.match_count, Some(1));
+        let found = lines(&root_target);
+        assert_eq!(found, vec!["target:1: ROOT-TARGET-MARK"]);
+        assert!(
+            found.iter().all(|line| !line.starts_with("link/../target")),
+            "{found:?}"
+        );
+
+        let nested_target = grep("NESTED-TARGET-MARK");
+        assert_eq!(nested_target.metadata.match_count, Some(0));
+        assert_eq!(lines(&nested_target), vec!["No matches found"]);
+    }
+
+    /// A single-file `path` gets the same `file_pattern` checks as a
+    /// directory: a pattern that is not valid is refused.
+    #[test]
+    fn test_grep_search_single_file_refuses_invalid_file_pattern() {
+        let project = Project::new();
+        let result = project.grep("src/lib.rs", Some("["));
+        assert!(!result.is_success(), "succeeded: {:?}", result.output());
+        let error = result.error().unwrap();
+        assert_eq!(error.code, "INVALID_ARGUMENT", "{}", error.message);
+        assert!(
+            error.message.contains("Invalid glob pattern"),
+            "{}",
+            error.message
+        );
+    }
+
+    /// A single-file `path` gets the same `file_pattern` checks as a
+    /// directory: `..` after a wildcard is refused.
+    #[test]
+    fn test_grep_search_single_file_refuses_parent_dir_after_wildcard() {
+        let project = Project::new();
+        let result = project.grep("src/lib.rs", Some("*/../../*.rs"));
+        assert!(!result.is_success(), "succeeded: {:?}", result.output());
+        let error = result.error().unwrap();
+        assert_eq!(error.code, "INVALID_ARGUMENT", "{}", error.message);
+        assert!(
+            error.message.contains("'..' after a wildcard"),
+            "{}",
+            error.message
+        );
+    }
+
+    /// A single-file `path` gets the same `file_pattern` checks as a
+    /// directory, from the file's parent directory: a fixed part leading
+    /// outside the root is refused.
+    #[test]
+    fn test_grep_search_single_file_refuses_file_pattern_leading_outside() {
+        let project = Project::new();
+        assert_outside(&project.grep("src/lib.rs", Some("../../outside/*.rs")));
     }
 }

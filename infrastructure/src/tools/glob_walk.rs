@@ -588,6 +588,10 @@ mod tests {
             "**/**/*.rs",
             "*.xyz",
             "nonexistent/*.rs",
+            // `.` after a wildcard: `glob` matches it against names after
+            // `**` (so nothing), and keeps it in the paths after `*`.
+            "**/./*.rs",
+            "*/./*.rs",
         ] {
             assert_eq!(
                 walk_strings(&root, base, pattern),
