@@ -11,7 +11,7 @@ use quorum_domain::tool::{
     value_objects::ToolResult,
 };
 
-use crate::tools::{command, file, search};
+use crate::tools::{command, file, project_root::ReadRoot, search};
 
 /// Priority for the built-in provider (lowest, used as fallback)
 pub const BUILTIN_PRIORITY: i32 = -100;
@@ -21,12 +21,20 @@ pub const BUILTIN_PRIORITY: i32 = -100;
 /// Wraps the existing tool implementations (read_file, write_file, etc.)
 /// as a ToolProvider. This is the fallback provider when no external
 /// tools are available.
+///
+/// Like [`LocalToolExecutor`](crate::tools::LocalToolExecutor), the read
+/// tools are confined to the project root fixed by
+/// [`with_working_dir()`](Self::with_working_dir), and refused without one
+/// (Issue #372).
 #[derive(Debug, Clone)]
 pub struct BuiltinProvider {
     /// Available tools
     tool_spec: ToolSpec,
-    /// Working directory for commands
+    /// Working directory for commands, passed as given
     working_dir: Option<String>,
+    /// Project root for the read tools, canonicalized from `working_dir`
+    /// when it was set (Issue #372)
+    read_root: ReadRoot,
 }
 
 impl BuiltinProvider {
@@ -35,6 +43,7 @@ impl BuiltinProvider {
         Self {
             tool_spec: crate::tools::default_tool_spec(),
             working_dir: None,
+            read_root: ReadRoot::Unset,
         }
     }
 
@@ -43,12 +52,18 @@ impl BuiltinProvider {
         Self {
             tool_spec: crate::tools::read_only_tool_spec(),
             working_dir: None,
+            read_root: ReadRoot::Unset,
         }
     }
 
-    /// Set the working directory for command execution
+    /// Set the working directory.
+    ///
+    /// `run_command` receives the value as given. The read tools are
+    /// confined to its canonical form, fixed here (Issue #372).
     pub fn with_working_dir(mut self, dir: impl Into<String>) -> Self {
-        self.working_dir = Some(dir.into());
+        let dir = dir.into();
+        self.read_root = ReadRoot::from_dir(&dir);
+        self.working_dir = Some(dir);
         self
     }
 
@@ -71,7 +86,7 @@ impl BuiltinProvider {
 
         // Execute the appropriate tool
         let result = match call.tool_name.as_str() {
-            file::READ_FILE => file::execute_read_file(call),
+            file::READ_FILE => self.read_root.run(call, file::execute_read_file),
             file::WRITE_FILE => file::execute_write_file(call),
             command::RUN_COMMAND => {
                 // Inject working directory if set and not already specified
@@ -85,8 +100,8 @@ impl BuiltinProvider {
                     command::execute_run_command(call)
                 }
             }
-            search::GLOB_SEARCH => search::execute_glob_search(call),
-            search::GREP_SEARCH => search::execute_grep_search(call),
+            search::GLOB_SEARCH => self.read_root.run(call, search::execute_glob_search),
+            search::GREP_SEARCH => self.read_root.run(call, search::execute_grep_search),
             _ => {
                 return Err(ProviderError::ToolNotFound(call.tool_name.clone()));
             }
@@ -140,7 +155,7 @@ impl ToolProvider for BuiltinProvider {
 mod tests {
     use super::*;
     use std::io::Write;
-    use tempfile::NamedTempFile;
+    use tempfile::{NamedTempFile, tempdir};
 
     #[tokio::test]
     async fn test_builtin_provider_is_available() {
@@ -174,16 +189,92 @@ mod tests {
 
     #[tokio::test]
     async fn test_builtin_provider_execute() {
-        let mut temp_file = NamedTempFile::new().unwrap();
+        let temp_dir = tempdir().unwrap();
+        let mut temp_file = NamedTempFile::new_in(temp_dir.path()).unwrap();
         writeln!(temp_file, "test content").unwrap();
         let path = temp_file.path().to_str().unwrap();
 
-        let provider = BuiltinProvider::new();
+        let provider = BuiltinProvider::new().with_working_dir(temp_dir.path().to_str().unwrap());
         let call = ToolCall::new("read_file").with_arg("path", path);
         let result = provider.execute(&call).await;
 
         assert!(result.is_success());
         assert!(result.output().unwrap().contains("test content"));
+    }
+
+    /// #372: the provider follows the same rules as `LocalToolExecutor`:
+    /// no root, no read tools; with a root, only paths inside it.
+    #[tokio::test]
+    async fn test_builtin_provider_read_tools_need_project_root() {
+        let temp_dir = tempdir().unwrap();
+        let proj = temp_dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("inside.txt"), "inside needle").unwrap();
+        std::fs::write(temp_dir.path().join("outside.txt"), "SECRET-372").unwrap();
+        let calls = [
+            ToolCall::new("read_file").with_arg("path", "inside.txt"),
+            ToolCall::new("glob_search").with_arg("pattern", "*.txt"),
+            ToolCall::new("grep_search")
+                .with_arg("pattern", "needle")
+                .with_arg("path", "."),
+        ];
+
+        let unset = BuiltinProvider::new();
+        let unresolved = BuiltinProvider::new().with_working_dir("/no/such/dir/for/issue-372");
+        let rooted = BuiltinProvider::new().with_working_dir(proj.to_str().unwrap());
+        for call in &calls {
+            let result = unset.execute(call).await;
+            assert!(!result.is_success(), "{}", call.tool_name);
+            assert!(
+                result
+                    .error()
+                    .unwrap()
+                    .message
+                    .contains("project root is not set")
+            );
+
+            let result = unresolved.execute(call).await;
+            assert!(!result.is_success(), "{}", call.tool_name);
+            assert!(
+                result
+                    .error()
+                    .unwrap()
+                    .message
+                    .contains("could not be resolved")
+            );
+
+            let result = rooted.execute(call).await;
+            assert!(
+                result.is_success(),
+                "{}: {:?}",
+                call.tool_name,
+                result.error()
+            );
+            assert!(
+                result.output().unwrap().contains("inside"),
+                "{}",
+                call.tool_name
+            );
+        }
+
+        let outside = temp_dir.path().join("outside.txt");
+        let call = ToolCall::new("read_file").with_arg("path", outside.to_str().unwrap());
+        let result = rooted.execute(&call).await;
+        assert!(!result.is_success());
+        assert!(
+            result
+                .error()
+                .unwrap()
+                .message
+                .contains("outside the project root")
+        );
+    }
+
+    /// #372: `run_command` still receives the working directory as given.
+    #[test]
+    fn test_builtin_provider_working_dir_value_is_unchanged() {
+        let provider = BuiltinProvider::new().with_working_dir("relative/dir/./x");
+        assert_eq!(provider.working_dir.as_deref(), Some("relative/dir/./x"));
     }
 
     #[tokio::test]

@@ -236,7 +236,7 @@ mod tests {
     use super::*;
     use crate::tools::builtin::BuiltinProvider;
     use std::io::Write;
-    use tempfile::NamedTempFile;
+    use tempfile::{NamedTempFile, tempdir};
 
     #[tokio::test]
     async fn test_registry_with_builtin() {
@@ -251,11 +251,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_execute() {
-        let mut temp_file = NamedTempFile::new().unwrap();
+        let temp_dir = tempdir().unwrap();
+        let mut temp_file = NamedTempFile::new_in(temp_dir.path()).unwrap();
         writeln!(temp_file, "registry test").unwrap();
         let path = temp_file.path().to_str().unwrap();
 
-        let mut registry = ToolRegistry::new().register(BuiltinProvider::new());
+        let mut registry = ToolRegistry::new()
+            .register(BuiltinProvider::new().with_working_dir(temp_dir.path().to_str().unwrap()));
         registry.discover().await.unwrap();
 
         let call = ToolCall::new("read_file").with_arg("path", path);
@@ -312,12 +314,14 @@ mod tests {
 
     #[test]
     fn test_registry_execute_sync() {
-        let mut temp_file = NamedTempFile::new().unwrap();
+        let temp_dir = tempdir().unwrap();
+        let mut temp_file = NamedTempFile::new_in(temp_dir.path()).unwrap();
         writeln!(temp_file, "sync test").unwrap();
         let path = temp_file.path().to_str().unwrap();
 
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let mut registry = ToolRegistry::new().register(BuiltinProvider::new());
+        let mut registry = ToolRegistry::new()
+            .register(BuiltinProvider::new().with_working_dir(temp_dir.path().to_str().unwrap()));
         rt.block_on(registry.discover()).unwrap();
 
         let call = ToolCall::new("read_file").with_arg("path", path);

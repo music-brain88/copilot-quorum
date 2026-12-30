@@ -77,7 +77,11 @@ copilot-quorum はエージェントへの依頼を始めるたびにこの値�
 `context.home_claude_md` が決めるのは、copilot-quorum が自分で `~/.claude/CLAUDE.md` を読み込んでプロンプトに入れるかどうかだけです。
 モデルが道具（`read_file`・`grep_search`・Copilot CLI の組み込みの道具など）で自分からこのファイルを開くことは、この設定では止まりません。
 文脈を探索するエージェントと `/init` の分析・統合のセッションは道具を使えます。モデルがこのファイルを読む操作を選ぶと、
-値が `false` でも、ファイルの中身はそのモデルに渡ります。道具が読めるパスの範囲は、Issue #372 で扱います。
+値が `false` でも、ファイルの中身はそのモデルに渡ります。ただし、copilot-quorum 自身の読み取りの道具（`read_file`・`grep_search`・`glob_search`）は、
+プロジェクトのルート（`-w/--working-dir` の値か、起動したときのカレントディレクトリ）の外を読みません（Issue #372）。
+ホームの `~/.claude/CLAUDE.md` がルートの外に在れば、これらの道具はこのファイルを読めません。
+Copilot CLI の組み込みの道具がプロジェクトの外を読む経路は残っていて、Issue #381 で扱います。
+道具が読めるパスの決まりは [tool-system.md](../reference/tool-system.md#project-root--読み取りの道具が読めるパス-372) を参照してください。
 
 ### Where the file goes / 文書が渡るプロンプトとモデル
 
