@@ -267,6 +267,10 @@ pub fn execute_grep_search(call: &ToolCall, root: &ProjectRoot) -> ToolResult {
         }
     };
 
+    // The path as shown in the output and the metadata: `.` and `..`
+    // resolved, so that it names what is searched (`.` for the root).
+    let shown_path = display_string(&resolved.display);
+
     // Collect files to search: (path as walked, real path to open)
     let files = if resolved.metadata.is_file() {
         // The file is searched by itself, but a given file_pattern gets the
@@ -280,9 +284,7 @@ pub fn execute_grep_search(call: &ToolCall, root: &ProjectRoot) -> ToolResult {
         {
             return ToolResult::failure(GREP_SEARCH, e);
         }
-        // Shown with `.` and `..` resolved, like the files found in a
-        // directory, so that the path names the file that is read.
-        vec![(display_string(&resolved.display), resolved.real)]
+        vec![(shown_path.clone(), resolved.real)]
     } else {
         match collect_files(root, resolved, file_pattern) {
             Ok(files) => files,
@@ -358,7 +360,7 @@ pub fn execute_grep_search(call: &ToolCall, root: &ProjectRoot) -> ToolResult {
     ToolResult::success(GREP_SEARCH, output).with_metadata(ToolResultMetadata {
         duration_ms: Some(duration_ms),
         match_count: Some(total_matches),
-        path: Some(path_str.to_string()),
+        path: Some(shown_path),
         ..Default::default()
     })
 }
@@ -1091,6 +1093,7 @@ mod tests {
 
         let root_target = grep("ROOT-TARGET-MARK");
         assert_eq!(root_target.metadata.match_count, Some(1));
+        assert_eq!(root_target.metadata.path.as_deref(), Some("target"));
         let found = lines(&root_target);
         assert_eq!(found, vec!["target:1: ROOT-TARGET-MARK"]);
         assert!(
@@ -1101,6 +1104,26 @@ mod tests {
         let nested_target = grep("NESTED-TARGET-MARK");
         assert_eq!(nested_target.metadata.match_count, Some(0));
         assert_eq!(lines(&nested_target), vec!["No matches found"]);
+    }
+
+    /// The path reported for a directory `path` is the one walked, with `.`
+    /// and `..` resolved like the paths in the output (`.` for the root).
+    #[test]
+    fn test_grep_search_directory_reports_lexically_resolved_path() {
+        let project = Project::new();
+        let result = project.grep("src/../src", None);
+        assert_eq!(result.metadata.path.as_deref(), Some("src"));
+        assert_eq!(
+            lines(&result),
+            vec![
+                "src/lib.rs:1: fn needle() {}",
+                "src/sub/deep.rs:1: needle deep"
+            ]
+        );
+
+        let result = project.grep("src/..", Some("*.txt"));
+        assert_eq!(result.metadata.path.as_deref(), Some("."));
+        assert_eq!(lines(&result), vec!["notes.txt:1: needle in notes"]);
     }
 
     /// A single-file `path` gets the same `file_pattern` checks as a

@@ -1,5 +1,6 @@
 //! File operation tools: read_file, write_file
 
+use super::glob_walk::display_string;
 use super::project_root::ProjectRoot;
 use quorum_domain::tool::{
     entities::{RiskLevel, ToolCall, ToolDefinition, ToolParameter},
@@ -139,7 +140,8 @@ pub fn execute_read_file(call: &ToolCall, root: &ProjectRoot) -> ToolResult {
     ToolResult::success(READ_FILE, output).with_metadata(ToolResultMetadata {
         duration_ms: Some(duration_ms),
         bytes: Some(bytes),
-        path: Some(path_str.to_string()),
+        // `.` and `..` resolved, so that the path names the file that is read
+        path: Some(display_string(&resolved.display)),
         ..Default::default()
     })
 }
@@ -445,6 +447,27 @@ mod tests {
 
         let result = project.read("src_link/lib.rs");
         assert!(result.is_success(), "{:?}", result.error());
+    }
+
+    /// The path reported names the file that is read: `link/../target` is
+    /// read as the root's `target` (`.` and `..` resolved lexically) and
+    /// reported as `target`, not as the argument, which the file system
+    /// resolves to `nested/target`.
+    #[cfg(unix)]
+    #[test]
+    fn test_read_file_reports_lexically_resolved_path() {
+        use std::os::unix::fs::symlink;
+        let project = Project::new();
+        let proj = project.proj();
+        fs::create_dir_all(proj.join("nested/child")).unwrap();
+        fs::write(proj.join("target"), "root target").unwrap();
+        fs::write(proj.join("nested/target"), "nested target").unwrap();
+        symlink("nested/child", proj.join("link")).unwrap();
+
+        let result = project.read("link/../target");
+        assert!(result.is_success(), "{:?}", result.error());
+        assert_eq!(result.output().unwrap(), "root target");
+        assert_eq!(result.metadata.path.as_deref(), Some("target"));
     }
 
     /// #372: a root given through a symbolic link accepts absolute paths that
