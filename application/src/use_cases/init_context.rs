@@ -441,9 +441,11 @@ impl InitContextUseCase {
         let synthesis_prompt = AgentPromptTemplate::context_synthesis(&analyses, &date);
         let system_prompt = AgentPromptTemplate::context_synthesis_system();
 
+        // Text-only: the synthesis works from the analyses embedded in the
+        // prompt, so the session gets no tools (#372).
         let session = self
             .gateway
-            .create_session_with_system_prompt(&input.moderator, system_prompt)
+            .create_text_only_session(&input.moderator, system_prompt)
             .await?;
 
         let content = session
@@ -472,6 +474,10 @@ impl InitContextUseCase {
 
     /// Queries a single model for project analysis.
     ///
+    /// The session is text-only: the prompt embeds the project files, so the
+    /// model needs no tools, and a session with the Copilot CLI built-in tools
+    /// could read files outside the project (#372).
+    ///
     /// # Arguments
     ///
     /// * `gateway` - The LLM gateway
@@ -486,7 +492,9 @@ impl InitContextUseCase {
         model: &Model,
         prompt: &str,
     ) -> Result<String, GatewayError> {
-        let session = gateway.create_session(model).await?;
+        let session = gateway
+            .create_text_only_session(model, AgentPromptTemplate::context_analysis_system())
+            .await?;
         session.send(prompt).await
     }
 }
@@ -686,6 +694,153 @@ mod tests {
             progress.failed.lock().unwrap().len(),
             1,
             "the failed model must be reported exactly once"
+        );
+    }
+
+    /// Which gateway method created a session.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Call {
+        Plain,
+        WithSystemPrompt,
+        TextOnly,
+        Streaming,
+    }
+
+    /// Session that answers every message with a fixed text.
+    struct FixedSession(Model);
+
+    #[async_trait::async_trait]
+    impl LlmSession for FixedSession {
+        fn model(&self) -> &Model {
+            &self.0
+        }
+
+        async fn send(&self, _content: &str) -> Result<String, GatewayError> {
+            Ok(format!("analysis by {}", self.0))
+        }
+    }
+
+    /// Records which method created each session, for which model, and with
+    /// which system prompt. Every trait method is implemented separately, so a
+    /// session created through the wrong method shows up under its own [`Call`].
+    #[derive(Default)]
+    struct RecordingGateway {
+        calls: Mutex<Vec<(Call, Model, Option<String>)>>,
+    }
+
+    impl RecordingGateway {
+        fn record(&self, call: Call, model: &Model, prompt: Option<&str>) -> Box<dyn LlmSession> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((call, model.clone(), prompt.map(str::to_string)));
+            Box::new(FixedSession(model.clone()))
+        }
+
+        fn calls(&self) -> Vec<(Call, Model, Option<String>)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmGateway for RecordingGateway {
+        async fn create_session(&self, model: &Model) -> Result<Box<dyn LlmSession>, GatewayError> {
+            Ok(self.record(Call::Plain, model, None))
+        }
+
+        async fn create_session_with_system_prompt(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            Ok(self.record(Call::WithSystemPrompt, model, Some(system_prompt)))
+        }
+
+        async fn create_text_only_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            Ok(self.record(Call::TextOnly, model, Some(system_prompt)))
+        }
+
+        async fn create_streaming_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+            _observer: StreamObserver,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            Ok(self.record(Call::Streaming, model, Some(system_prompt)))
+        }
+
+        async fn available_models(&self) -> Result<Vec<Model>, GatewayError> {
+            Ok(vec![])
+        }
+    }
+
+    /// Regression test for #372: the /init analysis and synthesis must run in
+    /// text-only sessions, so the Copilot CLI built-in tools cannot read files
+    /// outside the project. The analysis session gets
+    /// `context_analysis_system` and the synthesis session keeps
+    /// `context_synthesis_system`.
+    #[tokio::test]
+    async fn test_analysis_and_synthesis_use_text_only_sessions() {
+        let gateway = Arc::new(RecordingGateway::default());
+        let use_case = InitContextUseCase::new(gateway.clone(), Arc::new(StubLoader));
+        let analysts = vec![Model::ClaudeSonnet45, Model::Gpt53Codex];
+        let moderator = Model::ClaudeOpus45;
+        let input =
+            InitContextInput::new("/project", analysts.clone()).with_moderator(moderator.clone());
+
+        let output = use_case
+            .execute_with_progress(input, &NoInitContextProgress)
+            .await
+            .expect("init must succeed");
+        assert_eq!(output.contributing_models.len(), analysts.len());
+
+        let calls = gateway.calls();
+        assert_eq!(
+            calls.len(),
+            analysts.len() + 1,
+            "one session per analyst and one for the moderator: {calls:?}"
+        );
+
+        for (call, model, _) in &calls {
+            match call {
+                Call::TextOnly => {}
+                Call::Plain | Call::WithSystemPrompt | Call::Streaming => {
+                    panic!("{model} got a {call:?} session, expected TextOnly: {calls:?}")
+                }
+            }
+        }
+
+        let analysis_system = AgentPromptTemplate::context_analysis_system();
+        let synthesis_system = AgentPromptTemplate::context_synthesis_system();
+
+        for analyst in &analysts {
+            let prompts: Vec<_> = calls
+                .iter()
+                .filter(|(_, model, prompt)| {
+                    model == analyst && prompt.as_deref() == Some(analysis_system)
+                })
+                .collect();
+            assert_eq!(
+                prompts.len(),
+                1,
+                "{analyst} must get one analysis session with context_analysis_system: {calls:?}"
+            );
+        }
+
+        let synthesis: Vec<_> = calls
+            .iter()
+            .filter(|(_, model, prompt)| {
+                *model == moderator && prompt.as_deref() == Some(synthesis_system)
+            })
+            .collect();
+        assert_eq!(
+            synthesis.len(),
+            1,
+            "the moderator must get one synthesis session with context_synthesis_system: {calls:?}"
         );
     }
 }

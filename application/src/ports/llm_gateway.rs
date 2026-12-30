@@ -65,7 +65,10 @@ pub trait LlmGateway: Send + Sync {
     /// Create a text-only session that cannot execute any tools.
     ///
     /// Used for review sessions where the model should only produce text
-    /// and must not trigger any side-effects (file writes, commands, etc.).
+    /// and must not trigger any side-effects (file writes, commands, etc.),
+    /// and for the `/init` analysis and synthesis sessions, whose prompts
+    /// embed everything the model needs, so that no tool can read files
+    /// outside the project (#372).
     ///
     /// There is no default implementation: every gateway states how it
     /// creates this session, so a wrapper that forgets to pass it on fails to

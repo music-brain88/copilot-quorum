@@ -577,6 +577,21 @@ Provide your analysis in a clear, structured format that would help a developer 
         )
     }
 
+    /// System prompt for the per-model project analysis (used in /init command)
+    ///
+    /// The analysis runs in a text-only session (no tools), so the prompt tells
+    /// the model to work only from the file contents embedded in the request.
+    pub fn context_analysis_system() -> &'static str {
+        r#"You are a software project analyst. Your task is to analyze a software project from the file contents provided in the request and write a structured summary of it.
+
+Guidelines:
+- Base your analysis only on the file contents included in the request
+- You cannot use any tools: you cannot open, list, or search files, and you cannot run commands
+- Do not write tool calls or tool results in your response
+- When the provided files do not show something, say that it is not shown instead of guessing
+- Respond with the analysis as plain text or markdown"#
+    }
+
     /// System prompt for context synthesis moderator (used in /init command)
     pub fn context_synthesis_system() -> &'static str {
         r#"You are a technical documentation synthesizer. Your task is to combine multiple analyses of a software project into a single, comprehensive context document.
@@ -1141,5 +1156,16 @@ mod tests {
 
         assert!(prompt.contains("Build System"));
         assert!(prompt.contains("Cargo.toml"));
+    }
+
+    #[test]
+    fn test_context_analysis_system_limits_analysis_to_provided_files() {
+        let prompt = AgentPromptTemplate::context_analysis_system();
+
+        // The /init analysis runs in a text-only session (#372), so the system
+        // prompt must say the model works only from the embedded file contents
+        // and cannot use tools.
+        assert!(prompt.contains("only on the file contents included in the request"));
+        assert!(prompt.contains("You cannot use any tools"));
     }
 }
