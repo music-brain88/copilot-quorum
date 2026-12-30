@@ -41,10 +41,10 @@ copilot-quorum --no-log-file "Your task"
 
 - ログのファイル（`.log` と `.conversation.jsonl`）は `0600` で作られます。
 - 既定の置き場（`~/.local/share/copilot-quorum/logs`）は `0700` で作られます。古いバージョンが作った置き場が `0755` などの広い権限で在るときは、起動時に `0700` に直されます。
-- `--log-dir` に既に在るディレクトリを渡したときは、copilot-quorum はその権限を変えません。権限が広い（group か other のビットが立っている）ときは、stderr に次のような警告が 1 回出ます。必要なら自分で `chmod 700 <ディレクトリ>` を実行してください。
+- `--log-dir` に既に在るディレクトリを渡したときは、copilot-quorum はその権限を変えません。権限が広い（group か other のビットが立っている）ときは、stderr に次のような警告が 1 回出ます。必要なら、そのディレクトリを持ち主だけが入れる権限（mode 700）に自分で直してください。
 
 ```
-Warning: Log directory ./my-logs is accessible by other users (mode 755). Log files contain the full text of prompts; consider `chmod 700 ./my-logs`.
+Warning: Log directory ./my-logs is accessible by other users (mode 755). Log files contain the full text of prompts; restricting the directory to owner-only access (mode 700) is recommended.
 ```
 
 - `--log-dir` に無いディレクトリを渡したときは、copilot-quorum がそのディレクトリを `0700` で作ります。

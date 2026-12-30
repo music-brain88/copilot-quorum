@@ -68,6 +68,20 @@ fn resolve_log_dir(override_path: Option<&Path>) -> PathBuf {
     PathBuf::from(".copilot-quorum").join("logs")
 }
 
+/// Warning for a `--log-dir` directory that other users can access (#373).
+///
+/// Deliberately contains no copy-and-paste shell command: the path may
+/// contain spaces or shell metacharacters.
+fn broad_log_dir_warning(log_dir: &Path, mode: u32) -> String {
+    format!(
+        "Warning: Log directory {} is accessible by other users (mode {:03o}). \
+         Log files contain the full text of prompts; restricting the directory \
+         to owner-only access (mode 700) is recommended.",
+        log_dir.display(),
+        mode
+    )
+}
+
 /// Generate a timestamped session prefix for log files.
 fn generate_session_prefix() -> String {
     let now = chrono::Local::now();
@@ -137,13 +151,9 @@ fn init_logging(
         }
     };
     match dir_outcome {
-        LogDirOutcome::LeftBroad { mode } => eprintln!(
-            "Warning: Log directory {} is accessible by other users (mode {:03o}). \
-             Log files contain the full text of prompts; consider `chmod 700 {}`.",
-            log_dir.display(),
-            mode,
-            log_dir.display()
-        ),
+        LogDirOutcome::LeftBroad { mode } => {
+            eprintln!("{}", broad_log_dir_warning(&log_dir, mode))
+        }
         LogDirOutcome::Created
         | LogDirOutcome::AlreadyPrivate
         | LogDirOutcome::Tightened { .. } => {}
@@ -785,4 +795,19 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broad_log_dir_warning_has_path_and_mode_but_no_command() {
+        let message = broad_log_dir_warning(Path::new("./my logs"), 0o755);
+
+        assert!(message.contains("./my logs"), "{message}");
+        assert!(message.contains("755"), "{message}");
+        assert!(message.contains("prompts"), "{message}");
+        assert!(!message.contains("chmod"), "{message}");
+    }
 }

@@ -12,15 +12,25 @@
 //! - a directory the user chose with `--log-dir` is never chmod-ed; broad
 //!   permissions there are reported so the caller can warn.
 //!
+//! Limitation: only the permission bits (mode) are checked and fixed. ACLs
+//! (e.g. macOS ACLs, POSIX ACLs) are neither checked nor changed — neither on
+//! the log directory nor ACLs a new log file inherits from its parent. Where
+//! an ACL grants other users access, the logs may be readable by them.
+//!
 //! ログのファイルにはプロンプトの全文が入るため、持ち主だけが読める権限で作る。
 //! ファイルは作るときに 0600 を指定し、ディレクトリは 0700 で作る。既定の置き場は
 //! 既に在って権限が広ければ 0700 に直し、`--log-dir` で指定された置き場は権限を
 //! 変えずに、広ければ呼び出し側が警告できるよう戻り値で知らせる。
+//!
+//! 限界: copilot-quorum が確かめて直すのは、権限のビット(mode)だけである。ACL
+//! (macOS の ACL など)は確かめず、変えない。ログのディレクトリに付いた ACL も、
+//! 新しいログのファイルが親のディレクトリから継ぐ ACL も、確かめない範囲に入る。
+//! ACL がほかの利用者に許可を与えているディレクトリでは、ログがその利用者に読めうる。
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Mode for newly created log directories (owner-only).
 pub const LOG_DIR_MODE: u32 = 0o700;
@@ -80,6 +90,12 @@ pub fn is_broad(mode: u32) -> bool {
 
 /// Prepare the log directory with owner-only permissions.
 ///
+/// The path is normalized first: a trailing separator and `.` components are
+/// dropped (`logs/` and `logs/.` become `logs`), and every step below uses the
+/// normalized path. Without this, `O_NOFOLLOW` would not apply to a symlink
+/// at `logs` when given `logs/` or `logs/.`, because the kernel resolves the
+/// link before reaching the (empty or `.`) last component.
+///
 /// - Missing parents are created with mode `0700` (recursively); the final
 ///   directory is created non-recursively with mode `0700` so that an
 ///   existing entry is detected via `AlreadyExists`.
@@ -91,9 +107,15 @@ pub fn is_broad(mode: u32) -> bool {
 /// - An existing [`LogDirKind::UserSpecified`] directory is never chmod-ed.
 ///
 /// Returns `Err` when the directory cannot be created, is not a directory,
-/// or the default directory's permissions cannot be fixed. The caller should
-/// then continue without file logging.
+/// or the default directory's permissions cannot be fixed. A default
+/// directory the owner cannot read (e.g. mode `0300`) cannot be opened, so it
+/// also returns `Err` and is left unchanged. The caller should then continue
+/// without file logging.
 pub fn prepare_log_dir(path: &Path, kind: LogDirKind) -> io::Result<LogDirOutcome> {
+    // Drop a trailing separator and `.` components (see above).
+    let normalized: PathBuf = path.components().collect();
+    let path = normalized.as_path();
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -286,6 +308,33 @@ mod tests {
         assert_eq!(outcome, LogDirOutcome::LeftBroad { mode: 0o755 });
         assert!(outcome.needs_warning());
         assert_eq!(mode_of(&target), 0o755);
+    }
+
+    /// A symlink path with a trailing `/` or `/.` must not be followed by the
+    /// `O_NOFOLLOW` open (the kernel resolves the link before the last
+    /// component then). The path is normalized first, so the target stays 0755.
+    fn assert_symlink_with_suffix_is_not_changed(suffix: &str) {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("real-logs");
+        mkdir_with_mode(&target, 0o755);
+        let link = tmp.path().join("logs");
+        symlink(&target, &link).unwrap();
+        let path = PathBuf::from(format!("{}{suffix}", link.display()));
+
+        let outcome = prepare_log_dir(&path, LogDirKind::Default).unwrap();
+
+        assert_eq!(outcome, LogDirOutcome::LeftBroad { mode: 0o755 });
+        assert_eq!(mode_of(&target), 0o755);
+    }
+
+    #[test]
+    fn default_dir_symlink_with_trailing_separator_is_not_changed() {
+        assert_symlink_with_suffix_is_not_changed("/");
+    }
+
+    #[test]
+    fn default_dir_symlink_with_trailing_dot_is_not_changed() {
+        assert_symlink_with_suffix_is_not_changed("/.");
     }
 
     #[test]
