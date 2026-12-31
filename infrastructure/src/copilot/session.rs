@@ -155,10 +155,11 @@ enum ToolSessionKind {
     /// and permissions are auto-approved (`setApproveAll`).
     WithBuiltInTools,
     /// Only the passed tools are available (`availableTools` lists them as
-    /// `custom:<name>`, which selects only a passed tool, while a bare name
-    /// matches built-in, MCP and passed tools alike — #395), the system
-    /// prompt replaces the default one, and only the passed tools' permission
-    /// requests are approved (#388).
+    /// `custom:<name>`, which matches a tool passed in `tools` or registered
+    /// by a custom agent but no built-in or MCP tool of the same name, while
+    /// a bare name matches built-in, MCP and passed tools alike — #395), the
+    /// system prompt replaces the default one, and only the passed tools'
+    /// permission requests are approved (#388).
     PassedToolsOnly,
 }
 
@@ -189,13 +190,17 @@ fn session_permissions(kind: SessionKind<'_>) -> SessionPermissions {
 
 /// The `availableTools` entry that selects the passed tool `name`.
 ///
-/// The `custom:` prefix limits the entry to a tool passed in `tools`; a bare
-/// name would also select a built-in or MCP tool of the same name (the SDK
-/// bundled with Copilot CLI 1.0.122, `types.d.ts` and `toolSet.d.ts`).
-/// Copilot CLI 1.0.122 accepted it with gpt-6.2-sol, grok-4.7 and
-/// gemini-4-carbon: the passed tool stayed callable, its permission request
-/// still named it without the prefix, and `session.tools.getCurrentMetadata`
-/// listed only it (#395). A same-named built-in or MCP tool was not tried.
+/// `custom:<name>` matches a tool passed in `tools` or a tool registered by
+/// a custom agent, and no built-in or MCP tool of the same name; a bare name
+/// would also select a built-in or MCP tool of the same name (the SDK bundled
+/// with Copilot CLI 1.0.122, `types.d.ts` and `toolSet.d.ts`). Quorum's
+/// `session.create` registers no custom agent, so here the entry selects only
+/// the passed tool. Copilot CLI 1.0.122 accepted it with gpt-6.2-sol,
+/// grok-4.7 and gemini-4-carbon: the passed tool stayed callable, its
+/// permission request still named it without the prefix, and
+/// `session.tools.getCurrentMetadata` listed only it (#395). Neither a
+/// same-named built-in or MCP tool nor a session with custom-agent tools was
+/// tried.
 fn passed_tool_selector(name: &str) -> String {
     format!("custom:{name}")
 }
@@ -1250,8 +1255,9 @@ mod tests {
         // #388: the tool session lists the passed tools in availableTools,
         // which leaves out the CLI's built-in and MCP tools, and replaces the
         // default system prompt. #395: each entry is `custom:<name>`, which
-        // the SDK bundled with Copilot CLI 1.0.122 documents as matching only
-        // a passed tool, not a built-in or MCP tool of the same name.
+        // the SDK bundled with Copilot CLI 1.0.122 documents as matching a
+        // tool passed in `tools` or registered by a custom agent, and not a
+        // built-in or MCP tool of the same name.
         let kind = tool_session_kind(SessionKind::PassedToolsOnly("review prompt"));
         let params = tool_session_params(
             &Model::ClaudeSonnet55,
