@@ -61,7 +61,8 @@ impl ProviderAdapter for CopilotProviderAdapter {
         system_prompt: &str,
     ) -> Result<Box<dyn LlmSession>, GatewayError> {
         // The gateway limits the tool session that `send_with_tools`
-        // creates to the passed tools (`availableTools` with their names).
+        // creates to the passed tools (`availableTools` with `custom:<name>`
+        // for each of them — #395).
         self.inner
             .create_passed_tools_only_session(model, system_prompt)
             .await
