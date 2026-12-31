@@ -30,7 +30,7 @@ use crate::copilot::protocol::{
     CopilotToolDefinition, CreateSessionParams, JsonRpcRequest, JsonRpcResponseOut, SendParams,
     SessionEventOptions, SystemMessageConfig, SystemMessageMode, ToolCallResult,
 };
-use crate::copilot::router::{MessageRouter, SessionChannel};
+use crate::copilot::router::{MessageRouter, SessionChannel, SessionPermissions};
 use crate::copilot::transport::StreamingOutcome;
 use async_trait::async_trait;
 use quorum_application::ports::llm_gateway::{
@@ -108,6 +108,9 @@ pub struct CopilotSession {
     model: Model,
     system_prompt: Option<String>,
     tool_session: Mutex<Option<ToolSessionState>>,
+    /// How `send_with_tools` builds the tool session, decided from the
+    /// session's [`SessionKind`] by [`tool_session_kind`].
+    tool_session_kind: ToolSessionKind,
     /// Optional observer that receives each streaming text chunk.
     /// Injected at construction time via [`new_with_observer`](Self::new_with_observer),
     /// immutable thereafter (no Mutex needed).
@@ -137,6 +140,64 @@ enum SessionKind<'a> {
     /// [`CopilotSession::new_text_only`]: no tools at all, so the system prompt
     /// replaces the default one that encourages tool use (#349).
     TextOnly(&'a str),
+    /// [`CopilotSession::new_passed_tools_only`]: the session itself is like
+    /// `TextOnly` (`availableTools: []`, system prompt replacing the default
+    /// one), and `send_with_tools()` creates a tool session that can use only
+    /// the passed tools ([`ToolSessionKind::PassedToolsOnly`], #388).
+    PassedToolsOnly(&'a str),
+}
+
+/// How `send_with_tools()` builds the separate tool session of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolSessionKind {
+    /// The CLI's built-in tools stay available next to the passed ones (no
+    /// `availableTools`), the system prompt is appended to the default one,
+    /// and permissions are auto-approved (`setApproveAll`).
+    WithBuiltInTools,
+    /// Only the passed tools are available (`availableTools` lists their
+    /// names; Copilot CLI 1.0.122 matches a bare name against built-in, MCP
+    /// and passed tools alike), the system prompt replaces the default one,
+    /// and only the passed tools' permission requests are approved (#388).
+    PassedToolsOnly,
+}
+
+/// The tool session that a session of `kind` creates in `send_with_tools()`.
+fn tool_session_kind(kind: SessionKind<'_>) -> ToolSessionKind {
+    match kind {
+        SessionKind::BuiltInTools(_) | SessionKind::Streaming(_) | SessionKind::TextOnly(_) => {
+            ToolSessionKind::WithBuiltInTools
+        }
+        SessionKind::PassedToolsOnly(_) => ToolSessionKind::PassedToolsOnly,
+    }
+}
+
+/// The permission handling of a session of `kind` itself.
+///
+/// The session of the passed-tools-only kind is given no tool to approve:
+/// `send()` has no tools.
+fn session_permissions(kind: SessionKind<'_>) -> SessionPermissions {
+    match kind {
+        SessionKind::BuiltInTools(_) | SessionKind::Streaming(_) | SessionKind::TextOnly(_) => {
+            SessionPermissions::ApproveAll
+        }
+        SessionKind::PassedToolsOnly(_) => SessionPermissions::PassedToolsOnly {
+            allowed_tools: Vec::new(),
+        },
+    }
+}
+
+/// The permission handling of a tool session of `kind` that was passed
+/// `tools`.
+fn tool_session_permissions(
+    kind: ToolSessionKind,
+    tools: &[CopilotToolDefinition],
+) -> SessionPermissions {
+    match kind {
+        ToolSessionKind::WithBuiltInTools => SessionPermissions::ApproveAll,
+        ToolSessionKind::PassedToolsOnly => SessionPermissions::PassedToolsOnly {
+            allowed_tools: tools.iter().map(|t| t.name.clone()).collect(),
+        },
+    }
 }
 
 /// The `events` option of `session.create` for a session whose response is
@@ -155,7 +216,7 @@ fn session_params(model: &Model, kind: SessionKind<'_>) -> CreateSessionParams {
     let (system_prompt, mode, available_tools, has_observer) = match kind {
         SessionKind::BuiltInTools(prompt) => (prompt, SystemMessageMode::Append, None, false),
         SessionKind::Streaming(prompt) => (prompt, SystemMessageMode::Append, Some(vec![]), true),
-        SessionKind::TextOnly(prompt) => (
+        SessionKind::TextOnly(prompt) | SessionKind::PassedToolsOnly(prompt) => (
             Some(prompt),
             SystemMessageMode::Replace,
             Some(vec![]),
@@ -179,8 +240,12 @@ fn session_params(model: &Model, kind: SessionKind<'_>) -> CreateSessionParams {
 /// Build the `session.create` parameters for the tool session that
 /// [`CopilotSession::create_tool_session_and_send`] creates.
 ///
-/// The tool session keeps the CLI's built-in tools next to the passed ones
-/// (no `availableTools`) and appends the system prompt to the default one.
+/// A [`ToolSessionKind::WithBuiltInTools`] tool session keeps the CLI's
+/// built-in tools next to the passed ones (no `availableTools`) and appends
+/// the system prompt to the default one. A [`ToolSessionKind::PassedToolsOnly`]
+/// tool session sends `availableTools` with the names of the passed tools,
+/// so the built-in and MCP tools are not available, and replaces the default
+/// system prompt (#388).
 /// It asks for streamed deltas when the session that creates it has an
 /// observer, which receives the tool session's chunks too.
 fn tool_session_params(
@@ -188,16 +253,24 @@ fn tool_session_params(
     system_prompt: Option<&str>,
     tools: Vec<CopilotToolDefinition>,
     has_observer: bool,
+    kind: ToolSessionKind,
 ) -> CreateSessionParams {
+    let (mode, available_tools) = match kind {
+        ToolSessionKind::WithBuiltInTools => (SystemMessageMode::Append, None),
+        ToolSessionKind::PassedToolsOnly => (
+            SystemMessageMode::Replace,
+            Some(tools.iter().map(|t| t.name.clone()).collect()),
+        ),
+    };
     CreateSessionParams {
         model: Some(model.to_string()),
         system_prompt: system_prompt.map(str::to_string),
         system_message: system_prompt.map(|content| SystemMessageConfig {
-            mode: SystemMessageMode::Append,
+            mode,
             content: content.to_string(),
         }),
         tools: Some(tools),
-        available_tools: None,
+        available_tools,
         events: stream_events(has_observer),
     }
 }
@@ -219,9 +292,13 @@ impl CopilotSession {
     ) -> Result<Self> {
         info!("Creating session with model: {}", model);
 
-        let params = session_params(&model, SessionKind::BuiltInTools(system_prompt.as_deref()));
+        let kind = SessionKind::BuiltInTools(system_prompt.as_deref());
+        let params = session_params(&model, kind);
+        let tool_session_kind = tool_session_kind(kind);
 
-        let (session_id, channel) = router.create_session(params).await?;
+        let (session_id, channel) = router
+            .create_session(params, session_permissions(kind))
+            .await?;
         debug!("Session created: {}", session_id);
 
         Ok(Self {
@@ -231,6 +308,7 @@ impl CopilotSession {
             model,
             system_prompt,
             tool_session: Mutex::new(None),
+            tool_session_kind,
             stream_observer: None,
         })
     }
@@ -258,9 +336,13 @@ impl CopilotSession {
     ) -> Result<Self> {
         info!("Creating streaming session with model: {}", model);
 
-        let params = session_params(&model, SessionKind::Streaming(system_prompt.as_deref()));
+        let kind = SessionKind::Streaming(system_prompt.as_deref());
+        let params = session_params(&model, kind);
+        let tool_session_kind = tool_session_kind(kind);
 
-        let (session_id, channel) = router.create_session(params).await?;
+        let (session_id, channel) = router
+            .create_session(params, session_permissions(kind))
+            .await?;
         debug!("Streaming session created: {}", session_id);
 
         Ok(Self {
@@ -270,6 +352,7 @@ impl CopilotSession {
             model,
             system_prompt,
             tool_session: Mutex::new(None),
+            tool_session_kind,
             stream_observer: Some(observer),
         })
     }
@@ -290,9 +373,13 @@ impl CopilotSession {
     ) -> Result<Self> {
         info!("Creating text-only session with model: {}", model);
 
-        let params = session_params(&model, SessionKind::TextOnly(&system_prompt));
+        let kind = SessionKind::TextOnly(&system_prompt);
+        let params = session_params(&model, kind);
+        let tool_session_kind = tool_session_kind(kind);
 
-        let (session_id, channel) = router.create_session(params).await?;
+        let (session_id, channel) = router
+            .create_session(params, session_permissions(kind))
+            .await?;
         debug!("Text-only session created: {}", session_id);
 
         Ok(Self {
@@ -302,6 +389,52 @@ impl CopilotSession {
             model,
             system_prompt: Some(system_prompt),
             tool_session: Mutex::new(None),
+            tool_session_kind,
+            stream_observer: None,
+        })
+    }
+
+    /// Create a session whose `send_with_tools()` can use only the tools
+    /// passed to each call (#388).
+    ///
+    /// The session itself is like [`new_text_only`](Self::new_text_only):
+    /// `availableTools: []` and the system prompt with `mode: "replace"`, so
+    /// `send()` has no tools. The tool session that `send_with_tools()`
+    /// creates sends `availableTools` with the names of the passed tools,
+    /// which leaves out the CLI's built-in and MCP tools, and replaces the
+    /// default system prompt too.
+    ///
+    /// Both sessions send `session.permissions.setRequired` instead of
+    /// `setApproveAll`, and approve only `custom-tool` permission requests for
+    /// the passed tools ([`SessionPermissions::PassedToolsOnly`]); creating
+    /// either session fails when `setRequired` fails.
+    ///
+    /// Checked with Copilot CLI 1.0.122 only; whether later versions keep
+    /// treating these options the same way has not been checked.
+    pub async fn new_passed_tools_only(
+        router: Arc<MessageRouter>,
+        model: Model,
+        system_prompt: String,
+    ) -> Result<Self> {
+        info!("Creating passed-tools-only session with model: {}", model);
+
+        let kind = SessionKind::PassedToolsOnly(&system_prompt);
+        let params = session_params(&model, kind);
+        let tool_session_kind = tool_session_kind(kind);
+
+        let (session_id, channel) = router
+            .create_session(params, session_permissions(kind))
+            .await?;
+        debug!("Passed-tools-only session created: {}", session_id);
+
+        Ok(Self {
+            router,
+            session_id,
+            channel: Mutex::new(channel),
+            model,
+            system_prompt: Some(system_prompt),
+            tool_session: Mutex::new(None),
+            tool_session_kind,
             stream_observer: None,
         })
     }
@@ -464,11 +597,13 @@ impl CopilotSession {
         }
 
         // Create a new session with tools
+        let permissions = tool_session_permissions(self.tool_session_kind, &copilot_tools);
         let params = tool_session_params(
             &self.model,
             self.system_prompt.as_deref(),
             copilot_tools,
             self.stream_observer.is_some(),
+            self.tool_session_kind,
         );
 
         let payload_size = serde_json::to_string(&params).map(|s| s.len()).unwrap_or(0);
@@ -476,7 +611,7 @@ impl CopilotSession {
 
         let (tool_session_id, mut tool_channel) = self
             .router
-            .create_session(params)
+            .create_session(params, permissions)
             .await
             .map_err(|e| GatewayError::RequestFailed(e.to_string()))?;
 
@@ -833,6 +968,7 @@ impl LlmSession for CopilotSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::copilot::router::permission_setup_request;
 
     fn msg(output: &str, is_error: bool, is_rejected: bool) -> ToolResultMessage {
         ToolResultMessage {
@@ -950,6 +1086,7 @@ mod tests {
             Some("planning prompt"),
             vec![create_plan_tool()],
             true,
+            tool_session_kind(SessionKind::Streaming(Some("planning prompt"))),
         );
 
         let json = serde_json::to_value(&params).unwrap();
@@ -968,6 +1105,7 @@ mod tests {
             Some("agent prompt"),
             vec![create_plan_tool()],
             false,
+            tool_session_kind(SessionKind::BuiltInTools(Some("agent prompt"))),
         );
 
         assert_eq!(params.events, None);
@@ -981,6 +1119,7 @@ mod tests {
             None,
             vec![create_plan_tool()],
             false,
+            tool_session_kind(SessionKind::BuiltInTools(None)),
         );
         assert_eq!(top_level_keys(&without_prompt), vec!["model", "tools"]);
     }
@@ -1051,5 +1190,121 @@ mod tests {
             tool_results_to_external_outcome(&results),
             Err("Tool rejected: weird".to_string())
         );
+    }
+
+    fn passed_tool(name: &str) -> CopilotToolDefinition {
+        CopilotToolDefinition {
+            name: name.to_string(),
+            description: format!("{name} tool"),
+            parameters: serde_json::json!({ "type": "object" }),
+            overrides_built_in_tool: true,
+        }
+    }
+
+    #[test]
+    fn passed_tools_only_session_keeps_its_session_create_json() {
+        // #388: the session itself (used by send()) has no tools, like a
+        // text-only session.
+        let params = session_params(
+            &Model::ClaudeSonnet55,
+            SessionKind::PassedToolsOnly("review prompt"),
+        );
+
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            serde_json::json!({
+                "model": "claude-sonnet-5.5",
+                "systemPrompt": "review prompt",
+                "systemMessage": { "mode": "replace", "content": "review prompt" },
+                "availableTools": [],
+            })
+        );
+    }
+
+    #[test]
+    fn passed_tools_only_tool_session_keeps_its_session_create_json() {
+        // #388: the tool session lists the passed tools in availableTools,
+        // which leaves out the CLI's built-in and MCP tools (checked with
+        // Copilot CLI 1.0.122), and replaces the default system prompt.
+        let kind = tool_session_kind(SessionKind::PassedToolsOnly("review prompt"));
+        let params = tool_session_params(
+            &Model::ClaudeSonnet55,
+            Some("review prompt"),
+            vec![passed_tool("read_file"), passed_tool("grep_search")],
+            false,
+            kind,
+        );
+
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            serde_json::json!({
+                "model": "claude-sonnet-5.5",
+                "systemPrompt": "review prompt",
+                "systemMessage": { "mode": "replace", "content": "review prompt" },
+                "tools": [
+                    {
+                        "name": "read_file",
+                        "description": "read_file tool",
+                        "parameters": { "type": "object" },
+                        "overridesBuiltInTool": true,
+                    },
+                    {
+                        "name": "grep_search",
+                        "description": "grep_search tool",
+                        "parameters": { "type": "object" },
+                        "overridesBuiltInTool": true,
+                    },
+                ],
+                "availableTools": ["read_file", "grep_search"],
+            })
+        );
+    }
+
+    #[test]
+    fn only_passed_tools_only_sessions_send_set_required() {
+        // #388: both sessions of the passed-tools-only kind send setRequired
+        // and not setApproveAll; the three other kinds, and their tool
+        // sessions, send setApproveAll and not setRequired.
+        let tools = [passed_tool("read_file"), passed_tool("grep_search")];
+        let method =
+            |permissions: &SessionPermissions| permission_setup_request("s", permissions).method;
+
+        for kind in [
+            SessionKind::BuiltInTools(Some("prompt")),
+            SessionKind::Streaming(Some("prompt")),
+            SessionKind::TextOnly("prompt"),
+        ] {
+            let session = session_permissions(kind);
+            let tool_session = tool_session_permissions(tool_session_kind(kind), &tools);
+            assert_eq!(session, SessionPermissions::ApproveAll, "{kind:?}");
+            assert_eq!(tool_session, SessionPermissions::ApproveAll, "{kind:?}");
+            assert_eq!(method(&session), "session.permissions.setApproveAll");
+            assert_eq!(method(&tool_session), "session.permissions.setApproveAll");
+        }
+
+        let kind = SessionKind::PassedToolsOnly("prompt");
+        let session = session_permissions(kind);
+        let tool_session = tool_session_permissions(tool_session_kind(kind), &tools);
+        assert_eq!(
+            session,
+            SessionPermissions::PassedToolsOnly {
+                allowed_tools: vec![]
+            }
+        );
+        assert_eq!(
+            tool_session,
+            SessionPermissions::PassedToolsOnly {
+                allowed_tools: vec!["read_file".to_string(), "grep_search".to_string()]
+            }
+        );
+        for permissions in [&session, &tool_session] {
+            let request = permission_setup_request("s", permissions);
+            assert_eq!(request.method, "session.permissions.setRequired");
+            // No providerId: a direct host requirement.
+            assert_eq!(
+                request.params,
+                Some(serde_json::json!({ "sessionId": "s", "required": true }))
+            );
+        }
     }
 }

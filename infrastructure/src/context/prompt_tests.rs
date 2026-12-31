@@ -91,6 +91,14 @@ impl LlmGateway for RecordingGateway {
         Ok(self.session(model))
     }
 
+    async fn create_passed_tools_only_session(
+        &self,
+        model: &Model,
+        _system_prompt: &str,
+    ) -> Result<Box<dyn LlmSession>, GatewayError> {
+        Ok(self.session(model))
+    }
+
     async fn create_streaming_session(
         &self,
         model: &Model,

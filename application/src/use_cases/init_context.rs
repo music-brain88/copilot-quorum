@@ -631,6 +631,15 @@ mod tests {
                 .await
         }
 
+        async fn create_passed_tools_only_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.create_session_with_system_prompt(model, system_prompt)
+                .await
+        }
+
         async fn create_streaming_session(
             &self,
             model: &Model,
@@ -703,6 +712,7 @@ mod tests {
         Plain,
         WithSystemPrompt,
         TextOnly,
+        PassedToolsOnly,
         Streaming,
     }
 
@@ -764,6 +774,14 @@ mod tests {
             Ok(self.record(Call::TextOnly, model, Some(system_prompt)))
         }
 
+        async fn create_passed_tools_only_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            Ok(self.record(Call::PassedToolsOnly, model, Some(system_prompt)))
+        }
+
         async fn create_streaming_session(
             &self,
             model: &Model,
@@ -808,7 +826,7 @@ mod tests {
         for (call, model, _) in &calls {
             match call {
                 Call::TextOnly => {}
-                Call::Plain | Call::WithSystemPrompt | Call::Streaming => {
+                Call::Plain | Call::WithSystemPrompt | Call::PassedToolsOnly | Call::Streaming => {
                     panic!("{model} got a {call:?} session, expected TextOnly: {calls:?}")
                 }
             }

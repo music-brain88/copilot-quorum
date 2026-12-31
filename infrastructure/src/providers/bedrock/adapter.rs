@@ -117,6 +117,20 @@ impl ProviderAdapter for BedrockProviderAdapter {
         self.create_bedrock_session(model, Some(system_prompt.to_string()))
     }
 
+    async fn create_passed_tools_only_session(
+        &self,
+        model: &Model,
+        system_prompt: &str,
+    ) -> Result<Box<dyn LlmSession>, GatewayError> {
+        // Bedrock has no built-in tools, so a normal session keeps the
+        // contract that the provider's built-in tools cannot be used. Unlike
+        // the Copilot adapter, it carries the tool configuration of an
+        // earlier `send_with_tools` over to later `send` calls and to
+        // `send_with_tools` calls with no tools (`session.rs`), so those
+        // calls can still use the tools that the caller passed before.
+        self.create_bedrock_session(model, Some(system_prompt.to_string()))
+    }
+
     async fn create_streaming_session(
         &self,
         model: &Model,

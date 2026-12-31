@@ -1683,6 +1683,15 @@ mod tests {
                 .await
         }
 
+        async fn create_passed_tools_only_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.create_session_with_system_prompt(model, system_prompt)
+                .await
+        }
+
         async fn create_streaming_session(
             &self,
             model: &Model,

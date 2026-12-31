@@ -82,6 +82,34 @@ pub trait LlmGateway: Send + Sync {
         system_prompt: &str,
     ) -> Result<Box<dyn LlmSession>, GatewayError>;
 
+    /// Create a session in which the provider's built-in tools cannot be
+    /// used, so the model can use only tools that the caller passes.
+    ///
+    /// The contract every provider keeps is that the provider's built-in
+    /// tools cannot be used. That `send` has no tools, and that
+    /// `send_with_tools` can use only the tools passed to that very call, is
+    /// how the Copilot adapter behaves. A normal Bedrock session carries the
+    /// tool configuration of an earlier `send_with_tools` over to later
+    /// `send` calls and to `send_with_tools` calls with no tools
+    /// (`bedrock/session.rs`); Bedrock has no built-in tools. For a review
+    /// model that reads the repository with quorum's own read-only tools,
+    /// without the provider's built-in tools that can write files or run
+    /// commands (#388).
+    ///
+    /// There is no default implementation, like
+    /// [`create_text_only_session`](Self::create_text_only_session), so a
+    /// wrapper that forgets to pass it on fails to compile (#359). The Copilot
+    /// adapter sends `availableTools: []` for the session itself and, for the
+    /// tool session that `send_with_tools` creates, `availableTools` with the
+    /// names of the passed tools; it approves only the permission requests
+    /// for those tools. A provider without built-in tools (Bedrock, test
+    /// mocks) delegates to `create_session_with_system_prompt`.
+    async fn create_passed_tools_only_session(
+        &self,
+        model: &Model,
+        system_prompt: &str,
+    ) -> Result<Box<dyn LlmSession>, GatewayError>;
+
     /// Create a new session with a stream observer for real-time chunk delivery.
     ///
     /// The observer receives each text chunk during streaming, enabling per-model

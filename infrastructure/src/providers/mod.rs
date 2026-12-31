@@ -33,6 +33,19 @@ pub trait ProviderAdapter: Send + Sync {
         model: &Model,
         system_prompt: &str,
     ) -> Result<Box<dyn LlmSession>, GatewayError>;
+    /// Create a session in which the provider's built-in tools cannot be
+    /// used; that is the contract every provider keeps. That `send` has no
+    /// tools and that `send_with_tools` uses only the tools passed to that
+    /// call is the Copilot adapter's behavior: a normal Bedrock session
+    /// carries the tools of an earlier `send_with_tools` over to later `send`
+    /// calls and to `send_with_tools` calls with no tools (`bedrock/session.rs`). [`RoutingGateway`](routing::RoutingGateway) passes
+    /// [`LlmGateway::create_passed_tools_only_session`](quorum_application::ports::llm_gateway::LlmGateway::create_passed_tools_only_session)
+    /// here. No default implementation (#359, #388).
+    async fn create_passed_tools_only_session(
+        &self,
+        model: &Model,
+        system_prompt: &str,
+    ) -> Result<Box<dyn LlmSession>, GatewayError>;
     /// Create a session whose text chunks are passed to `observer` as they
     /// arrive. [`RoutingGateway`](routing::RoutingGateway) passes
     /// [`LlmGateway::create_streaming_session`](quorum_application::ports::llm_gateway::LlmGateway::create_streaming_session)
