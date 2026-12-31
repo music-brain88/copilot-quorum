@@ -207,6 +207,22 @@ impl LlmGateway for CopilotLlmGateway {
         Ok(Box::new(session))
     }
 
+    async fn create_passed_tools_only_session(
+        &self,
+        model: &Model,
+        system_prompt: &str,
+    ) -> Result<Box<dyn LlmSession>, GatewayError> {
+        let session = CopilotSession::new_passed_tools_only(
+            Arc::clone(&self.router),
+            model.clone(),
+            system_prompt.to_string(),
+        )
+        .await
+        .map_err(map_session_error)?;
+
+        Ok(Box::new(session))
+    }
+
     async fn available_models(&self) -> Result<Vec<Model>, GatewayError> {
         Ok(known_available_models())
     }

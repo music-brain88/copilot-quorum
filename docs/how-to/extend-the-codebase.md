@@ -28,6 +28,7 @@ impl ProviderAdapter for OllamaProviderAdapter {
     }
     async fn create_session_with_system_prompt(...) -> Result<Box<dyn LlmSession>, GatewayError> { ... }
     async fn create_text_only_session(...) -> Result<Box<dyn LlmSession>, GatewayError> { ... }
+    async fn create_passed_tools_only_session(...) -> Result<Box<dyn LlmSession>, GatewayError> { ... }
     async fn create_streaming_session(
         &self,
         model: &Model,

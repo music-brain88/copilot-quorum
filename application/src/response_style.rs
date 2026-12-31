@@ -92,6 +92,17 @@ impl LlmGateway for ResponseStyleGateway {
             .await
     }
 
+    async fn create_passed_tools_only_session(
+        &self,
+        model: &Model,
+        system_prompt: &str,
+    ) -> Result<Box<dyn LlmSession>, GatewayError> {
+        let styled = self.styled(system_prompt);
+        self.inner
+            .create_passed_tools_only_session(model, styled.as_deref().unwrap_or(system_prompt))
+            .await
+    }
+
     async fn create_streaming_session(
         &self,
         model: &Model,
@@ -123,6 +134,7 @@ mod tests {
         Plain,
         WithSystemPrompt,
         TextOnly,
+        PassedToolsOnly,
         Streaming,
     }
 
@@ -186,6 +198,14 @@ mod tests {
             Ok(self.record(Call::TextOnly, Some(system_prompt)))
         }
 
+        async fn create_passed_tools_only_session(
+            &self,
+            _model: &Model,
+            system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            Ok(self.record(Call::PassedToolsOnly, Some(system_prompt)))
+        }
+
         async fn create_streaming_session(
             &self,
             _model: &Model,
@@ -229,7 +249,7 @@ mod tests {
         Arc::new(|_: &str| {})
     }
 
-    /// Create one session through each of the four session methods.
+    /// Create one session through each of the five session methods.
     async fn create_all(gateway: &ResponseStyleGateway) {
         let model = Model::default();
         gateway.create_session(&model).await.unwrap();
@@ -239,6 +259,10 @@ mod tests {
             .unwrap();
         gateway
             .create_text_only_session(&model, SYSTEM)
+            .await
+            .unwrap();
+        gateway
+            .create_passed_tools_only_session(&model, SYSTEM)
             .await
             .unwrap();
         gateway
@@ -257,6 +281,7 @@ mod tests {
                 (Call::Plain, None),
                 (Call::WithSystemPrompt, Some(SYSTEM.to_string())),
                 (Call::TextOnly, Some(SYSTEM.to_string())),
+                (Call::PassedToolsOnly, Some(SYSTEM.to_string())),
                 (Call::Streaming, Some(SYSTEM.to_string())),
             ]
         );
@@ -272,6 +297,7 @@ mod tests {
                 (Call::Plain, None),
                 (Call::WithSystemPrompt, Some(SYSTEM.to_string())),
                 (Call::TextOnly, Some(SYSTEM.to_string())),
+                (Call::PassedToolsOnly, Some(SYSTEM.to_string())),
                 (Call::Streaming, Some(SYSTEM.to_string())),
             ]
         );
@@ -293,6 +319,7 @@ mod tests {
                 (Call::WithSystemPrompt, Some(instruction.clone())),
                 (Call::WithSystemPrompt, Some(styled.clone())),
                 (Call::TextOnly, Some(styled.clone())),
+                (Call::PassedToolsOnly, Some(styled.clone())),
                 (Call::Streaming, Some(styled)),
             ]
         );
@@ -362,6 +389,15 @@ mod tests {
             }
 
             async fn create_text_only_session(
+                &self,
+                model: &Model,
+                system_prompt: &str,
+            ) -> Result<Box<dyn LlmSession>, GatewayError> {
+                self.create_session_with_system_prompt(model, system_prompt)
+                    .await
+            }
+
+            async fn create_passed_tools_only_session(
                 &self,
                 model: &Model,
                 system_prompt: &str,

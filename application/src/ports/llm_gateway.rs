@@ -82,6 +82,29 @@ pub trait LlmGateway: Send + Sync {
         system_prompt: &str,
     ) -> Result<Box<dyn LlmSession>, GatewayError>;
 
+    /// Create a session whose only tools are the ones passed to each
+    /// `send_with_tools` call.
+    ///
+    /// In this session, `send_with_tools` can use only the tools passed to
+    /// that call: the provider's built-in tools are not available. `send`
+    /// has no tools at all. For a review model that reads the repository
+    /// with quorum's own read-only tools, without the provider's built-in
+    /// tools that can write files or run commands (#388).
+    ///
+    /// There is no default implementation, like
+    /// [`create_text_only_session`](Self::create_text_only_session), so a
+    /// wrapper that forgets to pass it on fails to compile (#359). The Copilot
+    /// adapter sends `availableTools: []` for the session itself and, for the
+    /// tool session that `send_with_tools` creates, `availableTools` with the
+    /// names of the passed tools; it approves only the permission requests
+    /// for those tools. A provider without built-in tools (Bedrock, test
+    /// mocks) delegates to `create_session_with_system_prompt`.
+    async fn create_passed_tools_only_session(
+        &self,
+        model: &Model,
+        system_prompt: &str,
+    ) -> Result<Box<dyn LlmSession>, GatewayError>;
+
     /// Create a new session with a stream observer for real-time chunk delivery.
     ///
     /// The observer receives each text chunk during streaming, enabling per-model

@@ -117,6 +117,16 @@ impl ProviderAdapter for BedrockProviderAdapter {
         self.create_bedrock_session(model, Some(system_prompt.to_string()))
     }
 
+    async fn create_passed_tools_only_session(
+        &self,
+        model: &Model,
+        system_prompt: &str,
+    ) -> Result<Box<dyn LlmSession>, GatewayError> {
+        // Bedrock has no built-in tools, so a normal session already uses
+        // only the tools passed to each `send_with_tools` call.
+        self.create_bedrock_session(model, Some(system_prompt.to_string()))
+    }
+
     async fn create_streaming_session(
         &self,
         model: &Model,

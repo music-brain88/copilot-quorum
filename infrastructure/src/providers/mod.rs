@@ -33,6 +33,16 @@ pub trait ProviderAdapter: Send + Sync {
         model: &Model,
         system_prompt: &str,
     ) -> Result<Box<dyn LlmSession>, GatewayError>;
+    /// Create a session whose `send_with_tools` can use only the tools passed
+    /// to each call, without the provider's built-in tools. `send` has no
+    /// tools. [`RoutingGateway`](routing::RoutingGateway) passes
+    /// [`LlmGateway::create_passed_tools_only_session`](quorum_application::ports::llm_gateway::LlmGateway::create_passed_tools_only_session)
+    /// here. No default implementation (#359, #388).
+    async fn create_passed_tools_only_session(
+        &self,
+        model: &Model,
+        system_prompt: &str,
+    ) -> Result<Box<dyn LlmSession>, GatewayError>;
     /// Create a session whose text chunks are passed to `observer` as they
     /// arrive. [`RoutingGateway`](routing::RoutingGateway) passes
     /// [`LlmGateway::create_streaming_session`](quorum_application::ports::llm_gateway::LlmGateway::create_streaming_session)

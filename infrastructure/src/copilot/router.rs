@@ -92,6 +92,142 @@ fn decide_permission_result(kind: &str) -> PermissionResult {
     }
 }
 
+/// Decide a `permission.requested` event of a session that may use only the
+/// tools passed to it ([`SessionPermissions::PassedToolsOnly`], #388).
+///
+/// Approves only a `custom-tool` request whose tool name is one of
+/// `passed_tools`. Every other request is denied: the other kinds (`read`,
+/// `url`, `shell`, `write`, `mcp` and unknown ones), and a `custom-tool`
+/// request without a tool name or for a tool that was not passed.
+fn decide_passed_tools_permission(
+    kind: &str,
+    tool_name: Option<&str>,
+    passed_tools: &[String],
+) -> PermissionResult {
+    match (kind, tool_name) {
+        ("custom-tool", Some(name)) if passed_tools.iter().any(|t| t == name) => {
+            PermissionResult::Approved
+        }
+        _ => PermissionResult::DeniedInteractivelyByUser {
+            feedback: Some(format!(
+                "Permission kind '{kind}' (tool '{}') is blocked: this session \
+                 may use only the tools passed to it.",
+                tool_name.unwrap_or("unknown")
+            )),
+        },
+    }
+}
+
+/// Decide a `permission.requested` event of a session: with the session's
+/// passed tools when it was created with [`SessionPermissions::PassedToolsOnly`]
+/// ([`decide_passed_tools_permission`]), and with the default policy
+/// ([`decide_permission_result`]) otherwise.
+fn decide_session_permission(
+    kind: &str,
+    tool_name: Option<&str>,
+    passed_tools: Option<&[String]>,
+) -> PermissionResult {
+    match passed_tools {
+        Some(allowed) => decide_passed_tools_permission(kind, tool_name, allowed),
+        None => decide_permission_result(kind),
+    }
+}
+
+/// How [`MessageRouter::create_session`] sets up the permission handling of a
+/// new session, right after `session.create`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionPermissions {
+    /// Send `session.permissions.setApproveAll` with `enabled: true`, and go
+    /// on even if it fails. A `permission.requested` event that still arrives
+    /// is answered by [`decide_permission_result`].
+    ApproveAll,
+    /// Send `session.permissions.setRequired` with `required: true` instead
+    /// of `setApproveAll`, so that the CLI turns every permission prompt into
+    /// a `permission.requested` event, and approve only the `custom-tool`
+    /// requests for `allowed_tools` ([`decide_passed_tools_permission`]).
+    /// Session creation fails when `setRequired` fails: without it, the CLI
+    /// denies every passed tool without asking (#388).
+    PassedToolsOnly {
+        /// Names of the tools whose `custom-tool` requests are approved.
+        allowed_tools: Vec<String>,
+    },
+}
+
+/// The request that sets up a new session's permission handling, sent right
+/// after `session.create`: `setApproveAll` for [`SessionPermissions::ApproveAll`]
+/// and `setRequired` (without `providerId`) for
+/// [`SessionPermissions::PassedToolsOnly`]. Exactly one of the two is sent.
+pub(crate) fn permission_setup_request(
+    session_id: &str,
+    permissions: &SessionPermissions,
+) -> JsonRpcRequest {
+    match permissions {
+        SessionPermissions::ApproveAll => JsonRpcRequest::new(
+            "session.permissions.setApproveAll",
+            Some(serde_json::json!({
+                "sessionId": session_id,
+                "enabled": true,
+            })),
+        ),
+        SessionPermissions::PassedToolsOnly { .. } => JsonRpcRequest::new(
+            "session.permissions.setRequired",
+            Some(serde_json::json!({
+                "sessionId": session_id,
+                "required": true,
+            })),
+        ),
+    }
+}
+
+/// Check the outcome of `session.permissions.setRequired`: `None` when it
+/// timed out.
+///
+/// Every failure is an error: an error response, a result whose `success` is
+/// not `true`, a failed request and a timeout. Unlike `setApproveAll`, a
+/// failure is not tolerated, because the CLI would then deny every passed
+/// tool and a review would go on without being able to read anything (#388).
+fn check_set_required_outcome(
+    session_id: &str,
+    outcome: Option<Result<JsonRpcResponse>>,
+) -> Result<()> {
+    let response = match outcome {
+        None => {
+            return Err(CopilotError::Timeout(format!(
+                "session.permissions.setRequired timed out ({session_id})"
+            )));
+        }
+        Some(Err(e)) => return Err(e),
+        Some(Ok(response)) => response,
+    };
+    if let Some(err) = response.error {
+        return Err(CopilotError::RpcError {
+            code: err.code,
+            message: format!(
+                "session.permissions.setRequired failed ({session_id}): {}",
+                err.message
+            ),
+        });
+    }
+    let success = response
+        .result
+        .as_ref()
+        .and_then(|r| r.get("success"))
+        .and_then(|v| v.as_bool());
+    if success != Some(true) {
+        return Err(CopilotError::UnexpectedResponse(format!(
+            "session.permissions.setRequired did not succeed ({session_id}): {:?}",
+            response.result
+        )));
+    }
+    Ok(())
+}
+
+/// Allowed tool names of every session created with
+/// [`SessionPermissions::PassedToolsOnly`], keyed by session id. The reader
+/// loop looks a session up here to pick the policy for its
+/// `permission.requested` events.
+type PermissionPolicies = Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>;
+
 /// A message routed to a specific session's channel.
 ///
 /// The background reader task classifies every incoming JSON-RPC message
@@ -954,6 +1090,10 @@ pub struct MessageRouter {
 
     /// Conversation logger for recording internal tool executions.
     conversation_logger: Arc<dyn ConversationLogger>,
+
+    /// Permission policy of the sessions that may use only the tools passed
+    /// to them (#388). Shared with the reader loop.
+    permission_policies: PermissionPolicies,
 }
 
 impl MessageRouter {
@@ -1061,11 +1201,14 @@ impl MessageRouter {
             std::sync::RwLock<HashMap<u64, mpsc::UnboundedSender<RoutedMessage>>>,
         > = Arc::new(std::sync::RwLock::new(HashMap::new()));
         let writer = Arc::new(Mutex::new(BufWriter::new(write_half)));
+        let permission_policies: PermissionPolicies =
+            Arc::new(std::sync::RwLock::new(HashMap::new()));
 
         let routes_bg = Arc::clone(&routes);
         let pending_bg = Arc::clone(&pending_responses);
         let pending_creations_bg = Arc::clone(&pending_session_creations);
         let writer_bg = Arc::clone(&writer);
+        let policies_bg = Arc::clone(&permission_policies);
 
         let reader_handle = tokio::spawn(async move {
             Self::reader_loop(
@@ -1074,6 +1217,7 @@ impl MessageRouter {
                 pending_bg,
                 pending_creations_bg,
                 writer_bg,
+                policies_bg,
             )
             .await;
         });
@@ -1086,6 +1230,7 @@ impl MessageRouter {
             writer,
             child,
             conversation_logger,
+            permission_policies,
         });
 
         Ok(router)
@@ -1114,6 +1259,7 @@ impl MessageRouter {
             std::sync::RwLock<HashMap<u64, mpsc::UnboundedSender<RoutedMessage>>>,
         >,
         writer: Arc<Mutex<BufWriter<OwnedWriteHalf>>>,
+        permission_policies: PermissionPolicies,
     ) {
         let mut reader = BufReader::new(read_half);
         let mut line = String::new();
@@ -1311,7 +1457,17 @@ impl MessageRouter {
                                 // mcp / url / custom-tool) don't block waiting
                                 // for a handler we never had wired up.
                                 if event_type == "permission.requested" {
-                                    Self::handle_permission_request(&sid, &ev, Arc::clone(&writer));
+                                    let passed_tools = permission_policies
+                                        .read()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .get(&sid)
+                                        .cloned();
+                                    Self::handle_permission_request(
+                                        &sid,
+                                        &ev,
+                                        passed_tools.as_deref(),
+                                        Arc::clone(&writer),
+                                    );
                                     // Fall through so the event still reaches
                                     // the session channel for observability.
                                 }
@@ -1419,9 +1575,14 @@ impl MessageRouter {
     /// for the main session, and again by
     /// [`CopilotSession::create_tool_session_and_send`](super::session::CopilotSession)
     /// when Native Tool Use needs a separate tool-enabled session.
+    ///
+    /// `permissions` decides which request follows `session.create`
+    /// (`setApproveAll` or `setRequired`) and which policy answers the
+    /// session's `permission.requested` events; see [`SessionPermissions`].
     pub async fn create_session(
         self: &Arc<Self>,
         params: CreateSessionParams,
+        permissions: SessionPermissions,
     ) -> Result<(String, SessionChannel)> {
         let params_value = serde_json::to_value(&params)?;
         let params_size = serde_json::to_string(&params_value)
@@ -1515,14 +1676,52 @@ impl MessageRouter {
         // so enable auto-approval — the same policy our
         // `permission.requested` auto-responder applies on older CLIs.
         // CLIs without this RPC return an error response, which we tolerate.
-        let approve_all = JsonRpcRequest::new(
-            "session.permissions.setApproveAll",
-            Some(serde_json::json!({
-                "sessionId": session_id,
-                "enabled": true,
-            })),
-        );
-        match tokio::time::timeout(SESSION_CREATE_TIMEOUT, self.request(&approve_all)).await {
+        //
+        // A session that may use only the passed tools sends `setRequired`
+        // instead (#388), so that each passed tool's permission prompt
+        // reaches `decide_passed_tools_permission` as a
+        // `permission.requested` event.
+        let setup = permission_setup_request(&session_id, &permissions);
+        if let SessionPermissions::PassedToolsOnly { allowed_tools } = &permissions {
+            // Register the policy before `setRequired`, so no permission
+            // request of this session can arrive without it.
+            self.permission_policies
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session_id.clone(), allowed_tools.clone());
+            let outcome = tokio::time::timeout(SESSION_CREATE_TIMEOUT, self.request(&setup))
+                .await
+                .ok();
+            if let Err(e) = check_set_required_outcome(&session_id, outcome) {
+                warn!("Router: {}", e);
+                self.deregister_session(&session_id);
+                return Err(e);
+            }
+            debug!("Router: permissions.setRequired enabled ({})", session_id);
+        } else {
+            self.send_approve_all(&session_id, &setup).await;
+        }
+
+        // Route registration was already done by the reader loop when it
+        // processed the response — we just construct the SessionChannel
+        // that owns the receiver end of the channel we pre-registered.
+
+        let channel = SessionChannel {
+            rx,
+            session_id: session_id.clone(),
+            router: Arc::clone(self),
+            conversation_logger: Arc::clone(&self.conversation_logger),
+            tool_names: HashMap::new(),
+        };
+
+        Ok((session_id, channel))
+    }
+
+    /// Send `session.permissions.setApproveAll` for a new session created with
+    /// [`SessionPermissions::ApproveAll`], and go on even if it fails: CLIs
+    /// without this RPC return an error response, which we tolerate.
+    async fn send_approve_all(&self, session_id: &str, approve_all: &JsonRpcRequest) {
+        match tokio::time::timeout(SESSION_CREATE_TIMEOUT, self.request(approve_all)).await {
             Ok(Ok(resp)) => {
                 if let Some(err) = resp.error {
                     debug!(
@@ -1546,20 +1745,6 @@ impl MessageRouter {
                 );
             }
         }
-
-        // Route registration was already done by the reader loop when it
-        // processed the response — we just construct the SessionChannel
-        // that owns the receiver end of the channel we pre-registered.
-
-        let channel = SessionChannel {
-            rx,
-            session_id: session_id.clone(),
-            router: Arc::clone(self),
-            conversation_logger: Arc::clone(&self.conversation_logger),
-            tool_names: HashMap::new(),
-        };
-
-        Ok((session_id, channel))
     }
 
     /// Send a JSON-RPC request and wait for the correlated response.
@@ -1682,6 +1867,7 @@ impl MessageRouter {
     fn handle_permission_request(
         session_id: &str,
         event: &serde_json::Value,
+        passed_tools: Option<&[String]>,
         writer: Arc<Mutex<BufWriter<OwnedWriteHalf>>>,
     ) {
         let data = match event.get("data") {
@@ -1705,7 +1891,13 @@ impl MessageRouter {
             .unwrap_or("unknown")
             .to_string();
 
-        let result = decide_permission_result(&kind);
+        // A session created with `SessionPermissions::PassedToolsOnly` has
+        // its own policy (#388); every other session keeps the default one.
+        let tool_name = data
+            .get("permissionRequest")
+            .and_then(|pr| pr.get("toolName"))
+            .and_then(|v| v.as_str());
+        let result = decide_session_permission(&kind, tool_name, passed_tools);
         info!(
             "permission.requested session={} kind={} request_id={} → {:?}",
             session_id, kind, request_id, result
@@ -1761,6 +1953,10 @@ impl MessageRouter {
         if routes.remove(session_id).is_some() {
             debug!("Router: deregistered session {}", session_id);
         }
+        self.permission_policies
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
     }
 }
 
@@ -1774,6 +1970,154 @@ impl Drop for MessageRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn denied_feedback(result: PermissionResult) -> String {
+        match result {
+            PermissionResult::DeniedInteractivelyByUser { feedback } => feedback.unwrap(),
+            other => panic!("expected DeniedInteractivelyByUser, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn passed_tools_policy_approves_only_custom_tool_for_a_passed_tool() {
+        // #388: a session that may use only the passed tools approves the
+        // custom-tool requests for those tools and denies everything else.
+        let passed = vec!["read_file".to_string(), "grep_search".to_string()];
+        for name in ["read_file", "grep_search"] {
+            assert!(
+                matches!(
+                    decide_passed_tools_permission("custom-tool", Some(name), &passed),
+                    PermissionResult::Approved
+                ),
+                "{name}"
+            );
+        }
+        for (kind, tool_name) in [
+            ("custom-tool", Some("bash")),
+            ("custom-tool", None),
+            ("read", Some("read_file")),
+            ("read", None),
+            ("url", None),
+            ("shell", None),
+            ("write", None),
+            ("mcp", None),
+            ("zz-yy-xx", None),
+        ] {
+            let feedback =
+                denied_feedback(decide_passed_tools_permission(kind, tool_name, &passed));
+            assert!(feedback.contains(kind), "{kind}: {feedback}");
+        }
+        // The session itself is given no tool, so it approves nothing.
+        denied_feedback(decide_passed_tools_permission(
+            "custom-tool",
+            Some("read_file"),
+            &[],
+        ));
+    }
+
+    #[test]
+    fn session_without_passed_tools_policy_keeps_the_default_answers() {
+        // #388 adds a policy for one session kind only: every other session
+        // still gets exactly the answers of `decide_permission_result`.
+        let kinds = [
+            "read",
+            "url",
+            "shell",
+            "custom-tool",
+            "write",
+            "mcp",
+            "zz-yy-xx",
+        ];
+        for kind in kinds {
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    decide_session_permission(kind, Some("read_file"), None)
+                ),
+                format!("{:?}", decide_permission_result(kind)),
+                "{kind}"
+            );
+        }
+        let approved: Vec<&str> = kinds
+            .into_iter()
+            .filter(|kind| {
+                matches!(
+                    decide_session_permission(kind, None, None),
+                    PermissionResult::Approved
+                )
+            })
+            .collect();
+        assert_eq!(approved, vec!["read", "url", "shell", "custom-tool"]);
+
+        // With a policy, the same requests follow the passed-tools policy.
+        let passed = vec!["read_file".to_string()];
+        let approved: Vec<&str> = kinds
+            .into_iter()
+            .filter(|kind| {
+                matches!(
+                    decide_session_permission(kind, Some("read_file"), Some(&passed)),
+                    PermissionResult::Approved
+                )
+            })
+            .collect();
+        assert_eq!(approved, vec!["custom-tool"]);
+    }
+
+    #[test]
+    fn set_required_failure_fails_session_creation() {
+        // #388: `create_session` returns this check's error, so every kind of
+        // setRequired failure makes the session creation fail.
+        let response = |result: Option<serde_json::Value>,
+                        error: Option<crate::copilot::protocol::RpcError>| {
+            Some(Ok(JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: Some(1),
+                result,
+                error,
+            }))
+        };
+        assert!(
+            check_set_required_outcome(
+                "s",
+                response(Some(serde_json::json!({ "success": true })), None)
+            )
+            .is_ok()
+        );
+
+        let error_response = response(
+            None,
+            Some(crate::copilot::protocol::RpcError {
+                code: -32601,
+                message: "Method not found".to_string(),
+                data: None,
+            }),
+        );
+        assert!(matches!(
+            check_set_required_outcome("s", error_response),
+            Err(CopilotError::RpcError { code: -32601, .. })
+        ));
+        for result in [
+            Some(serde_json::json!({ "success": false })),
+            Some(serde_json::json!({})),
+            None,
+        ] {
+            assert!(
+                matches!(
+                    check_set_required_outcome("s", response(result.clone(), None)),
+                    Err(CopilotError::UnexpectedResponse(_))
+                ),
+                "{result:?}"
+            );
+        }
+        assert!(matches!(
+            check_set_required_outcome("s", Some(Err(CopilotError::RouterStopped))),
+            Err(CopilotError::RouterStopped)
+        ));
+        assert!(matches!(
+            check_set_required_outcome("s", None),
+            Err(CopilotError::Timeout(_))
+        ));
+    }
 
     #[test]
     fn permission_policy_matches_intent() {

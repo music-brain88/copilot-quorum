@@ -122,6 +122,16 @@ impl LlmGateway for RoutingGateway {
             .await
     }
 
+    async fn create_passed_tools_only_session(
+        &self,
+        model: &Model,
+        system_prompt: &str,
+    ) -> Result<Box<dyn LlmSession>, GatewayError> {
+        self.resolve_provider(model)?
+            .create_passed_tools_only_session(model, system_prompt)
+            .await
+    }
+
     async fn create_streaming_session(
         &self,
         model: &Model,
@@ -205,6 +215,14 @@ mod tests {
             Err(GatewayError::RequestFailed(format!("{:?}", self.kind)))
         }
 
+        async fn create_passed_tools_only_session(
+            &self,
+            _model: &Model,
+            _system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            Err(GatewayError::RequestFailed(format!("{:?}", self.kind)))
+        }
+
         async fn create_streaming_session(
             &self,
             _model: &Model,
@@ -227,6 +245,7 @@ mod tests {
         Plain,
         WithSystemPrompt,
         TextOnly,
+        PassedToolsOnly,
         Streaming,
     }
 
@@ -293,6 +312,14 @@ mod tests {
             system_prompt: &str,
         ) -> Result<Box<dyn LlmSession>, GatewayError> {
             Ok(self.record(Call::TextOnly, model, Some(system_prompt)))
+        }
+
+        async fn create_passed_tools_only_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            Ok(self.record(Call::PassedToolsOnly, model, Some(system_prompt)))
         }
 
         async fn create_streaming_session(
@@ -490,6 +517,9 @@ mod tests {
             .await
             .unwrap();
         gw.create_text_only_session(&model, SYSTEM).await.unwrap();
+        gw.create_passed_tools_only_session(&model, SYSTEM)
+            .await
+            .unwrap();
         gw.create_streaming_session(&model, SYSTEM, Arc::new(|_: &str| {}))
             .await
             .unwrap();
@@ -501,6 +531,7 @@ mod tests {
                 (Call::Plain, None),
                 (Call::WithSystemPrompt, system.clone()),
                 (Call::TextOnly, system.clone()),
+                (Call::PassedToolsOnly, system.clone()),
                 (Call::Streaming, system),
             ]
         );
