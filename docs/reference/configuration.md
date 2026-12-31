@@ -33,7 +33,7 @@ Lua からの変更は runtime でエージェントに伝播します。
 
 ## Configuration Keys / 設定キー一覧
 
-`quorum.config.set(key, value)` / `quorum.config.get(key)` で読み書きできる全 37 キー。
+`quorum.config.set(key, value)` / `quorum.config.get(key)` で読み書きできる全 38 キー。
 すべて runtime で変更可能です。
 
 ### `agent.*` — エージェント動作
@@ -163,11 +163,12 @@ working/blocked/idle を上位コックピット（herdr 等）へ自己申告�
 `pane.report_agent` も終了時の `pane.release_agent` も送らない。`supervisor.reporter`
 が効くのは、サブコマンドなしの経路（TUI・`--headless`・1 回の質問）だけである。
 
-### `review.*` — headless `review` の定足数（#339）
+### `review.*` — headless `review` の定足数と道具（#339・#388）
 
 | キー | 型 | 説明 | デフォルト |
 |------|-----|------|-----------|
 | `review.quorum` | String | `"majority"`（`models.review` の過半数が票を投じる）, `"all"`（`models.review` の全モデルが票を投じる） | `"majority"` |
+| `review.tools` | String | `"none"`（投票するモデルは道具を持たない）, `"read"`（投票するモデルは `read_file`・`glob_search`・`grep_search` で作業ディレクトリを読んでから票を投じる） | `"none"` |
 
 定足数は、`copilot-quorum review` の合議が成立するのに要る、投じられた票（`approve` か
 `reject`）の数である。分母は設定した `models.review` のモデル数（同じモデルを重複して書いた場合は
@@ -180,6 +181,26 @@ working/blocked/idle を上位コックピット（herdr 等）へ自己申告�
 ```lua
 -- 3 モデルの全部が票を投じたときだけ合否を出す
 quorum.config.set("review.quorum", "all")
+```
+
+`review.tools` は、`copilot-quorum review` の投票するモデルが、票を投じる前にリポジトリを読むための道具を
+決める（#388）。既定の `"none"` では、投票するモデルは道具を持たず、プロンプトに入った差分と PR の題名だけを
+読む。`"read"` にすると、投票するモデルは、copilot-quorum 自前の読み取りの道具（`read_file`・`glob_search`・
+`grep_search`）の 3 つだけを渡されたセッションで、作業ディレクトリ（`-w`）の木を読んでから票を投じる。
+ファイルを書く道具、コマンドを実行する道具、`web_fetch`、Lua で登録した道具は渡さない。統合役
+（`models.moderator`）は、どちらの値でも道具を持たない。3 つの道具のどれかが登録されていないときは、
+`review` はエラーで終わり、道具なしの審査に切り替えない。道具のターンの上限は 10 で、設定キーは無い
+（`execution.max_tool_turns` は使わない）。上限に達したモデルには、copilot-quorum がこれ以上道具を呼ばずに
+判定行を書くよう求める。`review.tools` を `"read"` にしたときは、道具が `-w` の木を読む。PR を審査する
+ときは、PR の先頭のコミットの木を `-w` に渡す（copilot-quorum は、作業ディレクトリのコミットが PR の先頭と
+同じかどうかを確かめない）。手順は [How to: PR をレビューする](../how-to/review-a-pr.md)、道具のループと
+Copilot CLI 1.0.122 で確かめた結果は [Native Tool Use](./native-tool-use.md) の
+「headless review の道具ありの票」を参照。この設定は `review` サブコマンドだけに効き、Agent の計画審査・
+行動審査・最終審査は変えない。
+
+```lua
+-- 投票するモデルに、作業ディレクトリを読む道具を渡す
+quorum.config.set("review.tools", "read")
 ```
 
 ### `response.*` — モデルの応答の書き方（#353）
@@ -425,4 +446,4 @@ quorum.tui.content.slots()
 - [How to Write Lua Plugins](../how-to/write-lua-plugins.md) - プラグイン作成手順
 - [Tutorial: Customizing with Lua](../tutorials/customizing-with-lua.md) - 入門チュートリアル
 
-<!-- LLM Context: 設定は Lua (init.lua + plugins/*.lua) のみ。TOML (quorum.toml) 基盤は撤去済み。Boot: Rust defaults → init.lua → plugins → CLI flags。全36キー runtime 変更可能: agent.*(5), debate.*(4), models.*(6), execution.*(2), output.*(2), repl.*(2), context_budget.*(3), tui.input.*(7), tui.layout.*(2), supervisor.*(1), review.*(1), response.*(1)。QuorumConfig(application/src/config/quorum_config.rs) が SessionMode/ModelConfig/AgentPolicy/ExecutionParams に加え DebateConfig を保持(agent.strategy の quorum⇔debate 往復でも debate.* を保持するため、#325)。AgentController と LuaScriptingEngine が Arc<Mutex<QuorumConfig>> を共有し runtime 伝播。Lua API: quorum.config/{get,set,keys}+metatable proxy, quorum.providers.{set_default,route,bedrock,anthropic,openai}, quorum.tools.register, quorum.keymap.set, quorum.command.register, quorum.on, quorum.tui.{routes,layout,content}。 -->
+<!-- LLM Context: 設定は Lua (init.lua + plugins/*.lua) のみ。TOML (quorum.toml) 基盤は撤去済み。Boot: Rust defaults → init.lua → plugins → CLI flags。全38キー runtime 変更可能: agent.*(5), debate.*(4), models.*(6), execution.*(2), output.*(2), repl.*(2), context_budget.*(3), tui.input.*(7), tui.layout.*(2), supervisor.*(1), review.*(2), response.*(1), context.*(1)。QuorumConfig(application/src/config/quorum_config.rs) が SessionMode/ModelConfig/AgentPolicy/ExecutionParams に加え DebateConfig を保持(agent.strategy の quorum⇔debate 往復でも debate.* を保持するため、#325)。AgentController と LuaScriptingEngine が Arc<Mutex<QuorumConfig>> を共有し runtime 伝播。Lua API: quorum.config/{get,set,keys}+metatable proxy, quorum.providers.{set_default,route,bedrock,anthropic,openai}, quorum.tools.register, quorum.keymap.set, quorum.command.register, quorum.on, quorum.tui.{routes,layout,content}。 -->

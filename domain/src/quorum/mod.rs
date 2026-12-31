@@ -60,6 +60,7 @@ pub mod objection;
 pub mod parsing;
 pub mod result_event;
 pub mod review_quorum;
+pub mod review_tools;
 pub mod rule;
 pub mod vote;
 
@@ -74,5 +75,6 @@ pub use result_event::{
     QuorumTopic,
 };
 pub use review_quorum::ReviewQuorum;
+pub use review_tools::ReviewTools;
 pub use rule::QuorumRule;
 pub use vote::{Vote, VoteResult, VoteVerdict};

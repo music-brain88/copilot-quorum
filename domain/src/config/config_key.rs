@@ -36,7 +36,7 @@ pub fn lookup_key(key: &str) -> Option<&'static ConfigKeyInfo> {
     KNOWN_KEYS.iter().find(|k| k.key == key)
 }
 
-static KNOWN_KEYS: [ConfigKeyInfo; 37] = [
+static KNOWN_KEYS: [ConfigKeyInfo; 38] = [
     // ==================== agent.* (SessionMode + AgentPolicy) ====================
     ConfigKeyInfo {
         key: "agent.consensus_level",
@@ -258,6 +258,12 @@ static KNOWN_KEYS: [ConfigKeyInfo; 37] = [
         mutability: Mutability::Mutable,
         valid_values: &["majority", "all"],
     },
+    ConfigKeyInfo {
+        key: "review.tools",
+        description: "Tools the headless review's voting models may use: none (text only) or read (read_file, glob_search, grep_search on the working directory)",
+        mutability: Mutability::Mutable,
+        valid_values: &["none", "read"],
+    },
     // ==================== response.* ====================
     ConfigKeyInfo {
         key: "response.style",
@@ -300,12 +306,12 @@ mod tests {
 
     #[test]
     fn test_all_keys_mutable() {
-        // All 37 keys are mutable
+        // All 38 keys are mutable
         let mutable: Vec<_> = known_keys()
             .iter()
             .filter(|k| k.mutability == Mutability::Mutable)
             .collect();
-        assert_eq!(mutable.len(), 37);
+        assert_eq!(mutable.len(), 38);
     }
 
     #[test]

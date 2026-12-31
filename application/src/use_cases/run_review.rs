@@ -3,8 +3,18 @@
 //! Headless multi-model Quorum review of a diff/PR: reuses
 //! `run_agent::review::query_model_for_review` for the per-model vote phase,
 //! and the `RunQuorumUseCase::phase_synthesis` pattern (moderator synthesizes
-//! votes + feedback into one review) for the synthesis phase. Read-only: no
-//! tool use, no HiL.
+//! votes + feedback into one review) for the synthesis phase. Read-only, with no HiL.
+//!
+//! Tools (#388): by default (`review.tools = none`) each vote is one request
+//! in a text-only session that sees only the review material. With
+//! `review.tools = read`, each voting model may first read the repository
+//! with quorum's own read-only tools (`read_file`, `glob_search`,
+//! `grep_search`) in a session that may use only those tools, and gets
+//! [`ReviewPromptTemplate::review_tools_system`] instead of `review_system`;
+//! see [`read_tools`] for the tool loop and what happens at its turn limit.
+//! The moderator never gets tools. The review still does not use
+//! `ExecutionParams`: the tool turn limit is
+//! [`RunReviewInput::max_tool_turns`].
 //!
 //! Votes (#340): each reviewer gets `ReviewPromptTemplate::review_system` and
 //! must end with a `VERDICT: APPROVE` / `VERDICT: REJECT` line, read by
@@ -20,15 +30,25 @@
 //! `quorum_met = false` — neither approved nor rejected — and the moderator
 //! is not queried.
 
+mod read_tools;
+
+pub use read_tools::{
+    CUT_OFF_NOTE, DEFAULT_REVIEW_MAX_TOOL_TURNS, MAX_CALLS_AFTER_LIMIT, NO_FINAL_ANSWER_NOTE,
+    REVIEW_READ_TOOLS, TOOL_LIMIT_NOTE,
+};
+
 use super::run_agent::review::query_model_for_review;
 use crate::ports::agent_progress::AgentProgressNotifier;
 use crate::ports::event_publisher::{AppEvent, EventPublisher, NoEventPublisher};
 use crate::ports::llm_gateway::{GatewayError, LlmGateway};
+use crate::ports::tool_executor::ToolExecutorPort;
+use crate::ports::tool_schema::ToolSchemaPort;
 use quorum_domain::quorum::{
-    QuorumResultPayload, QuorumTopic, ReviewQuorum, ReviewVerdict, Vote, VoteResult,
+    QuorumResultPayload, QuorumTopic, ReviewQuorum, ReviewTools, ReviewVerdict, Vote, VoteResult,
     parse_review_verdict,
 };
 use quorum_domain::{Model, ModelConfig, ReviewPromptTemplate, SynthesisResult};
+use read_tools::{not_final_reasoning, query_model_for_review_with_read_tools, read_tools_schema};
 use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
@@ -45,6 +65,15 @@ pub enum RunReviewError {
     GatewayError(#[from] GatewayError),
     #[error("Cancelled")]
     Cancelled,
+    /// `review.tools = read` was given to a use case built without the tool
+    /// executor and schema ports ([`RunReviewUseCase::with_tools`]).
+    #[error(
+        "review.tools = read needs the tool executor and tool schema, but the review was built without them"
+    )]
+    ReadToolsNotWired,
+    /// `review.tools = read` needs a tool the tool executor does not have.
+    #[error("review.tools = read needs the tool '{0}', which is not registered")]
+    ReadToolMissing(String),
 }
 
 /// Input for the RunReview use case
@@ -57,6 +86,11 @@ pub struct RunReviewInput {
     pub models: ModelConfig,
     /// How many of `models.review` must cast a vote (`review.quorum`, #339)
     pub quorum: ReviewQuorum,
+    /// Tools the voting models may use (`review.tools`, #388)
+    pub tools: ReviewTools,
+    /// Tool turn limit of a vote with read tools (#388); not a config key,
+    /// and not read from `ExecutionParams`
+    pub max_tool_turns: usize,
 }
 
 impl RunReviewInput {
@@ -65,6 +99,8 @@ impl RunReviewInput {
             material: material.into(),
             models,
             quorum: ReviewQuorum::default(),
+            tools: ReviewTools::default(),
+            max_tool_turns: DEFAULT_REVIEW_MAX_TOOL_TURNS,
         }
     }
 
@@ -72,6 +108,52 @@ impl RunReviewInput {
         self.quorum = quorum;
         self
     }
+
+    pub fn with_tools(mut self, tools: ReviewTools) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    pub fn with_max_tool_turns(mut self, max_tool_turns: usize) -> Self {
+        self.max_tool_turns = max_tool_turns;
+        self
+    }
+}
+
+/// What a vote with read tools needs, shared by the vote tasks.
+struct ReadToolsVote {
+    tool_executor: Arc<dyn ToolExecutorPort>,
+    tools: Vec<serde_json::Value>,
+    system_prompt: String,
+    max_tool_turns: usize,
+}
+
+/// How the vote tasks query their model.
+#[derive(Clone)]
+enum VotePath {
+    /// `review.tools = none`: [`query_model_for_review`].
+    TextOnly,
+    /// `review.tools = read`: [`query_model_for_review_with_read_tools`].
+    ReadTools(Arc<ReadToolsVote>),
+}
+
+/// What a vote task got from its model.
+pub(crate) enum VoteAnswer {
+    /// The model's answer, read for its verdict line by
+    /// [`parse_review_verdict`].
+    Final(String),
+    /// A vote with read tools that was stopped because the model kept
+    /// calling tools after the tool turn limit (see [`read_tools`]). The
+    /// text is the last one the model wrote before that, while it was still
+    /// calling tools: it is not the model's final answer, so the vote is
+    /// `no_verdict` whatever the text says.
+    CutOff(String),
+    /// A vote with read tools whose model, after calling tools, ended its
+    /// turn with a response that has no text. The text is the last one the
+    /// model wrote before that (empty if it wrote none); like the text of
+    /// [`Self::CutOff`] it came with a tool call, so the vote is `no_verdict`
+    /// whatever the text says.
+    NoFinalAnswer(String),
 }
 
 /// Output of a completed review
@@ -96,6 +178,8 @@ pub struct RunReviewUseCase {
     gateway: Arc<dyn LlmGateway>,
     event_publisher: Arc<dyn EventPublisher>,
     cancellation_token: Option<CancellationToken>,
+    tool_executor: Option<Arc<dyn ToolExecutorPort>>,
+    tool_schema: Option<Arc<dyn ToolSchemaPort>>,
 }
 
 impl RunReviewUseCase {
@@ -104,6 +188,45 @@ impl RunReviewUseCase {
             gateway,
             event_publisher: Arc::new(NoEventPublisher),
             cancellation_token: None,
+            tool_executor: None,
+            tool_schema: None,
+        }
+    }
+
+    /// Give the review the ports a vote with read tools needs
+    /// (`review.tools = read`, #388). Without them, a review with
+    /// `review.tools = read` fails with [`RunReviewError::ReadToolsNotWired`].
+    pub fn with_tools(
+        mut self,
+        tool_executor: Arc<dyn ToolExecutorPort>,
+        tool_schema: Arc<dyn ToolSchemaPort>,
+    ) -> Self {
+        self.tool_executor = Some(tool_executor);
+        self.tool_schema = Some(tool_schema);
+        self
+    }
+
+    /// How the vote tasks of `input` query their model. Fails, before any
+    /// model is queried, when `review.tools = read` cannot be honoured: a
+    /// review with read tools never falls back to one without them.
+    fn vote_path(&self, input: &RunReviewInput) -> Result<VotePath, RunReviewError> {
+        match input.tools {
+            ReviewTools::None => Ok(VotePath::TextOnly),
+            ReviewTools::Read => {
+                let (Some(tool_executor), Some(tool_schema)) =
+                    (&self.tool_executor, &self.tool_schema)
+                else {
+                    return Err(RunReviewError::ReadToolsNotWired);
+                };
+                let tools = read_tools_schema(tool_executor.as_ref(), tool_schema.as_ref())
+                    .map_err(|name| RunReviewError::ReadToolMissing(name.to_string()))?;
+                Ok(VotePath::ReadTools(Arc::new(ReadToolsVote {
+                    tool_executor: Arc::clone(tool_executor),
+                    tools,
+                    system_prompt: ReviewPromptTemplate::review_tools_system(),
+                    max_tool_turns: input.max_tool_turns,
+                })))
+            }
         }
     }
 
@@ -134,6 +257,7 @@ impl RunReviewUseCase {
         if models.is_empty() {
             return Err(RunReviewError::NoModels);
         }
+        let vote_path = self.vote_path(&input)?;
         if models.len() < input.models.review.len() {
             warn!(
                 "models.review lists duplicate models; each distinct model is queried and counted once ({} of {})",
@@ -156,11 +280,31 @@ impl RunReviewUseCase {
             let gateway = Arc::clone(&self.gateway);
             let task_model = model.clone();
             let prompt = prompt.clone();
+            let vote_path = vote_path.clone();
 
             let handle = join_set.spawn(async move {
-                let result =
-                    query_model_for_review(gateway.as_ref(), &task_model, system_prompt, &prompt)
-                        .await;
+                let result = match vote_path {
+                    VotePath::TextOnly => query_model_for_review(
+                        gateway.as_ref(),
+                        &task_model,
+                        system_prompt,
+                        &prompt,
+                    )
+                    .await
+                    .map(VoteAnswer::Final),
+                    VotePath::ReadTools(read) => {
+                        query_model_for_review_with_read_tools(
+                            gateway.as_ref(),
+                            read.tool_executor.as_ref(),
+                            &task_model,
+                            &read.system_prompt,
+                            &prompt,
+                            &read.tools,
+                            read.max_tool_turns,
+                        )
+                        .await
+                    }
+                };
                 (task_model, result)
             });
             task_models.insert(handle.id(), model.clone());
@@ -187,22 +331,54 @@ impl RunReviewUseCase {
             };
 
             match result {
-                Ok((model, Ok(response))) => {
+                Ok((model, Ok(answer))) => {
                     // A no-verdict response reports `approved = false` to the
                     // progress notifier, like a model error: the notifier
                     // only knows approved / not approved, and the final
                     // `on_quorum_complete_with_votes` carries the verdict.
-                    let (vote, approved) = match parse_review_verdict(&response) {
-                        ReviewVerdict::Approve => {
-                            (Vote::approve(model.to_string(), response), true)
-                        }
-                        ReviewVerdict::Reject => (Vote::reject(model.to_string(), response), false),
-                        ReviewVerdict::NoVerdict => {
+                    let (vote, approved) = match answer {
+                        VoteAnswer::Final(response) => match parse_review_verdict(&response) {
+                            ReviewVerdict::Approve => {
+                                (Vote::approve(model.to_string(), response), true)
+                            }
+                            ReviewVerdict::Reject => {
+                                (Vote::reject(model.to_string(), response), false)
+                            }
+                            ReviewVerdict::NoVerdict => {
+                                warn!(
+                                    "Model {} answered without a verdict line; its vote is not counted",
+                                    model
+                                );
+                                (Vote::no_verdict(model.to_string(), response), false)
+                            }
+                        },
+                        // Not read for a verdict line: the text was written
+                        // while the model was still calling tools (#388).
+                        VoteAnswer::CutOff(last_text) => {
                             warn!(
-                                "Model {} answered without a verdict line; its vote is not counted",
+                                "Model {} was cut off after the tool turn limit; its vote is not counted",
                                 model
                             );
-                            (Vote::no_verdict(model.to_string(), response), false)
+                            (
+                                Vote::no_verdict(
+                                    model.to_string(),
+                                    not_final_reasoning(&last_text, CUT_OFF_NOTE),
+                                ),
+                                false,
+                            )
+                        }
+                        VoteAnswer::NoFinalAnswer(last_text) => {
+                            warn!(
+                                "Model {} wrote no final answer after calling tools; its vote is not counted",
+                                model
+                            );
+                            (
+                                Vote::no_verdict(
+                                    model.to_string(),
+                                    not_final_reasoning(&last_text, NO_FINAL_ANSWER_NOTE),
+                                ),
+                                false,
+                            )
                         }
                     };
                     progress.on_quorum_model_complete(&model, approved);
@@ -301,6 +477,9 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
+    const TEXT_ONLY: &str = "text_only";
+    const PASSED_TOOLS_ONLY: &str = "passed_tools_only";
+
     struct ScriptedSession {
         model: Model,
         response: String,
@@ -328,6 +507,9 @@ mod tests {
         panicking: Vec<Model>,
         // (model, system prompt) of every session created with one, in order.
         system_prompts: Mutex<Vec<(Model, String)>>,
+        // (session kind, model) of every text-only and passed-tools-only
+        // session, in order (#388).
+        kinds: Mutex<Vec<(&'static str, Model)>>,
     }
 
     impl ScriptedGateway {
@@ -337,7 +519,12 @@ mod tests {
                 failing: Vec::new(),
                 panicking: Vec::new(),
                 system_prompts: Mutex::new(Vec::new()),
+                kinds: Mutex::new(Vec::new()),
             }
+        }
+
+        fn kinds(&self) -> Vec<(&'static str, Model)> {
+            self.kinds.lock().unwrap().clone()
         }
 
         fn with_panicking(mut self, panicking: Vec<Model>) -> Self {
@@ -388,6 +575,7 @@ mod tests {
             model: &Model,
             system_prompt: &str,
         ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.kinds.lock().unwrap().push((TEXT_ONLY, model.clone()));
             self.create_session_with_system_prompt(model, system_prompt)
                 .await
         }
@@ -397,6 +585,10 @@ mod tests {
             model: &Model,
             system_prompt: &str,
         ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.kinds
+                .lock()
+                .unwrap()
+                .push((PASSED_TOOLS_ONLY, model.clone()));
             self.create_session_with_system_prompt(model, system_prompt)
                 .await
         }
@@ -1153,5 +1345,580 @@ mod tests {
             "votes: {verdicts:?}"
         );
         assert_eq!(verdicts.iter().filter(|v| **v == "approve").count(), 2);
+    }
+
+    // ==================== review.tools = read (#388) ====================
+
+    use crate::ports::llm_gateway::ToolResultMessage;
+    use quorum_domain::quorum::VoteVerdict;
+    use quorum_domain::session::response::{ContentBlock, LlmResponse, StopReason};
+    use quorum_domain::tool::entities::{RiskLevel, ToolCall, ToolDefinition, ToolSpec};
+    use quorum_domain::tool::value_objects::ToolResult;
+
+    /// What a [`ToolScriptedSession`] saw.
+    #[derive(Default)]
+    struct ToolSessionLog {
+        /// Tool names passed to `send_with_tools`.
+        tool_names: Vec<String>,
+        /// Every batch of tool results sent back, in order.
+        results: Vec<Vec<ToolResultMessage>>,
+    }
+
+    /// A session that answers `send_with_tools` and each `send_tool_results`
+    /// with the next scripted response.
+    struct ToolScriptedSession {
+        model: Model,
+        responses: Mutex<VecDeque<LlmResponse>>,
+        log: Arc<Mutex<ToolSessionLog>>,
+    }
+
+    impl ToolScriptedSession {
+        fn new(model: Model, responses: Vec<LlmResponse>) -> (Self, Arc<Mutex<ToolSessionLog>>) {
+            let log = Arc::new(Mutex::new(ToolSessionLog::default()));
+            (
+                Self {
+                    model,
+                    responses: Mutex::new(VecDeque::from(responses)),
+                    log: Arc::clone(&log),
+                },
+                log,
+            )
+        }
+
+        fn next_response(&self) -> Result<LlmResponse, GatewayError> {
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| GatewayError::Other("no more responses".to_string()))
+        }
+    }
+
+    #[async_trait]
+    impl LlmSession for ToolScriptedSession {
+        fn model(&self) -> &Model {
+            &self.model
+        }
+
+        async fn send(&self, _content: &str) -> Result<String, GatewayError> {
+            Err(GatewayError::Other(
+                "a vote with read tools does not use send()".to_string(),
+            ))
+        }
+
+        async fn send_with_tools(
+            &self,
+            _content: &str,
+            tools: &[serde_json::Value],
+        ) -> Result<LlmResponse, GatewayError> {
+            self.log.lock().unwrap().tool_names = tools
+                .iter()
+                .map(|t| t["name"].as_str().unwrap_or_default().to_string())
+                .collect();
+            self.next_response()
+        }
+
+        async fn send_tool_results(
+            &self,
+            results: &[ToolResultMessage],
+        ) -> Result<LlmResponse, GatewayError> {
+            self.log.lock().unwrap().results.push(results.to_vec());
+            self.next_response()
+        }
+    }
+
+    /// A response with one `ToolUse` block per `(id, tool name)`, after an
+    /// optional text.
+    fn tool_use(text: Option<&str>, calls: &[(&str, &str)]) -> LlmResponse {
+        let mut content: Vec<ContentBlock> = text
+            .map(|t| ContentBlock::Text(t.to_string()))
+            .into_iter()
+            .collect();
+        content.extend(calls.iter().map(|(id, name)| ContentBlock::ToolUse {
+            id: id.to_string(),
+            name: name.to_string(),
+            input: HashMap::new(),
+        }));
+        LlmResponse {
+            content,
+            stop_reason: Some(StopReason::ToolUse),
+            model: None,
+        }
+    }
+
+    /// A tool executor whose spec holds `names` and which records the calls
+    /// it executes.
+    struct RecordingToolExecutor {
+        spec: ToolSpec,
+        executed: Mutex<Vec<String>>,
+    }
+
+    impl RecordingToolExecutor {
+        fn with_tools(names: &[&str]) -> Self {
+            let spec = names.iter().fold(ToolSpec::new(), |spec, name| {
+                spec.register(ToolDefinition::new(*name, "test tool", RiskLevel::Low))
+            });
+            Self {
+                spec,
+                executed: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// The three read tools, plus tools a review must not pass or run.
+        fn with_read_tools_and_more() -> Self {
+            Self::with_tools(&[
+                "read_file",
+                "glob_search",
+                "grep_search",
+                "run_command",
+                "write_file",
+                "web_fetch",
+            ])
+        }
+
+        fn executed(&self) -> Vec<String> {
+            self.executed.lock().unwrap().clone()
+        }
+
+        fn result(call: &ToolCall) -> ToolResult {
+            ToolResult::success(&call.tool_name, format!("output of {}", call.tool_name))
+        }
+    }
+
+    #[async_trait]
+    impl ToolExecutorPort for RecordingToolExecutor {
+        fn tool_spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+
+        async fn execute(&self, call: &ToolCall) -> ToolResult {
+            self.executed.lock().unwrap().push(call.tool_name.clone());
+            Self::result(call)
+        }
+
+        fn execute_sync(&self, call: &ToolCall) -> ToolResult {
+            self.executed.lock().unwrap().push(call.tool_name.clone());
+            Self::result(call)
+        }
+    }
+
+    /// A schema port whose schema of a tool is just its name.
+    struct NameOnlySchema;
+
+    impl ToolSchemaPort for NameOnlySchema {
+        fn tool_to_schema(&self, tool: &ToolDefinition) -> serde_json::Value {
+            serde_json::json!({ "name": tool.name })
+        }
+
+        fn all_tools_schema(&self, spec: &ToolSpec) -> Vec<serde_json::Value> {
+            spec.all().map(|t| self.tool_to_schema(t)).collect()
+        }
+
+        fn low_risk_tools_schema(&self, spec: &ToolSpec) -> Vec<serde_json::Value> {
+            spec.all().map(|t| self.tool_to_schema(t)).collect()
+        }
+    }
+
+    /// Run a review of one model (`Gpt53Codex`) with `review.tools = read`
+    /// whose vote session answers with `responses`, and a moderator
+    /// (`ClaudeSonnet45`) that says "Synthesized.".
+    async fn run_read_tools_review(
+        responses: Vec<LlmResponse>,
+        max_tool_turns: usize,
+    ) -> (
+        RunReviewOutput,
+        Arc<ScriptedGateway>,
+        Arc<RecordingToolExecutor>,
+        Arc<Mutex<ToolSessionLog>>,
+    ) {
+        let (session, log) = ToolScriptedSession::new(Model::Gpt53Codex, responses);
+        let gateway = Arc::new(ScriptedGateway::new(vec![
+            Box::new(session),
+            scripted(Model::ClaudeSonnet45, "Synthesized."),
+        ]));
+        let executor = Arc::new(RecordingToolExecutor::with_read_tools_and_more());
+        let use_case = RunReviewUseCase::new(gateway.clone())
+            .with_tools(executor.clone(), Arc::new(NameOnlySchema));
+        let input = RunReviewInput::new(
+            "diff --git a b",
+            model_config(vec![Model::Gpt53Codex], Model::ClaudeSonnet45),
+        )
+        .with_tools(ReviewTools::Read)
+        .with_max_tool_turns(max_tool_turns);
+
+        let output = use_case
+            .execute(input, &crate::ports::agent_progress::NoAgentProgress)
+            .await
+            .unwrap();
+        (output, gateway, executor, log)
+    }
+
+    // `review.tools = none` (the default) keeps the votes in text-only
+    // sessions, even when the use case has the tool ports.
+    #[tokio::test]
+    async fn test_review_tools_none_collects_votes_in_text_only_sessions() {
+        let gateway = Arc::new(ScriptedGateway::new(vec![
+            scripted(Model::Gpt53Codex, "Looks safe.\n\nVERDICT: APPROVE"),
+            scripted(Model::ClaudeSonnet45, "Approved."),
+        ]));
+        let executor = Arc::new(RecordingToolExecutor::with_read_tools_and_more());
+        let use_case = RunReviewUseCase::new(gateway.clone())
+            .with_tools(executor.clone(), Arc::new(NameOnlySchema));
+        let input = RunReviewInput::new(
+            "diff --git a b",
+            model_config(vec![Model::Gpt53Codex], Model::ClaudeSonnet45),
+        );
+        assert_eq!(input.tools, ReviewTools::None);
+
+        let output = use_case
+            .execute(input, &crate::ports::agent_progress::NoAgentProgress)
+            .await
+            .unwrap();
+
+        assert!(output.approved);
+        assert_eq!(
+            gateway.kinds(),
+            vec![
+                (TEXT_ONLY, Model::Gpt53Codex),
+                (TEXT_ONLY, Model::ClaudeSonnet45)
+            ]
+        );
+        assert!(executor.executed().is_empty());
+    }
+
+    // `review.tools = read` collects the votes in passed-tools-only sessions
+    // given exactly the three read tools and the vote's system prompt with
+    // the read-tools sentence; the moderator stays text-only with the
+    // synthesis system prompt.
+    #[tokio::test]
+    async fn test_review_tools_read_collects_votes_in_passed_tools_only_sessions() {
+        let (output, gateway, executor, log) = run_read_tools_review(
+            vec![
+                tool_use(None, &[("c1", "read_file")]),
+                LlmResponse::from_text("Checked the callers.\n\nVERDICT: APPROVE"),
+            ],
+            DEFAULT_REVIEW_MAX_TOOL_TURNS,
+        )
+        .await;
+
+        assert!(output.approved);
+        assert_eq!(
+            output.votes[0].reasoning,
+            "Checked the callers.\n\nVERDICT: APPROVE"
+        );
+        assert_eq!(
+            gateway.kinds(),
+            vec![
+                (PASSED_TOOLS_ONLY, Model::Gpt53Codex),
+                (TEXT_ONLY, Model::ClaudeSonnet45)
+            ]
+        );
+        assert_eq!(
+            log.lock().unwrap().tool_names,
+            vec!["read_file", "glob_search", "grep_search"]
+        );
+        assert_eq!(executor.executed(), vec!["read_file"]);
+        assert_eq!(
+            gateway.system_prompts.lock().unwrap().clone(),
+            vec![
+                (
+                    Model::Gpt53Codex,
+                    ReviewPromptTemplate::review_tools_system()
+                ),
+                (
+                    Model::ClaudeSonnet45,
+                    ReviewPromptTemplate::synthesis_system().to_string()
+                ),
+            ]
+        );
+    }
+
+    // A call to a tool that is not one of the three read tools is not
+    // executed, even when the executor has it; the model gets an error.
+    #[tokio::test]
+    async fn test_read_tools_vote_does_not_execute_tools_it_was_not_given() {
+        let (output, _gateway, executor, log) = run_read_tools_review(
+            vec![
+                tool_use(None, &[("c1", "run_command"), ("c2", "read_file")]),
+                LlmResponse::from_text("Fine.\n\nVERDICT: APPROVE"),
+            ],
+            DEFAULT_REVIEW_MAX_TOOL_TURNS,
+        )
+        .await;
+
+        assert!(output.approved);
+        assert_eq!(executor.executed(), vec!["read_file"]);
+        let log = log.lock().unwrap();
+        assert_eq!(log.results.len(), 1);
+        let rejected = &log.results[0][0];
+        assert_eq!(rejected.tool_use_id, "c1");
+        assert!(rejected.is_error);
+        assert_eq!(
+            rejected.output,
+            "Tool 'run_command' is not available in this review."
+        );
+        let read = &log.results[0][1];
+        assert_eq!(read.tool_use_id, "c2");
+        assert!(!read.is_error);
+        assert_eq!(read.output, "output of read_file");
+    }
+
+    // At the limit, the turn's tools run and their results end with the
+    // note; a call after the limit (here one the model made in the same
+    // message) gets the note as an error result without running, and the
+    // model's next text is the vote.
+    #[tokio::test]
+    async fn test_read_tools_vote_asks_for_verdict_at_the_limit() {
+        let (output, _gateway, executor, log) = run_read_tools_review(
+            vec![
+                tool_use(None, &[("c1", "read_file")]),
+                tool_use(None, &[("c2", "grep_search")]),
+                tool_use(None, &[("c3", "glob_search")]),
+                LlmResponse::from_text("Missing tests.\n\nVERDICT: REJECT"),
+            ],
+            2,
+        )
+        .await;
+
+        assert!(!output.approved);
+        assert_eq!(output.votes[0].verdict, VoteVerdict::Reject);
+        assert_eq!(executor.executed(), vec!["read_file", "grep_search"]);
+        let log = log.lock().unwrap();
+        assert_eq!(log.results.len(), 3);
+        assert_eq!(log.results[0][0].output, "output of read_file");
+        assert!(!log.results[0][0].is_error);
+        assert_eq!(
+            log.results[1][0].output,
+            format!("output of grep_search\n\n{}", TOOL_LIMIT_NOTE)
+        );
+        assert!(!log.results[1][0].is_error);
+        assert_eq!(log.results[2][0].output, TOOL_LIMIT_NOTE);
+        assert!(log.results[2][0].is_error);
+    }
+
+    // After the limit, a call to a tool the model was not given gets the
+    // note too (not "not available"), without running: every answer after
+    // the limit asks for the verdict.
+    #[tokio::test]
+    async fn test_read_tools_vote_answers_a_tool_it_was_not_given_with_the_note_after_the_limit() {
+        let (output, _gateway, executor, log) = run_read_tools_review(
+            vec![
+                tool_use(None, &[("c1", "read_file")]),
+                tool_use(None, &[("c2", "run_command")]),
+                LlmResponse::from_text("Fine.\n\nVERDICT: APPROVE"),
+            ],
+            1,
+        )
+        .await;
+
+        assert!(output.approved);
+        assert_eq!(executor.executed(), vec!["read_file"]);
+        let log = log.lock().unwrap();
+        assert_eq!(log.results.len(), 2);
+        assert_eq!(log.results[1][0].tool_use_id, "c2");
+        assert_eq!(log.results[1][0].output, TOOL_LIMIT_NOTE);
+        assert!(log.results[1][0].is_error);
+    }
+
+    // Past `MAX_CALLS_AFTER_LIMIT` calls after the limit, the vote stops
+    // waiting and is cut off: a `no_verdict` vote whose reasoning is the
+    // model's last text and the cut-off note.
+    #[tokio::test]
+    async fn test_read_tools_vote_stops_after_max_calls_after_limit() {
+        let mut responses = vec![tool_use(Some("Let me look."), &[("c0", "read_file")])];
+        for i in 0..=MAX_CALLS_AFTER_LIMIT {
+            responses.push(tool_use(None, &[(&format!("c{}", i + 1), "grep_search")]));
+        }
+        let (output, _gateway, executor, log) = run_read_tools_review(responses, 1).await;
+
+        assert_eq!(output.votes[0].verdict, VoteVerdict::NoVerdict);
+        assert_eq!(
+            output.votes[0].reasoning,
+            format!("Let me look.\n\n{}", CUT_OFF_NOTE)
+        );
+        assert_eq!(executor.executed(), vec!["read_file"]);
+        let log = log.lock().unwrap();
+        // The turn at the limit, then MAX_CALLS_AFTER_LIMIT error results.
+        assert_eq!(log.results.len(), 1 + MAX_CALLS_AFTER_LIMIT);
+        assert!(
+            log.results[1..]
+                .iter()
+                .all(|batch| batch[0].is_error && batch[0].output == TOOL_LIMIT_NOTE)
+        );
+    }
+
+    // A vote that is cut off is `no_verdict` even when the last text the
+    // model wrote ends with a verdict line: that text came with a tool call,
+    // so it is not the model's final answer. It is neither an approval nor
+    // a cast vote.
+    #[tokio::test]
+    async fn test_read_tools_vote_cut_off_after_a_verdict_line_is_not_an_approval() {
+        let mut responses = vec![tool_use(
+            Some("Looks fine so far.\n\nVERDICT: APPROVE"),
+            &[("c0", "read_file")],
+        )];
+        for i in 0..=MAX_CALLS_AFTER_LIMIT {
+            responses.push(tool_use(None, &[(&format!("c{}", i + 1), "grep_search")]));
+        }
+        let (output, _gateway, _executor, _log) = run_read_tools_review(responses, 1).await;
+
+        assert!(!output.approved);
+        assert!(!output.quorum_met);
+        assert_eq!(output.votes[0].verdict, VoteVerdict::NoVerdict);
+        assert!(!output.votes[0].is_cast());
+        assert_eq!(
+            output.votes[0].reasoning,
+            format!("Looks fine so far.\n\nVERDICT: APPROVE\n\n{}", CUT_OFF_NOTE)
+        );
+        // The recorded reasoning does not read as an approval either.
+        assert_eq!(
+            parse_review_verdict(&output.votes[0].reasoning),
+            ReviewVerdict::NoVerdict
+        );
+    }
+
+    // A vote whose model writes a verdict line in a response that also calls
+    // a tool, then ends its turn with an empty response, has no final
+    // answer: the verdict line was written before the model saw the tool's
+    // result, so the vote is `no_verdict`, neither an approval nor a cast
+    // vote.
+    #[tokio::test]
+    async fn test_read_tools_vote_with_an_empty_last_response_is_not_an_approval() {
+        let (output, _gateway, executor, _log) = run_read_tools_review(
+            vec![
+                tool_use(
+                    Some("Looks fine so far.\n\nVERDICT: APPROVE"),
+                    &[("c0", "read_file")],
+                ),
+                LlmResponse::from_text(""),
+            ],
+            DEFAULT_REVIEW_MAX_TOOL_TURNS,
+        )
+        .await;
+
+        assert_eq!(executor.executed(), vec!["read_file"]);
+        assert!(!output.approved);
+        assert!(!output.quorum_met);
+        assert_eq!(output.votes[0].verdict, VoteVerdict::NoVerdict);
+        assert!(!output.votes[0].is_cast());
+        assert_eq!(
+            output.votes[0].reasoning,
+            format!(
+                "Looks fine so far.\n\nVERDICT: APPROVE\n\n{}",
+                NO_FINAL_ANSWER_NOTE
+            )
+        );
+        assert_eq!(
+            parse_review_verdict(&output.votes[0].reasoning),
+            ReviewVerdict::NoVerdict
+        );
+    }
+
+    // The vote is the text of the response without a tool call, not a text
+    // the model wrote earlier with a tool call: here the earlier text
+    // approves and the last response rejects, so the vote is a rejection.
+    #[tokio::test]
+    async fn test_read_tools_vote_is_the_text_of_the_response_without_a_tool_call() {
+        let (output, _gateway, _executor, _log) = run_read_tools_review(
+            vec![
+                tool_use(
+                    Some("Looks fine so far.\n\nVERDICT: APPROVE"),
+                    &[("c0", "read_file")],
+                ),
+                LlmResponse::from_text("The caller breaks.\n\nVERDICT: REJECT"),
+            ],
+            DEFAULT_REVIEW_MAX_TOOL_TURNS,
+        )
+        .await;
+
+        assert!(!output.approved);
+        assert_eq!(output.votes[0].verdict, VoteVerdict::Reject);
+        assert_eq!(
+            output.votes[0].reasoning,
+            "The caller breaks.\n\nVERDICT: REJECT"
+        );
+    }
+
+    // A model that calls no tool and answers with an empty text is read as
+    // before (an empty response, `no_verdict`), without the note.
+    #[tokio::test]
+    async fn test_read_tools_vote_without_any_tool_call_keeps_its_text() {
+        let (output, _gateway, executor, _log) = run_read_tools_review(
+            vec![LlmResponse::from_text("")],
+            DEFAULT_REVIEW_MAX_TOOL_TURNS,
+        )
+        .await;
+
+        assert!(executor.executed().is_empty());
+        assert_eq!(output.votes[0].verdict, VoteVerdict::NoVerdict);
+        assert_eq!(output.votes[0].reasoning, "");
+    }
+
+    // When the model stops calling tools by itself and writes its answer in
+    // the response without a tool call, that text is read for the verdict.
+    #[tokio::test]
+    async fn test_read_tools_vote_that_ends_by_itself_is_read_for_its_verdict() {
+        let (output, _gateway, _executor, _log) = run_read_tools_review(
+            vec![
+                tool_use(None, &[("c0", "read_file")]),
+                LlmResponse::from_text("Looks fine.\n\nVERDICT: APPROVE"),
+            ],
+            1,
+        )
+        .await;
+
+        assert!(output.approved);
+        assert_eq!(output.votes[0].verdict, VoteVerdict::Approve);
+        assert_eq!(output.votes[0].reasoning, "Looks fine.\n\nVERDICT: APPROVE");
+    }
+
+    // `review.tools = read` without the tool ports, or with an executor that
+    // lacks one of the three read tools, fails before any session is made:
+    // it never falls back to a review without tools.
+    #[tokio::test]
+    async fn test_review_tools_read_without_tool_ports_is_an_error() {
+        let gateway = Arc::new(ScriptedGateway::new(vec![]));
+        let use_case = RunReviewUseCase::new(gateway.clone());
+        let input = RunReviewInput::new(
+            "diff --git a b",
+            model_config(vec![Model::Gpt53Codex], Model::ClaudeSonnet45),
+        )
+        .with_tools(ReviewTools::Read);
+
+        let err = use_case
+            .execute(input, &crate::ports::agent_progress::NoAgentProgress)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, RunReviewError::ReadToolsNotWired), "{err}");
+        assert!(gateway.kinds().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_review_tools_read_with_missing_read_tool_is_an_error() {
+        let gateway = Arc::new(ScriptedGateway::new(vec![]));
+        let executor = Arc::new(RecordingToolExecutor::with_tools(&[
+            "read_file",
+            "glob_search",
+            "run_command",
+        ]));
+        let use_case =
+            RunReviewUseCase::new(gateway.clone()).with_tools(executor, Arc::new(NameOnlySchema));
+        let input = RunReviewInput::new(
+            "diff --git a b",
+            model_config(vec![Model::Gpt53Codex], Model::ClaudeSonnet45),
+        )
+        .with_tools(ReviewTools::Read);
+
+        let err = use_case
+            .execute(input, &crate::ports::agent_progress::NoAgentProgress)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&err, RunReviewError::ReadToolMissing(name) if name == "grep_search"),
+            "{err}"
+        );
+        assert!(gateway.kinds().is_empty());
     }
 }

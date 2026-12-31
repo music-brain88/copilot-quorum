@@ -69,9 +69,9 @@ CopilotSession
 5. `send_tool_results()` → 保存された `pending_tool_call` の `request_id` で JSON-RPC レスポンスを返送
 6. 次の `read_streaming_for_tools()` で再びツール呼び出しまたは終了を待機
 
-**system message の渡し方**：組み込みの道具をすべて無効にするテキスト専用セッション(`new_text_only`。審査役、`review` の統合役、Agent の実行の要約、`/init` の分析と統合が使う)は、`session.create` の `systemMessage` を `mode: "replace"` で渡す。これにより、道具の使用を促す Copilot CLI の既定の system prompt と利用者のカスタム指示は、そのセッションに入らない(#349)。それ以外のセッション(`new_with_system_prompt`、`new_with_observer`、`send_with_tools()` が作るツールセッション。ただし、下の「渡した道具だけを使えるセッション」のツールセッションを除く)は `mode: "append"` で既定の system prompt に足す。`new_with_observer` は Ensemble Planning で `send_with_tools()` から `create_plan` の道具を受け取るため、追記のまま残している。
+**system message の渡し方**：組み込みの道具をすべて無効にするテキスト専用セッション(`new_text_only`。審査役(`review.tools` が `"none"` のときの `review` の票を含む)、`review` の統合役、Agent の実行の要約、`/init` の分析と統合が使う)は、`session.create` の `systemMessage` を `mode: "replace"` で渡す。これにより、道具の使用を促す Copilot CLI の既定の system prompt と利用者のカスタム指示は、そのセッションに入らない(#349)。それ以外のセッション(`new_with_system_prompt`、`new_with_observer`、`send_with_tools()` が作るツールセッション。ただし、下の「渡した道具だけを使えるセッション」のツールセッションを除く)は `mode: "append"` で既定の system prompt に足す。`new_with_observer` は Ensemble Planning で `send_with_tools()` から `create_plan` の道具を受け取るため、追記のまま残している。
 
-**渡した道具だけを使えるセッション**：`LlmGateway::create_passed_tools_only_session` が作るセッション(Copilot では `CopilotSession::new_passed_tools_only`)では、`send_with_tools()` が使える道具は、呼び出しのたびに渡した道具だけになる。Copilot CLI の組み込みの道具と MCP の道具は使えない。`send()` には道具が無い(#388)。ただし、どの提供元でも成り立つ約束は、提供元の組み込みの道具を使えないことである。`send()` に道具が無いことと、`send_with_tools()` が使える道具がその呼び出しに渡した道具だけであることは、Copilot のアダプタの動きである。Bedrock の普通のセッションは、前の `send_with_tools()` に渡した道具の設定を持ち回り、後の `send()` と、道具が空の `send_with_tools()` にも付ける(`infrastructure/src/providers/bedrock/session.rs`)。Bedrock には、提供元の組み込みの道具が無い。本番のコードは、この口をまだ呼ばない。Copilot のアダプタは、このセッションを次のように作る。
+**渡した道具だけを使えるセッション**：`LlmGateway::create_passed_tools_only_session` が作るセッション(Copilot では `CopilotSession::new_passed_tools_only`)では、`send_with_tools()` が使える道具は、呼び出しのたびに渡した道具だけになる。Copilot CLI の組み込みの道具と MCP の道具は使えない。`send()` には道具が無い(#388)。ただし、どの提供元でも成り立つ約束は、提供元の組み込みの道具を使えないことである。`send()` に道具が無いことと、`send_with_tools()` が使える道具がその呼び出しに渡した道具だけであることは、Copilot のアダプタの動きである。Bedrock の普通のセッションは、前の `send_with_tools()` に渡した道具の設定を持ち回り、後の `send()` と、道具が空の `send_with_tools()` にも付ける(`infrastructure/src/providers/bedrock/session.rs`)。Bedrock には、提供元の組み込みの道具が無い。本番のコードでこの口を呼ぶのは、`review.tools` が `"read"` のときの `review` の票だけである(下の「headless `review` の道具ありの票」)。Copilot のアダプタは、このセッションを次のように作る。
 
 - セッションそのもの(`send()` が使う側)は、テキスト専用のセッションと同じく、`availableTools: []` を送り、`systemMessage` を `mode: "replace"` で渡す。
 - `send_with_tools()` が作るツールセッションは、`availableTools` に渡した道具の名前を並べ、`systemMessage` を `mode: "replace"` で渡す。`availableTools` は、組み込みの道具だけでなく、渡した道具にも効く許可リストである。`availableTools: []` を送ると、渡した道具も使えなくなる。素の名前は、出どころ(組み込み・MCP・渡した道具)を問わず、名前が同じ道具に一致する(Copilot CLI に同梱の SDK の `types.d.ts`)。出どころを付けた形(`custom:<名前>`)は、確かめていない。
@@ -202,6 +202,8 @@ API レベルでサポートされます。
 
 各ターンは「LLM レスポンス受信 → ツール実行 → 結果送信」の 1 サイクルです。
 1 ターンで複数のツールが呼び出される場合もあり、それらは 1 ターンとしてカウントされます。
+ただし Copilot のアダプタは 1 回の応答につき呼び出しを 1 件だけ返すので、Copilot ではモデルが並列に出した
+呼び出しも 1 件ずつ 1 ターンになります(`build_tool_use_response`、#388 で確かめた)。
 
 ### Parallel Execution / 並列実行
 
@@ -223,6 +225,53 @@ Turn 1 の LLM レスポンス:
   2. write_file → Quorum Review → 順次実行
   3. 全結果を send_tool_results() で返送
 ```
+
+### headless `review` の道具ありの票(#388)
+
+`review.tools` が `"read"` のとき、`copilot-quorum review` の投票するモデルは、copilot-quorum 自前の読み取りの道具でリポジトリを読んでから票を投じる。統合役(`models.moderator`)は、どちらの値でも道具を持たない。実装は `application/src/use_cases/run_review/read_tools.rs` に在る。
+
+- 票のセッションは `LlmGateway::create_passed_tools_only_session` で作る。渡す道具は `read_file`・`glob_search`・`grep_search` の 3 つだけ(`REVIEW_READ_TOOLS`)で、schema は `ToolSpec::get` と `ToolSchemaPort::tool_to_schema` で作る。`low_risk_tools_schema` は使わないので、`web_fetch` と、Lua で `risk_level = "low"` と登録した道具は渡らない。
+- 3 つの道具のどれかが `ToolSpec` に無いとき(`RunReviewError::ReadToolMissing`)と、審査のユースケースに道具の実行の口と schema の口が渡されていないとき(`RunReviewError::ReadToolsNotWired`)は、`review` は票を集める前にエラーで終わる。道具なしの審査に黙って切り替えない。
+- 票の system prompt は `ReviewPromptTemplate::review_tools_system` である。これは `review_system` の末尾に、道具で何を確かめるかを書いた 1 文(`ReviewPromptTemplate::READ_TOOLS_SENTENCE`)を改行して足した物である。道具なしの票の system prompt(`review_system`)と、統合役の system prompt(`synthesis_system`)は変わらない。
+- ループの形は Ask のループ(`run_ask.rs`)と同じで、違いは 3 つである。1 つ目に、名前が 3 つの中に無い呼び出しは、実行せずに、エラーの結果を返す。2 つ目に、上限に当たるターンでは、道具を実行し、結果の末尾に `TOOL_LIMIT_NOTE`(これ以上道具を呼ばずに、判定の行で終わる審査を書くよう求める文)を足す。上限の後に届いた呼び出しは、実行せずに、同じ文をエラーの結果として返す。これを、モデルが本文を書くまで、最大 `MAX_CALLS_AFTER_LIMIT`(10)件まで続ける。上限の後の呼び出しには、名前が 3 つの中に無い呼び出しにも、同じ文で答える。超えたときは、票を打ち切り、`no_verdict` にする。打ち切った票の理由(`reasoning`)には、その時点でモデルが最後に書いた本文と、打ち切りを知らせる注記(`CUT_OFF_NOTE`)が入る。その本文は、モデルが道具を呼び続けているあいだに書いた本文で、最後の答えではないので、判定の行が在っても数えない。モデルが自分から道具を呼ぶのをやめたときは、道具の呼び出しの無い最後の応答の本文を票にする(判定の行が無い本文は、ほかの票と同じく `no_verdict` になる)。道具を呼んだ後の最後の応答に本文が無いときは、最後の答えが無い票として `no_verdict` にし、理由には、それより前に書いた本文と、注記(`NO_FINAL_ANSWER_NOTE`)が入る。それより前の本文は、道具の呼び出しと一緒に、その結果を見る前に書いた本文なので、判定の行が在っても数えない(審査の system prompt は、毎回の応答を判定の行で終えるよう求めているので、モデルは、道具を呼ぶ応答にも判定の行を書きうる)。3 つ目に、進み具合の通知と HiL を持たない。
+- 道具のターンの上限は `RunReviewInput::max_tool_turns` で、既定は定数の `DEFAULT_REVIEW_MAX_TOOL_TURNS`(10)である。設定キーは無く、`ExecutionParams`(`execution.max_tool_turns`)も使わない。
+- 上限の数え方は、提供元で違う。Copilot のアダプタは、1 回の応答につき道具の呼び出しを 1 件だけ返す(`infrastructure/src/copilot/session.rs` の `build_tool_use_response`)。モデルが 1 回の発話で並列に出した呼び出しは、次の `send_tool_results()` から 1 件ずつ届く。だから Copilot では、呼び出し 1 件が 1 ターンになる。Bedrock のように 1 回の応答に複数の呼び出しを含む提供元では、応答 1 回が 1 ターンになる。Ask のループも同じ数え方である。
+- 取り消しの扱いは道具なしの票と同じである。取り消しのトークンが立つと、`RunReviewUseCase::execute` が票のタスクを止め、タスクの中で動くループも止まる。
+- 道具は `-w`(作業ディレクトリ)の木を読む。`--pr` の審査で、作業ディレクトリのコミットが PR の先頭と同じかどうかは確かめない。手順は [How to: PR をレビューする](../how-to/review-a-pr.md) を参照。
+
+#### 確かめた結果(Copilot CLI 1.0.122)
+
+実装担当は 2026-12-31 に、Copilot CLI 1.0.122 と 3 つのモデル(`claude-sonnet-5.5`・`gpt-6.1-sol`・`gemini-4-carbon`)で、PR #384 の差分(36KB)を審査させた。使ったのは一時のプローブで、`create_passed_tools_only_session` に審査の system prompt と審査のプロンプトを渡し、渡した道具は 3 つだけだった。道具は、PR の先頭のコミットの木を読んだ。表の「件数」は、モデルが呼んだ道具の件数である。
+
+上限に達した後の判定の求め方の比較(上限 2、`READ_TOOLS_SENTENCE` を足した system prompt):
+
+| 方法 | `claude-sonnet-5.5` | `gpt-6.1-sol` | `gemini-4-carbon` |
+|---|---|---|---|
+| 方法 1(採用): 上限に当たるターンの道具を実行し、結果の末尾に注記を足す | 判定あり(11.1 秒) | 判定あり。注記の後に届いた 2 件には、実行せずにエラーで答えた(15.1 秒) | 判定あり。注記の後に届いた 1 件には、実行せずにエラーで答えた(171.2 秒) |
+| 方法 2: 上限に当たるターンの道具を実行せず、エラーの結果を返す | 判定あり(11.3 秒) | エラーを受け取った後に、新しい発話で 4 件を呼び直した。判定なし | エラーを受け取った後に、新しい発話で 3 件を呼び直した。判定なし |
+| 方法 3: 道具つきのセッションを捨て、テキスト専用のセッションに差分と読んだ結果を渡す | 1 件で読み終え、上限に届かなかった。検証できていない | 判定あり(20.7 秒。切り替えた後の送信は 12.4 秒、プロンプトは 44KB) | 判定あり(113.9 秒。切り替えた後の送信は 100.0 秒、プロンプトは 46KB) |
+
+道具を使うかどうかの比較(上限 10。上限 2 の回は件数の欄に書いた):
+
+| system prompt | `claude-sonnet-5.5` | `gpt-6.1-sol` | `gemini-4-carbon` |
+|---|---|---|---|
+| `review_system` のまま | 3 回とも、道具を呼ばずに判定 | 5 件呼んで判定 | 10 件で上限に達した(このときのプローブは上限の後を扱わず、判定なし) |
+| `READ_TOOLS_SENTENCE` を足す(採用) | 1 件呼んで判定。上限 2 の 3 回では 1〜2 件 | 10 件で上限に達し、方法 1 で判定 | 10 件で上限に達し、方法 1 で判定。上限 25 の回では、12 件で自分から判定 |
+| 上限の数を書いた文(不採用) | 2 件呼んで判定 | 7 件呼んで判定 | 2 回とも 10 件で上限に達し、方法 1 で判定 |
+
+上限 10 での件数と、1 人の票にかかった秒数:
+
+| system prompt | `claude-sonnet-5.5` | `gpt-6.1-sol` | `gemini-4-carbon` |
+|---|---|---|---|
+| `review_system` のまま | 0 件・9.9 秒、0 件・10.4 秒、0 件・10.0 秒 | 5 件・21.3 秒 | 10 件で上限・125.8 秒 |
+| `READ_TOOLS_SENTENCE` を足す | 1 件・12.1 秒 | 10 件で上限・21.7 秒 | 10 件で上限・136.7 秒 |
+| 上限の数を書いた文 | 2 件・13.0 秒 | 7 件・18.9 秒 | 10 件で上限・179.3 秒、10 件で上限・241.7 秒 |
+
+- `READ_TOOLS_SENTENCE` が無いと、`claude-sonnet-5.5` は 3 回とも道具を呼ばずに票を投じた。この文を足した後は、3 つのモデルがどれも道具を呼んだ。
+- 上限 10 では、`gemini-4-carbon` の票は 4 回中 4 回、上限の道を通った。上限を 25 にした回では、`gemini-4-carbon` は 12 件(`READ_TOOLS_SENTENCE` あり、154.8 秒)と 18 件(なし、276.6 秒)で自分から読み終えた。`gemini-4-carbon` は、10 件ほど読んだ後の 1 回の発話に 65〜180 秒かかった。
+- `gpt-6.1-sol` は 1 回の発話で最大 5 件、`gemini-4-carbon` は 3 件の呼び出しを並列に出した。どれも 1 件ずつ届き、結果が落ちることも、時間切れも、セッションが進まなくなることも無かった。渡していない名前の道具の呼び出しは、23 回で 0 件だった。会話のログの道具の完了のイベントも、3 つの名前だけだった。
+- 方法 2 を採らなかった理由: `gpt-6.1-sol` と `gemini-4-carbon` が、エラーの結果を「読めなかった」と受け取ったように、新しい発話で道具を呼び直し、判定を書かなかった。方法 1 では、注記の後に届いた呼び出しは、どれも注記より前に同じ発話で出されていた呼び出しで、3 つのモデルとも判定を書いた。
+- 方法 3 を採らなかった理由: `claude-sonnet-5.5` で検証できず、3 つのモデルで合格したのは方法 1 だけだった。方法 3 は、2 つ目のセッションの経路と、読んだ結果を貯めて渡す状態を要し、`gemini-4-carbon` では切り替えた後の送信に 100 秒かかった。
 
 ---
 

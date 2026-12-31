@@ -46,7 +46,7 @@
 
 ## `review` Subcommand / `review` サブコマンド (#300)
 
-PR/diff を入力に、`models.review` の複数モデルで多数決レビューし、`models.moderator` が投票+フィードバックを 1 本の統合レビューに合成する、非対話・読み取り専用（ツール実行なし・HiL なし）のヘッドレスコマンドです。TUI を経由しない外部消費（CI ゲート、他コックピットからの呼び出し）向けの第一歩（RFC Discussion #304 D2）。
+PR/diff を入力に、`models.review` の複数モデルで多数決レビューし、`models.moderator` が投票+フィードバックを 1 本の統合レビューに合成する、非対話・読み取り専用（ファイルの書き込みとコマンドの実行なし・HiL なし）のヘッドレスコマンドです。既定では、投票するモデルは道具を持たず、差分と PR の題名だけを読みます。設定キー `review.tools` を `"read"` にすると、投票するモデルは copilot-quorum 自前の読み取りの道具（`read_file`・`glob_search`・`grep_search`）で `-w` の木を読んでから票を投じます（#388、[How to: PR をレビューする](../how-to/review-a-pr.md)）。TUI を経由しない外部消費（CI ゲート、他コックピットからの呼び出し）向けの第一歩（RFC Discussion #304 D2）。
 
 ```bash
 copilot-quorum review --pr 123                          # gh CLI で diff + title を取得

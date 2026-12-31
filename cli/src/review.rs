@@ -555,4 +555,145 @@ mod tests {
         .await;
         assert_eq!(exit, EXIT_ERROR);
     }
+
+    /// The session kind of every text-only and passed-tools-only session a
+    /// review creates, with its model (#388). Sessions answer like
+    /// [`ScriptedGateway`]'s, so every vote approves.
+    #[derive(Default)]
+    struct KindRecordingGateway {
+        kinds: Mutex<Vec<(&'static str, String)>>,
+    }
+
+    #[async_trait]
+    impl LlmGateway for KindRecordingGateway {
+        async fn create_session(&self, model: &Model) -> Result<Box<dyn LlmSession>, GatewayError> {
+            ScriptedGateway.create_session(model).await
+        }
+
+        async fn create_session_with_system_prompt(
+            &self,
+            model: &Model,
+            _system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.create_session(model).await
+        }
+
+        async fn create_text_only_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.kinds
+                .lock()
+                .unwrap()
+                .push(("text_only", model.to_string()));
+            self.create_session_with_system_prompt(model, system_prompt)
+                .await
+        }
+
+        async fn create_passed_tools_only_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.kinds
+                .lock()
+                .unwrap()
+                .push(("passed_tools_only", model.to_string()));
+            self.create_session_with_system_prompt(model, system_prompt)
+                .await
+        }
+
+        async fn create_streaming_session(
+            &self,
+            model: &Model,
+            system_prompt: &str,
+            _observer: StreamObserver,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.create_session_with_system_prompt(model, system_prompt)
+                .await
+        }
+
+        async fn available_models(&self) -> Result<Vec<Model>, GatewayError> {
+            Ok(vec![Model::default()])
+        }
+    }
+
+    /// Run `review` on one review model with `review.tools` set to `tools`
+    /// (left at its default when `None`), and return the exit code and the
+    /// session kinds it created, votes first and the moderator last.
+    async fn run_review_session_kinds(
+        tools: Option<&str>,
+        test_name: &str,
+    ) -> (i32, Vec<(&'static str, String)>) {
+        let diff_path = std::env::temp_dir().join(format!(
+            "copilot-quorum-review-{}-{}.diff",
+            std::process::id(),
+            test_name
+        ));
+        std::fs::write(
+            &diff_path,
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1,2 @@\n+// doc\n fn a() {}\n",
+        )
+        .unwrap();
+
+        let mut config = QuorumConfig::default();
+        config
+            .config_set(
+                "models.review",
+                ConfigValue::StringList(vec!["gpt-5.3-codex".to_string()]),
+            )
+            .unwrap();
+        if let Some(tools) = tools {
+            config
+                .config_set("review.tools", ConfigValue::String(tools.to_string()))
+                .unwrap();
+        }
+        let moderator = config.models().moderator.to_string();
+
+        let gateway = Arc::new(KindRecordingGateway::default());
+        let args = ReviewArgs {
+            pr: None,
+            diff: Some(diff_path.clone()),
+            focus: None,
+            output: ReviewOutputFormat::Json,
+        };
+        let exit = run(
+            args,
+            gateway.clone(),
+            Arc::new(LocalToolExecutor::new()),
+            Arc::new(JsonSchemaToolConverter),
+            Arc::new(LocalContextLoader::new()),
+            Arc::new(Mutex::new(config)),
+            Arc::new(NoConversationLogger),
+            Arc::new(NoScriptingEngine),
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_file(&diff_path);
+
+        let kinds = gateway.kinds.lock().unwrap().clone();
+        assert_eq!(kinds.last().map(|(_, m)| m.clone()), Some(moderator));
+        (exit, kinds)
+    }
+
+    // #388: `review.tools` reaches the review through `execute_review`, and
+    // the controller gives the review the tool ports: with `read` the vote
+    // runs in a passed-tools-only session, and the moderator stays
+    // text-only.
+    #[tokio::test]
+    async fn run_with_review_tools_read_votes_in_passed_tools_only_session() {
+        let (exit, kinds) = run_review_session_kinds(Some("read"), "tools-read").await;
+        assert_eq!(exit, EXIT_APPROVED);
+        let kinds: Vec<&str> = kinds.iter().map(|(k, _)| *k).collect();
+        assert_eq!(kinds, vec!["passed_tools_only", "text_only"]);
+    }
+
+    #[tokio::test]
+    async fn run_with_default_review_tools_votes_in_text_only_session() {
+        let (exit, kinds) = run_review_session_kinds(None, "tools-default").await;
+        assert_eq!(exit, EXIT_APPROVED);
+        let kinds: Vec<&str> = kinds.iter().map(|(k, _)| *k).collect();
+        assert_eq!(kinds, vec!["text_only", "text_only"]);
+    }
 }

@@ -44,7 +44,7 @@ enum InteractionForm {
     Agent,    // 自律タスク実行（計画 → ツール使用 → レビュー）
     Ask,      // 単一質問 → 回答（read-only ツール）
     Discuss,  // 多モデル議論 / Quorum council
-    Review,   // 多モデル PR/diff レビュー（read-only、ツール実行なし、#300）
+    Review,   // 多モデル PR/diff レビュー（read-only。既定は道具なし、review.tools = read で読み取りの道具、#300・#388）
 }
 ```
 
@@ -53,10 +53,10 @@ enum InteractionForm {
 | 特性 | Agent | Ask | Discuss | Review |
 |------|-------|-----|---------|--------|
 | **説明** | 自律タスク実行 | 単一 Q&A | 多モデル議論 | PR/diff レビュー |
-| **ツール** | 全て（risk-based review） | read-only | なし | なし |
+| **ツール** | 全て（risk-based review） | read-only | なし | 既定はなし（`review.tools = read` で投票するモデルだけが `read_file`・`glob_search`・`grep_search`、#388） |
 | **SessionMode** | ✓ | ✓（モデル選択のみ） | ✓ | ✓（未使用、将来拡張用） |
 | **AgentPolicy** | ✓ | — | — | — |
-| **ExecutionParams** | ✓ | ✓（`max_tool_turns`） | — | — |
+| **ExecutionParams** | ✓ | ✓（`max_tool_turns`） | — | —（道具のターンの上限は `RunReviewInput::max_tool_turns`） |
 | **デフォルト ContextMode** | `Full` | `Projected` | `Full` | `Fresh` |
 
 ### Config 必要性の判定メソッド
