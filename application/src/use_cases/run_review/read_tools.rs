@@ -15,11 +15,16 @@
 //!    the loop just stopping: the tools of the turn that reaches the limit
 //!    run and their results end with [`TOOL_LIMIT_NOTE`]; every call after
 //!    that is answered, without running, with an error result carrying the
-//!    same note, until the model writes text, for at most
-//!    [`MAX_CALLS_AFTER_LIMIT`] calls. Past that, the last text the model
-//!    wrote is the vote (a text without a verdict line is a `no_verdict`
-//!    vote, like any other).
+//!    same note (whatever its name), until the model writes text, for at
+//!    most [`MAX_CALLS_AFTER_LIMIT`] calls. Past that, the vote is cut off
+//!    ([`VoteAnswer::CutOff`]) and is a `no_verdict` vote whatever the model
+//!    wrote so far: a text written while the model was still calling tools is
+//!    not its final answer, so a verdict line in it is not counted.
 //! 3. There is no progress notification and no HiL: every tool is read-only.
+//!
+//! When the model stops calling tools by itself, the vote is the last text it
+//! wrote ([`VoteAnswer::Final`]). That is the text of its last response, or,
+//! when that response has no text, of an earlier one.
 //!
 //! How a turn is counted depends on the provider: the Copilot adapter returns
 //! one tool call per response (calls the model makes at once arrive one by
@@ -30,6 +35,7 @@
 //! `RunReviewInput::max_tool_turns`
 //! ([`DEFAULT_REVIEW_MAX_TOOL_TURNS`] by default).
 
+use super::VoteAnswer;
 use crate::ports::llm_gateway::{GatewayError, LlmGateway, ToolResultMessage};
 use crate::ports::tool_executor::ToolExecutorPort;
 use crate::ports::tool_schema::ToolSchemaPort;
@@ -56,6 +62,21 @@ pub const MAX_CALLS_AFTER_LIMIT: usize = 10;
 /// appended to the results of the turn that reaches the limit, and the error
 /// result of every call after it.
 pub const TOOL_LIMIT_NOTE: &str = "Tool turn limit reached. Do not call any more tools. Write your review now, ending with the verdict line.";
+
+/// The note that ends the reasoning of a vote that was cut off
+/// ([`VoteAnswer::CutOff`]), so a reader of the vote sees why it is a
+/// `no_verdict` vote even when the text before the note has a verdict line.
+pub const CUT_OFF_NOTE: &str = "[copilot-quorum] This vote was cut off: the model kept calling tools after the tool turn limit and wrote no final answer. Any text before this note was written while it was still calling tools, and is not counted as a vote.";
+
+/// The reasoning recorded for a vote that was cut off: the last text the
+/// model wrote (if any), then [`CUT_OFF_NOTE`].
+pub(crate) fn cut_off_reasoning(last_text: &str) -> String {
+    if last_text.is_empty() {
+        CUT_OFF_NOTE.to_string()
+    } else {
+        format!("{}\n\n{}", last_text, CUT_OFF_NOTE)
+    }
+}
 
 /// The error result of a call to a tool that is not one of
 /// [`REVIEW_READ_TOOLS`].
@@ -85,7 +106,9 @@ pub(crate) fn read_tools_schema(
 
 /// Query a single model for a review vote in a session that may use only
 /// `tools` (the schemas of [`REVIEW_READ_TOOLS`]), running the tool loop
-/// described in the module docs. Returns the last text the model wrote.
+/// described in the module docs. Returns the last text the model wrote, as
+/// [`VoteAnswer::Final`] when the model stopped calling tools by itself and
+/// as [`VoteAnswer::CutOff`] when the loop stopped waiting for it.
 pub(crate) async fn query_model_for_review_with_read_tools(
     gateway: &dyn LlmGateway,
     tool_executor: &dyn ToolExecutorPort,
@@ -94,7 +117,7 @@ pub(crate) async fn query_model_for_review_with_read_tools(
     prompt: &str,
     tools: &[serde_json::Value],
     max_tool_turns: usize,
-) -> Result<String, GatewayError> {
+) -> Result<VoteAnswer, GatewayError> {
     let session = gateway
         .create_passed_tools_only_session(model, system_prompt)
         .await?;
@@ -104,6 +127,7 @@ pub(crate) async fn query_model_for_review_with_read_tools(
 
     let mut turn_count = 0usize;
     let mut calls_after_limit = 0usize;
+    let mut cut_off = false;
 
     loop {
         let tool_calls = response.tool_calls();
@@ -117,9 +141,10 @@ pub(crate) async fn query_model_for_review_with_read_tools(
             if calls_after_limit + tool_calls.len() > MAX_CALLS_AFTER_LIMIT {
                 warn!(
                     "Review vote by {} kept calling tools after the tool turn limit ({}); \
-                     using its last text as the vote",
+                     the vote is cut off and not counted",
                     model, max_tool_turns
                 );
+                cut_off = true;
                 break;
             }
             calls_after_limit += tool_calls.len();
@@ -128,14 +153,18 @@ pub(crate) async fn query_model_for_review_with_read_tools(
 
         let mut tool_result_messages = Vec::with_capacity(tool_calls.len());
         for call in &tool_calls {
-            let (mut output, is_error) = if !REVIEW_READ_TOOLS.contains(&call.tool_name.as_str()) {
+            // The limit is checked before the name: after the limit every
+            // call, whatever its name, gets the note that asks for the
+            // verdict, so a call to a tool the model was not given does not
+            // get an answer that invites it to try another tool.
+            let (mut output, is_error) = if after_limit {
+                (TOOL_LIMIT_NOTE.to_string(), true)
+            } else if !REVIEW_READ_TOOLS.contains(&call.tool_name.as_str()) {
                 warn!(
                     "Review vote by {} called '{}', which it was not given; not executed",
                     model, call.tool_name
                 );
                 (not_available_message(&call.tool_name), true)
-            } else if after_limit {
-                (TOOL_LIMIT_NOTE.to_string(), true)
             } else {
                 let result = tool_executor.execute(call).await;
                 if result.is_success() {
@@ -187,5 +216,9 @@ pub(crate) async fn query_model_for_review_with_read_tools(
         "Review vote by {} finished after {} tool turns ({} calls answered after the limit)",
         model, turn_count, calls_after_limit
     );
-    Ok(last_text)
+    Ok(if cut_off {
+        VoteAnswer::CutOff(last_text)
+    } else {
+        VoteAnswer::Final(last_text)
+    })
 }

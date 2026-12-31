@@ -33,7 +33,8 @@
 mod read_tools;
 
 pub use read_tools::{
-    DEFAULT_REVIEW_MAX_TOOL_TURNS, MAX_CALLS_AFTER_LIMIT, REVIEW_READ_TOOLS, TOOL_LIMIT_NOTE,
+    CUT_OFF_NOTE, DEFAULT_REVIEW_MAX_TOOL_TURNS, MAX_CALLS_AFTER_LIMIT, REVIEW_READ_TOOLS,
+    TOOL_LIMIT_NOTE,
 };
 
 use super::run_agent::review::query_model_for_review;
@@ -47,7 +48,7 @@ use quorum_domain::quorum::{
     parse_review_verdict,
 };
 use quorum_domain::{Model, ModelConfig, ReviewPromptTemplate, SynthesisResult};
-use read_tools::{query_model_for_review_with_read_tools, read_tools_schema};
+use read_tools::{cut_off_reasoning, query_model_for_review_with_read_tools, read_tools_schema};
 use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
@@ -134,6 +135,19 @@ enum VotePath {
     TextOnly,
     /// `review.tools = read`: [`query_model_for_review_with_read_tools`].
     ReadTools(Arc<ReadToolsVote>),
+}
+
+/// What a vote task got from its model.
+pub(crate) enum VoteAnswer {
+    /// The model's answer, read for its verdict line by
+    /// [`parse_review_verdict`].
+    Final(String),
+    /// A vote with read tools that was stopped because the model kept
+    /// calling tools after the tool turn limit (see [`read_tools`]). The
+    /// text is the last one the model wrote before that, while it was still
+    /// calling tools: it is not the model's final answer, so the vote is
+    /// `no_verdict` whatever the text says.
+    CutOff(String),
 }
 
 /// Output of a completed review
@@ -264,15 +278,14 @@ impl RunReviewUseCase {
 
             let handle = join_set.spawn(async move {
                 let result = match vote_path {
-                    VotePath::TextOnly => {
-                        query_model_for_review(
-                            gateway.as_ref(),
-                            &task_model,
-                            system_prompt,
-                            &prompt,
-                        )
-                        .await
-                    }
+                    VotePath::TextOnly => query_model_for_review(
+                        gateway.as_ref(),
+                        &task_model,
+                        system_prompt,
+                        &prompt,
+                    )
+                    .await
+                    .map(VoteAnswer::Final),
                     VotePath::ReadTools(read) => {
                         query_model_for_review_with_read_tools(
                             gateway.as_ref(),
@@ -312,22 +325,38 @@ impl RunReviewUseCase {
             };
 
             match result {
-                Ok((model, Ok(response))) => {
+                Ok((model, Ok(answer))) => {
                     // A no-verdict response reports `approved = false` to the
                     // progress notifier, like a model error: the notifier
                     // only knows approved / not approved, and the final
                     // `on_quorum_complete_with_votes` carries the verdict.
-                    let (vote, approved) = match parse_review_verdict(&response) {
-                        ReviewVerdict::Approve => {
-                            (Vote::approve(model.to_string(), response), true)
-                        }
-                        ReviewVerdict::Reject => (Vote::reject(model.to_string(), response), false),
-                        ReviewVerdict::NoVerdict => {
+                    let (vote, approved) = match answer {
+                        VoteAnswer::Final(response) => match parse_review_verdict(&response) {
+                            ReviewVerdict::Approve => {
+                                (Vote::approve(model.to_string(), response), true)
+                            }
+                            ReviewVerdict::Reject => {
+                                (Vote::reject(model.to_string(), response), false)
+                            }
+                            ReviewVerdict::NoVerdict => {
+                                warn!(
+                                    "Model {} answered without a verdict line; its vote is not counted",
+                                    model
+                                );
+                                (Vote::no_verdict(model.to_string(), response), false)
+                            }
+                        },
+                        // Not read for a verdict line: the text was written
+                        // while the model was still calling tools (#388).
+                        VoteAnswer::CutOff(last_text) => {
                             warn!(
-                                "Model {} answered without a verdict line; its vote is not counted",
+                                "Model {} was cut off after the tool turn limit; its vote is not counted",
                                 model
                             );
-                            (Vote::no_verdict(model.to_string(), response), false)
+                            (
+                                Vote::no_verdict(model.to_string(), cut_off_reasoning(&last_text)),
+                                false,
+                            )
                         }
                     };
                     progress.on_quorum_model_complete(&model, approved);
@@ -1645,9 +1674,33 @@ mod tests {
         assert!(log.results[2][0].is_error);
     }
 
+    // After the limit, a call to a tool the model was not given gets the
+    // note too (not "not available"), without running: every answer after
+    // the limit asks for the verdict.
+    #[tokio::test]
+    async fn test_read_tools_vote_answers_a_tool_it_was_not_given_with_the_note_after_the_limit() {
+        let (output, _gateway, executor, log) = run_read_tools_review(
+            vec![
+                tool_use(None, &[("c1", "read_file")]),
+                tool_use(None, &[("c2", "run_command")]),
+                LlmResponse::from_text("Fine.\n\nVERDICT: APPROVE"),
+            ],
+            1,
+        )
+        .await;
+
+        assert!(output.approved);
+        assert_eq!(executor.executed(), vec!["read_file"]);
+        let log = log.lock().unwrap();
+        assert_eq!(log.results.len(), 2);
+        assert_eq!(log.results[1][0].tool_use_id, "c2");
+        assert_eq!(log.results[1][0].output, TOOL_LIMIT_NOTE);
+        assert!(log.results[1][0].is_error);
+    }
+
     // Past `MAX_CALLS_AFTER_LIMIT` calls after the limit, the vote stops
-    // waiting and the model's last text is the vote (here without a
-    // verdict line, so `no_verdict`).
+    // waiting and is cut off: a `no_verdict` vote whose reasoning is the
+    // model's last text and the cut-off note.
     #[tokio::test]
     async fn test_read_tools_vote_stops_after_max_calls_after_limit() {
         let mut responses = vec![tool_use(Some("Let me look."), &[("c0", "read_file")])];
@@ -1657,7 +1710,10 @@ mod tests {
         let (output, _gateway, executor, log) = run_read_tools_review(responses, 1).await;
 
         assert_eq!(output.votes[0].verdict, VoteVerdict::NoVerdict);
-        assert_eq!(output.votes[0].reasoning, "Let me look.");
+        assert_eq!(
+            output.votes[0].reasoning,
+            format!("Let me look.\n\n{}", CUT_OFF_NOTE)
+        );
         assert_eq!(executor.executed(), vec!["read_file"]);
         let log = log.lock().unwrap();
         // The turn at the limit, then MAX_CALLS_AFTER_LIMIT error results.
@@ -1667,6 +1723,54 @@ mod tests {
                 .iter()
                 .all(|batch| batch[0].is_error && batch[0].output == TOOL_LIMIT_NOTE)
         );
+    }
+
+    // A vote that is cut off is `no_verdict` even when the last text the
+    // model wrote ends with a verdict line: that text came with a tool call,
+    // so it is not the model's final answer. It is neither an approval nor
+    // a cast vote.
+    #[tokio::test]
+    async fn test_read_tools_vote_cut_off_after_a_verdict_line_is_not_an_approval() {
+        let mut responses = vec![tool_use(
+            Some("Looks fine so far.\n\nVERDICT: APPROVE"),
+            &[("c0", "read_file")],
+        )];
+        for i in 0..=MAX_CALLS_AFTER_LIMIT {
+            responses.push(tool_use(None, &[(&format!("c{}", i + 1), "grep_search")]));
+        }
+        let (output, _gateway, _executor, _log) = run_read_tools_review(responses, 1).await;
+
+        assert!(!output.approved);
+        assert!(!output.quorum_met);
+        assert_eq!(output.votes[0].verdict, VoteVerdict::NoVerdict);
+        assert!(!output.votes[0].is_cast());
+        assert_eq!(
+            output.votes[0].reasoning,
+            format!("Looks fine so far.\n\nVERDICT: APPROVE\n\n{}", CUT_OFF_NOTE)
+        );
+        // The recorded reasoning does not read as an approval either.
+        assert_eq!(
+            parse_review_verdict(&output.votes[0].reasoning),
+            ReviewVerdict::NoVerdict
+        );
+    }
+
+    // When the model stops calling tools by itself, its last text is read
+    // for the verdict as before: the same text as above is an approval.
+    #[tokio::test]
+    async fn test_read_tools_vote_that_ends_by_itself_is_read_for_its_verdict() {
+        let (output, _gateway, _executor, _log) = run_read_tools_review(
+            vec![
+                tool_use(None, &[("c0", "read_file")]),
+                LlmResponse::from_text("Looks fine.\n\nVERDICT: APPROVE"),
+            ],
+            1,
+        )
+        .await;
+
+        assert!(output.approved);
+        assert_eq!(output.votes[0].verdict, VoteVerdict::Approve);
+        assert_eq!(output.votes[0].reasoning, "Looks fine.\n\nVERDICT: APPROVE");
     }
 
     // `review.tools = read` without the tool ports, or with an executor that

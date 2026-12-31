@@ -185,11 +185,15 @@ quorum.config.set("review.tools", "read")
 置きます。`gh` は `-w` でなくプロセスのカレントディレクトリで走るので、`review --pr` はリポジトリの中で呼びます。
 
 ```bash
-# リポジトリの中で: PR #123 の先頭のコミットの木を一時のディレクトリに取り出し、道具に読ませる
+# リポジトリの中で: PR #123 の先頭のコミットの木を、空の一時のディレクトリに取り出し、道具に読ませる
 git fetch origin pull/123/head
-mkdir -p /tmp/pr-123 && git archive FETCH_HEAD | tar -x -C /tmp/pr-123
-copilot-quorum -w /tmp/pr-123 review --pr 123 --output json
+tree="$(mktemp -d)" && git archive FETCH_HEAD | tar -x -C "$tree"
+copilot-quorum -w "$tree" review --pr 123 --output json
+rm -rf "$tree"
 ```
+
+取り出す先は、審査のたびに `mktemp -d` で作った空のディレクトリにします。前に取り出したディレクトリを使い回すと、
+`tar` は新しいコミットで消えたファイルを取り除かないので、道具が PR の先頭に無いファイルも読みます。
 
 **時間と道具のターンの上限**: 道具ありの票は、道具なしの票より時間がかかります。Copilot CLI 1.0.122 で
 PR #384（差分 36KB）を審査させた確かめでは、1 人の票に、`claude-sonnet-5.5` で約 12 秒、`gpt-6.1-sol` で
