@@ -82,14 +82,19 @@ pub trait LlmGateway: Send + Sync {
         system_prompt: &str,
     ) -> Result<Box<dyn LlmSession>, GatewayError>;
 
-    /// Create a session whose only tools are the ones passed to each
-    /// `send_with_tools` call.
+    /// Create a session in which the provider's built-in tools cannot be
+    /// used, so the model can use only tools that the caller passes.
     ///
-    /// In this session, `send_with_tools` can use only the tools passed to
-    /// that call: the provider's built-in tools are not available. `send`
-    /// has no tools at all. For a review model that reads the repository
-    /// with quorum's own read-only tools, without the provider's built-in
-    /// tools that can write files or run commands (#388).
+    /// The contract every provider keeps is that the provider's built-in
+    /// tools cannot be used. That `send` has no tools, and that
+    /// `send_with_tools` can use only the tools passed to that very call, is
+    /// how the Copilot adapter behaves. A normal Bedrock session carries the
+    /// tool configuration of an earlier `send_with_tools` over to later
+    /// `send` calls and to `send_with_tools` calls with no tools
+    /// (`bedrock/session.rs`); Bedrock has no built-in tools. For a review
+    /// model that reads the repository with quorum's own read-only tools,
+    /// without the provider's built-in tools that can write files or run
+    /// commands (#388).
     ///
     /// There is no default implementation, like
     /// [`create_text_only_session`](Self::create_text_only_session), so a

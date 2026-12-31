@@ -226,7 +226,46 @@ fn check_set_required_outcome(
 /// [`SessionPermissions::PassedToolsOnly`], keyed by session id. The reader
 /// loop looks a session up here to pick the policy for its
 /// `permission.requested` events.
+///
+/// A row is never removed: when the session's channel is dropped (or its
+/// `setRequired` failed), [`clear_passed_tools`] empties the list instead.
+/// The adapter sends no RPC that ends the session on the CLI side, so the
+/// session lives on there with `required: true` and may still send
+/// permission requests; an empty list denies them all, whereas a missing
+/// row would fall back to the broad default policy. Rows stay, with empty
+/// lists, until the process ends.
 type PermissionPolicies = Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>;
+
+/// Register the tools a session may use ([`SessionPermissions::PassedToolsOnly`]).
+fn register_passed_tools(policies: &PermissionPolicies, session_id: &str, tools: Vec<String>) {
+    policies
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(session_id.to_string(), tools);
+}
+
+/// Empty the tool list of a registered session, keeping its row so that its
+/// later permission requests are all denied. A session that was never
+/// registered gets no row.
+fn clear_passed_tools(policies: &PermissionPolicies, session_id: &str) {
+    if let Some(tools) = policies
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(session_id)
+    {
+        tools.clear();
+    }
+}
+
+/// The tools a session may use, or `None` for a session that was never
+/// registered (it keeps the default policy).
+fn lookup_passed_tools(policies: &PermissionPolicies, session_id: &str) -> Option<Vec<String>> {
+    policies
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session_id)
+        .cloned()
+}
 
 /// A message routed to a specific session's channel.
 ///
@@ -1457,11 +1496,8 @@ impl MessageRouter {
                                 // mcp / url / custom-tool) don't block waiting
                                 // for a handler we never had wired up.
                                 if event_type == "permission.requested" {
-                                    let passed_tools = permission_policies
-                                        .read()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .get(&sid)
-                                        .cloned();
+                                    let passed_tools =
+                                        lookup_passed_tools(&permission_policies, &sid);
                                     Self::handle_permission_request(
                                         &sid,
                                         &ev,
@@ -1682,24 +1718,28 @@ impl MessageRouter {
         // reaches `decide_passed_tools_permission` as a
         // `permission.requested` event.
         let setup = permission_setup_request(&session_id, &permissions);
-        if let SessionPermissions::PassedToolsOnly { allowed_tools } = &permissions {
-            // Register the policy before `setRequired`, so no permission
-            // request of this session can arrive without it.
-            self.permission_policies
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(session_id.clone(), allowed_tools.clone());
-            let outcome = tokio::time::timeout(SESSION_CREATE_TIMEOUT, self.request(&setup))
-                .await
-                .ok();
-            if let Err(e) = check_set_required_outcome(&session_id, outcome) {
-                warn!("Router: {}", e);
-                self.deregister_session(&session_id);
-                return Err(e);
+        match &permissions {
+            SessionPermissions::PassedToolsOnly { allowed_tools } => {
+                // Register the policy before `setRequired`, so no permission
+                // request of this session can arrive without it.
+                register_passed_tools(
+                    &self.permission_policies,
+                    &session_id,
+                    allowed_tools.clone(),
+                );
+                let outcome = tokio::time::timeout(SESSION_CREATE_TIMEOUT, self.request(&setup))
+                    .await
+                    .ok();
+                if let Err(e) = check_set_required_outcome(&session_id, outcome) {
+                    warn!("Router: {}", e);
+                    self.deregister_session(&session_id);
+                    return Err(e);
+                }
+                debug!("Router: permissions.setRequired enabled ({})", session_id);
             }
-            debug!("Router: permissions.setRequired enabled ({})", session_id);
-        } else {
-            self.send_approve_all(&session_id, &setup).await;
+            SessionPermissions::ApproveAll => {
+                self.send_approve_all(&session_id, &setup).await;
+            }
         }
 
         // Route registration was already done by the reader loop when it
@@ -1953,10 +1993,7 @@ impl MessageRouter {
         if routes.remove(session_id).is_some() {
             debug!("Router: deregistered session {}", session_id);
         }
-        self.permission_policies
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(session_id);
+        clear_passed_tools(&self.permission_policies, session_id);
     }
 }
 
@@ -2061,6 +2098,50 @@ mod tests {
             })
             .collect();
         assert_eq!(approved, vec!["custom-tool"]);
+    }
+
+    #[test]
+    fn cleared_session_denies_every_permission_request() {
+        // A session's row stays after its channel is dropped, with an empty
+        // list, because the CLI-side session lives on with required: true.
+        let policies: PermissionPolicies = Arc::new(std::sync::RwLock::new(HashMap::new()));
+        let decide = |kind: &str, session_id: &str| {
+            decide_session_permission(
+                kind,
+                Some("read_file"),
+                lookup_passed_tools(&policies, session_id).as_deref(),
+            )
+        };
+
+        register_passed_tools(&policies, "s", vec!["read_file".to_string()]);
+        assert!(matches!(
+            decide("custom-tool", "s"),
+            PermissionResult::Approved
+        ));
+
+        clear_passed_tools(&policies, "s");
+        denied_feedback(decide("custom-tool", "s"));
+        denied_feedback(decide("shell", "s"));
+
+        // A session that was never registered keeps the default answers,
+        // and clearing it does not give it a row.
+        clear_passed_tools(&policies, "other");
+        assert!(lookup_passed_tools(&policies, "other").is_none());
+        for kind in [
+            "read",
+            "url",
+            "shell",
+            "custom-tool",
+            "write",
+            "mcp",
+            "zz-yy-xx",
+        ] {
+            assert_eq!(
+                format!("{:?}", decide(kind, "other")),
+                format!("{:?}", decide_permission_result(kind)),
+                "{kind}"
+            );
+        }
     }
 
     #[test]
