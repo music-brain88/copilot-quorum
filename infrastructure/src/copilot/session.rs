@@ -154,10 +154,11 @@ enum ToolSessionKind {
     /// `availableTools`), the system prompt is appended to the default one,
     /// and permissions are auto-approved (`setApproveAll`).
     WithBuiltInTools,
-    /// Only the passed tools are available (`availableTools` lists their
-    /// names; Copilot CLI 1.0.122 matches a bare name against built-in, MCP
-    /// and passed tools alike), the system prompt replaces the default one,
-    /// and only the passed tools' permission requests are approved (#388).
+    /// Only the passed tools are available (`availableTools` lists them as
+    /// `custom:<name>`, which selects only a passed tool, while a bare name
+    /// matches built-in, MCP and passed tools alike — #395), the system
+    /// prompt replaces the default one, and only the passed tools' permission
+    /// requests are approved (#388).
     PassedToolsOnly,
 }
 
@@ -186,8 +187,25 @@ fn session_permissions(kind: SessionKind<'_>) -> SessionPermissions {
     }
 }
 
+/// The `availableTools` entry that selects the passed tool `name`.
+///
+/// The `custom:` prefix limits the entry to a tool passed in `tools`; a bare
+/// name would also select a built-in or MCP tool of the same name (the SDK
+/// bundled with Copilot CLI 1.0.122, `types.d.ts` and `toolSet.d.ts`).
+/// Copilot CLI 1.0.122 accepted it with gpt-6.2-sol, grok-4.7 and
+/// gemini-4-carbon: the passed tool stayed callable, its permission request
+/// still named it without the prefix, and `session.tools.getCurrentMetadata`
+/// listed only it (#395). A same-named built-in or MCP tool was not tried.
+fn passed_tool_selector(name: &str) -> String {
+    format!("custom:{name}")
+}
+
 /// The permission handling of a tool session of `kind` that was passed
 /// `tools`.
+///
+/// The allowed names stay bare (not [`passed_tool_selector`]): the CLI's
+/// `permission.requested` events name a passed tool without the `custom:`
+/// prefix (#395).
 fn tool_session_permissions(
     kind: ToolSessionKind,
     tools: &[CopilotToolDefinition],
@@ -243,9 +261,9 @@ fn session_params(model: &Model, kind: SessionKind<'_>) -> CreateSessionParams {
 /// A [`ToolSessionKind::WithBuiltInTools`] tool session keeps the CLI's
 /// built-in tools next to the passed ones (no `availableTools`) and appends
 /// the system prompt to the default one. A [`ToolSessionKind::PassedToolsOnly`]
-/// tool session sends `availableTools` with the names of the passed tools,
-/// so the built-in and MCP tools are not available, and replaces the default
-/// system prompt (#388).
+/// tool session sends `availableTools` with the passed tools as
+/// `custom:<name>` ([`passed_tool_selector`], #395), so the built-in and MCP
+/// tools are not available, and replaces the default system prompt (#388).
 /// It asks for streamed deltas when the session that creates it has an
 /// observer, which receives the tool session's chunks too.
 fn tool_session_params(
@@ -259,7 +277,12 @@ fn tool_session_params(
         ToolSessionKind::WithBuiltInTools => (SystemMessageMode::Append, None),
         ToolSessionKind::PassedToolsOnly => (
             SystemMessageMode::Replace,
-            Some(tools.iter().map(|t| t.name.clone()).collect()),
+            Some(
+                tools
+                    .iter()
+                    .map(|t| passed_tool_selector(&t.name))
+                    .collect(),
+            ),
         ),
     };
     CreateSessionParams {
@@ -400,9 +423,10 @@ impl CopilotSession {
     /// The session itself is like [`new_text_only`](Self::new_text_only):
     /// `availableTools: []` and the system prompt with `mode: "replace"`, so
     /// `send()` has no tools. The tool session that `send_with_tools()`
-    /// creates sends `availableTools` with the names of the passed tools,
-    /// which leaves out the CLI's built-in and MCP tools, and replaces the
-    /// default system prompt too.
+    /// creates sends `availableTools` with the passed tools as
+    /// `custom:<name>` (#395), which leaves out the CLI's built-in and MCP
+    /// tools (by the bundled SDK's types, even one with the name of a passed
+    /// tool), and replaces the default system prompt too.
     ///
     /// Both sessions send `session.permissions.setRequired` instead of
     /// `setApproveAll`, and approve only `custom-tool` permission requests for
@@ -1224,8 +1248,10 @@ mod tests {
     #[test]
     fn passed_tools_only_tool_session_keeps_its_session_create_json() {
         // #388: the tool session lists the passed tools in availableTools,
-        // which leaves out the CLI's built-in and MCP tools (checked with
-        // Copilot CLI 1.0.122), and replaces the default system prompt.
+        // which leaves out the CLI's built-in and MCP tools, and replaces the
+        // default system prompt. #395: each entry is `custom:<name>`, which
+        // the SDK bundled with Copilot CLI 1.0.122 documents as matching only
+        // a passed tool, not a built-in or MCP tool of the same name.
         let kind = tool_session_kind(SessionKind::PassedToolsOnly("review prompt"));
         let params = tool_session_params(
             &Model::ClaudeSonnet55,
@@ -1255,7 +1281,7 @@ mod tests {
                         "overridesBuiltInTool": true,
                     },
                 ],
-                "availableTools": ["read_file", "grep_search"],
+                "availableTools": ["custom:read_file", "custom:grep_search"],
             })
         );
     }
@@ -1291,6 +1317,9 @@ mod tests {
                 allowed_tools: vec![]
             }
         );
+        // #395: the allowed names stay bare while availableTools uses
+        // `custom:<name>`: a permission request names the passed tool
+        // without the prefix.
         assert_eq!(
             tool_session,
             SessionPermissions::PassedToolsOnly {
