@@ -414,7 +414,12 @@ impl ReviewSources for GhGitSources {
                     one_line(&output.stderr)
                 ));
             }
-            Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            // git ends the path with one newline: only that newline is removed,
+            // so a root whose name starts or ends with whitespace is kept as is.
+            Ok(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                stdout.strip_suffix('\n').unwrap_or(&stdout).to_string()
+            }
         };
         match (std::fs::canonicalize(dir), std::fs::canonicalize(&toplevel)) {
             (Ok(dir_path), Ok(top_path)) if dir_path == top_path => {}
@@ -1820,11 +1825,14 @@ mod tests {
             std::env::temp_dir().join(format!("copilot-quorum-wt-root-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let repo = base.join("repo");
+        // A work tree root whose name ends with whitespace (#399 review).
+        let spaced = base.join("spaced root ");
         std::fs::create_dir_all(repo.join("sub")).unwrap();
-        let git = |args: &[&str]| {
+        std::fs::create_dir_all(&spaced).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
             let status = std::process::Command::new("git")
                 .arg("-C")
-                .arg(&repo)
+                .arg(dir)
                 .args(args)
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_WORK_TREE")
@@ -1832,20 +1840,25 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "git {:?} failed", args);
         };
-        git(&["init", "-q"]);
-        git(&[
-            "-c",
-            "user.name=quorum-test",
-            "-c",
-            "user.email=quorum-test@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "init",
-        ]);
+        for dir in [&repo, &spaced] {
+            git(dir, &["init", "-q"]);
+            git(
+                dir,
+                &[
+                    "-c",
+                    "user.name=quorum-test",
+                    "-c",
+                    "user.email=quorum-test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    "init",
+                ],
+            );
+        }
         let link = base.join("link");
         std::os::unix::fs::symlink(&repo, &link).unwrap();
 
@@ -1864,6 +1877,12 @@ mod tests {
             matches!(sub, WorktreeHead::NotWorkTreeRoot { .. }),
             "{:?}",
             sub
+        );
+        let spaced_root = GhGitSources.worktree_head(spaced.to_str().unwrap()).await;
+        assert!(
+            matches!(spaced_root, WorktreeHead::Commit(ref c) if c.len() >= 40),
+            "{:?}",
+            spaced_root
         );
 
         let _ = std::fs::remove_dir_all(&base);
