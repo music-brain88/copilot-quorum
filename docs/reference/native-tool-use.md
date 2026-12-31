@@ -237,7 +237,7 @@ Turn 1 の LLM レスポンス:
 - 道具のターンの上限は `RunReviewInput::max_tool_turns` で、既定は定数の `DEFAULT_REVIEW_MAX_TOOL_TURNS`(10)である。`execute_review` が設定キー `review.max_tool_turns`(1 以上の整数)の値を渡し、`review` の引数 `--max-tool-turns` はその値を実行ごとに上書きする。`ExecutionParams`(`execution.max_tool_turns`)は使わない。
 - 上限の数え方は、提供元で違う。Copilot のアダプタは、1 回の応答につき道具の呼び出しを 1 件だけ返す(`infrastructure/src/copilot/session.rs` の `build_tool_use_response`)。モデルが 1 回の発話で並列に出した呼び出しは、次の `send_tool_results()` から 1 件ずつ届く。だから Copilot では、呼び出し 1 件が 1 ターンになる。Bedrock のように 1 回の応答に複数の呼び出しを含む提供元では、応答 1 回が 1 ターンになる。Ask のループも同じ数え方である。
 - 取り消しの扱いは道具なしの票と同じである。取り消しのトークンが立つと、`RunReviewUseCase::execute` が票のタスクを止め、タスクの中で動くループも止まる。
-- 道具は `-w`(作業ディレクトリ)の木を読む。`--pr` の審査では、`cli/src/review.rs` がモデルを呼ぶ前に、作業ディレクトリの HEAD(`git -C <-w> rev-parse HEAD`)が PR の先頭のコミット(`gh pr view <N> --json headRefOid`)と同じことを確かめる。違うとき、作業ディレクトリが git の作業ツリーでないとき、どちらかを取れないときは、終了コード 2 で終わり、道具なしの審査に切り替えない。追跡しているファイルの未コミットの変更は確かめない。手順は [How to: PR をレビューする](../how-to/review-a-pr.md) を参照。
+- 道具は `-w`(作業ディレクトリ)の木を読む。`--pr` の審査では、`cli/src/review.rs` がモデルを呼ぶ前に、作業ディレクトリの HEAD(`git -C <-w> rev-parse HEAD`)が PR の先頭のコミット(`gh pr view <N> --json headRefOid`)と同じことを確かめる。作業ディレクトリは git の作業ツリーのルートでなければならず、checkout のサブディレクトリ(`-w` を省いてサブディレクトリで呼んだ場合を含む)はエラーになる。違うとき、作業ディレクトリが git の作業ツリーでないとき、作業ツリーのルートでないとき、どちらかを取れないときは、終了コード 2 で終わり、道具なしの審査に切り替えない。差分を取った後には PR の先頭のコミットをもう 1 回読み、動いていたとき(読めなかったときを含む)も、モデルを呼ばずに終了コード 2 で終わる。追跡しているファイルの未コミットの変更は確かめない。手順は [How to: PR をレビューする](../how-to/review-a-pr.md) を参照。
 
 #### 確かめた結果(Copilot CLI 1.0.122)
 
