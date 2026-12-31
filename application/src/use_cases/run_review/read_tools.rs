@@ -22,9 +22,14 @@
 //!    not its final answer, so a verdict line in it is not counted.
 //! 3. There is no progress notification and no HiL: every tool is read-only.
 //!
-//! When the model stops calling tools by itself, the vote is the last text it
-//! wrote ([`VoteAnswer::Final`]). That is the text of its last response, or,
-//! when that response has no text, of an earlier one.
+//! When the model stops calling tools by itself, the vote is the text of the
+//! response that has no tool call ([`VoteAnswer::Final`]). When that response
+//! has no text after the model called tools, the vote has no final answer
+//! ([`VoteAnswer::NoFinalAnswer`]) and is a `no_verdict` vote too: a text the
+//! model wrote earlier came with a tool call, before it saw that call's
+//! result, so a verdict line in it is not counted either. (The system prompt
+//! asks for a verdict line at the end of every response, so a model may well
+//! write one in a response that also calls a tool.)
 //!
 //! How a turn is counted depends on the provider: the Copilot adapter returns
 //! one tool call per response (calls the model makes at once arrive one by
@@ -68,13 +73,19 @@ pub const TOOL_LIMIT_NOTE: &str = "Tool turn limit reached. Do not call any more
 /// `no_verdict` vote even when the text before the note has a verdict line.
 pub const CUT_OFF_NOTE: &str = "[copilot-quorum] This vote was cut off: the model kept calling tools after the tool turn limit and wrote no final answer. Any text before this note was written while it was still calling tools, and is not counted as a vote.";
 
-/// The reasoning recorded for a vote that was cut off: the last text the
-/// model wrote (if any), then [`CUT_OFF_NOTE`].
-pub(crate) fn cut_off_reasoning(last_text: &str) -> String {
+/// The note that ends the reasoning of a vote without a final answer
+/// ([`VoteAnswer::NoFinalAnswer`]), for the same reason as [`CUT_OFF_NOTE`].
+pub const NO_FINAL_ANSWER_NOTE: &str = "[copilot-quorum] This vote has no final answer: after calling tools, the model ended its turn without writing any text. Any text before this note was written while it was still calling tools, and is not counted as a vote.";
+
+/// The reasoning recorded for a vote that is not read for a verdict line
+/// ([`VoteAnswer::CutOff`] with [`CUT_OFF_NOTE`], [`VoteAnswer::NoFinalAnswer`]
+/// with [`NO_FINAL_ANSWER_NOTE`]): the last text the model wrote (if any),
+/// then `note`.
+pub(crate) fn not_final_reasoning(last_text: &str, note: &str) -> String {
     if last_text.is_empty() {
-        CUT_OFF_NOTE.to_string()
+        note.to_string()
     } else {
-        format!("{}\n\n{}", last_text, CUT_OFF_NOTE)
+        format!("{}\n\n{}", last_text, note)
     }
 }
 
@@ -106,9 +117,11 @@ pub(crate) fn read_tools_schema(
 
 /// Query a single model for a review vote in a session that may use only
 /// `tools` (the schemas of [`REVIEW_READ_TOOLS`]), running the tool loop
-/// described in the module docs. Returns the last text the model wrote, as
-/// [`VoteAnswer::Final`] when the model stopped calling tools by itself and
-/// as [`VoteAnswer::CutOff`] when the loop stopped waiting for it.
+/// described in the module docs. Returns the text of the response without a
+/// tool call as [`VoteAnswer::Final`]; when the model called tools and that
+/// response has no text, or when the loop stopped waiting for the model, it
+/// returns the last text the model wrote as [`VoteAnswer::NoFinalAnswer`] or
+/// [`VoteAnswer::CutOff`].
 pub(crate) async fn query_model_for_review_with_read_tools(
     gateway: &dyn LlmGateway,
     tool_executor: &dyn ToolExecutorPort,
@@ -123,6 +136,9 @@ pub(crate) async fn query_model_for_review_with_read_tools(
         .await?;
 
     let mut response = session.send_with_tools(prompt, tools).await?;
+    // The last non-empty text of any response: what a vote that is not read
+    // for a verdict keeps as its reasoning. The vote itself is the text of
+    // the response without a tool call (see the end of this function).
     let mut last_text = response.text_content();
 
     let mut turn_count = 0usize;
@@ -216,9 +232,19 @@ pub(crate) async fn query_model_for_review_with_read_tools(
         "Review vote by {} finished after {} tool turns ({} calls answered after the limit)",
         model, turn_count, calls_after_limit
     );
-    Ok(if cut_off {
-        VoteAnswer::CutOff(last_text)
+    if cut_off {
+        return Ok(VoteAnswer::CutOff(last_text));
+    }
+    // `response` is the response without a tool call that ended the loop.
+    let final_text = response.text_content();
+    Ok(if turn_count > 0 && final_text.is_empty() {
+        warn!(
+            "Review vote by {} ended without any text after calling tools; \
+             the vote has no final answer and is not counted",
+            model
+        );
+        VoteAnswer::NoFinalAnswer(last_text)
     } else {
-        VoteAnswer::Final(last_text)
+        VoteAnswer::Final(final_text)
     })
 }

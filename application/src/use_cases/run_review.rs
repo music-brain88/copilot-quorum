@@ -33,8 +33,8 @@
 mod read_tools;
 
 pub use read_tools::{
-    CUT_OFF_NOTE, DEFAULT_REVIEW_MAX_TOOL_TURNS, MAX_CALLS_AFTER_LIMIT, REVIEW_READ_TOOLS,
-    TOOL_LIMIT_NOTE,
+    CUT_OFF_NOTE, DEFAULT_REVIEW_MAX_TOOL_TURNS, MAX_CALLS_AFTER_LIMIT, NO_FINAL_ANSWER_NOTE,
+    REVIEW_READ_TOOLS, TOOL_LIMIT_NOTE,
 };
 
 use super::run_agent::review::query_model_for_review;
@@ -48,7 +48,7 @@ use quorum_domain::quorum::{
     parse_review_verdict,
 };
 use quorum_domain::{Model, ModelConfig, ReviewPromptTemplate, SynthesisResult};
-use read_tools::{cut_off_reasoning, query_model_for_review_with_read_tools, read_tools_schema};
+use read_tools::{not_final_reasoning, query_model_for_review_with_read_tools, read_tools_schema};
 use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
@@ -148,6 +148,12 @@ pub(crate) enum VoteAnswer {
     /// calling tools: it is not the model's final answer, so the vote is
     /// `no_verdict` whatever the text says.
     CutOff(String),
+    /// A vote with read tools whose model, after calling tools, ended its
+    /// turn with a response that has no text. The text is the last one the
+    /// model wrote before that (empty if it wrote none); like the text of
+    /// [`Self::CutOff`] it came with a tool call, so the vote is `no_verdict`
+    /// whatever the text says.
+    NoFinalAnswer(String),
 }
 
 /// Output of a completed review
@@ -354,7 +360,23 @@ impl RunReviewUseCase {
                                 model
                             );
                             (
-                                Vote::no_verdict(model.to_string(), cut_off_reasoning(&last_text)),
+                                Vote::no_verdict(
+                                    model.to_string(),
+                                    not_final_reasoning(&last_text, CUT_OFF_NOTE),
+                                ),
+                                false,
+                            )
+                        }
+                        VoteAnswer::NoFinalAnswer(last_text) => {
+                            warn!(
+                                "Model {} wrote no final answer after calling tools; its vote is not counted",
+                                model
+                            );
+                            (
+                                Vote::no_verdict(
+                                    model.to_string(),
+                                    not_final_reasoning(&last_text, NO_FINAL_ANSWER_NOTE),
+                                ),
                                 false,
                             )
                         }
@@ -1755,8 +1777,85 @@ mod tests {
         );
     }
 
-    // When the model stops calling tools by itself, its last text is read
-    // for the verdict as before: the same text as above is an approval.
+    // A vote whose model writes a verdict line in a response that also calls
+    // a tool, then ends its turn with an empty response, has no final
+    // answer: the verdict line was written before the model saw the tool's
+    // result, so the vote is `no_verdict`, neither an approval nor a cast
+    // vote.
+    #[tokio::test]
+    async fn test_read_tools_vote_with_an_empty_last_response_is_not_an_approval() {
+        let (output, _gateway, executor, _log) = run_read_tools_review(
+            vec![
+                tool_use(
+                    Some("Looks fine so far.\n\nVERDICT: APPROVE"),
+                    &[("c0", "read_file")],
+                ),
+                LlmResponse::from_text(""),
+            ],
+            DEFAULT_REVIEW_MAX_TOOL_TURNS,
+        )
+        .await;
+
+        assert_eq!(executor.executed(), vec!["read_file"]);
+        assert!(!output.approved);
+        assert!(!output.quorum_met);
+        assert_eq!(output.votes[0].verdict, VoteVerdict::NoVerdict);
+        assert!(!output.votes[0].is_cast());
+        assert_eq!(
+            output.votes[0].reasoning,
+            format!(
+                "Looks fine so far.\n\nVERDICT: APPROVE\n\n{}",
+                NO_FINAL_ANSWER_NOTE
+            )
+        );
+        assert_eq!(
+            parse_review_verdict(&output.votes[0].reasoning),
+            ReviewVerdict::NoVerdict
+        );
+    }
+
+    // The vote is the text of the response without a tool call, not a text
+    // the model wrote earlier with a tool call: here the earlier text
+    // approves and the last response rejects, so the vote is a rejection.
+    #[tokio::test]
+    async fn test_read_tools_vote_is_the_text_of_the_response_without_a_tool_call() {
+        let (output, _gateway, _executor, _log) = run_read_tools_review(
+            vec![
+                tool_use(
+                    Some("Looks fine so far.\n\nVERDICT: APPROVE"),
+                    &[("c0", "read_file")],
+                ),
+                LlmResponse::from_text("The caller breaks.\n\nVERDICT: REJECT"),
+            ],
+            DEFAULT_REVIEW_MAX_TOOL_TURNS,
+        )
+        .await;
+
+        assert!(!output.approved);
+        assert_eq!(output.votes[0].verdict, VoteVerdict::Reject);
+        assert_eq!(
+            output.votes[0].reasoning,
+            "The caller breaks.\n\nVERDICT: REJECT"
+        );
+    }
+
+    // A model that calls no tool and answers with an empty text is read as
+    // before (an empty response, `no_verdict`), without the note.
+    #[tokio::test]
+    async fn test_read_tools_vote_without_any_tool_call_keeps_its_text() {
+        let (output, _gateway, executor, _log) = run_read_tools_review(
+            vec![LlmResponse::from_text("")],
+            DEFAULT_REVIEW_MAX_TOOL_TURNS,
+        )
+        .await;
+
+        assert!(executor.executed().is_empty());
+        assert_eq!(output.votes[0].verdict, VoteVerdict::NoVerdict);
+        assert_eq!(output.votes[0].reasoning, "");
+    }
+
+    // When the model stops calling tools by itself and writes its answer in
+    // the response without a tool call, that text is read for the verdict.
     #[tokio::test]
     async fn test_read_tools_vote_that_ends_by_itself_is_read_for_its_verdict() {
         let (output, _gateway, _executor, _log) = run_read_tools_review(
