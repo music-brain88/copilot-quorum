@@ -169,7 +169,7 @@ working/blocked/idle を上位コックピット（herdr 等）へ自己申告�
 |------|-----|------|-----------|
 | `review.quorum` | String | `"majority"`（`models.review` の過半数が票を投じる）, `"all"`（`models.review` の全モデルが票を投じる） | `"majority"` |
 | `review.tools` | String | `"none"`（投票するモデルは道具を持たない）, `"read"`（投票するモデルは `read_file`・`glob_search`・`grep_search` で作業ディレクトリを読んでから票を投じる） | `"none"` |
-| `review.max_tool_turns` | Integer | `review.tools` が `"read"` のときの、票ごとの道具のターンの上限。1 以上の整数で、0・負の数・整数でない値は拒否する | `10` |
+| `review.max_tool_turns` | Integer | `review.tools` が `"read"` のときの、票ごとの道具のターンの上限。1 以上の整数で、0・負の数・数でない値（文字列など）は拒否する。Lua の小数は、ほかの整数のキーと同じく切り捨てられてから検査される（`2.5` は `2` として通り、`0.5` は `0` として拒否される） | `10` |
 
 定足数は、`copilot-quorum review` の合議が成立するのに要る、投じられた票（`approve` か
 `reject`）の数である。分母は設定した `models.review` のモデル数（同じモデルを重複して書いた場合は
