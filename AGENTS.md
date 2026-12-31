@@ -107,7 +107,7 @@ User config via `~/.config/copilot-quorum/init.lua`, loaded at startup. Feature-
 
 **Lua APIs**:
 - `quorum.on(event, callback)` — Event subscription (ScriptLoading, ScriptLoaded, ConfigChanged, ModeChanged, SessionStarted, ToolCallBefore, ToolCallAfter, PhaseChanged, PlanCreated, QuorumResult)
-- `quorum.config.get(key)` / `quorum.config.set(key, value)` / `quorum.config.keys()` — Runtime config access via `ConfigAccessorPort` (38 keys, all read-write)
+- `quorum.config.get(key)` / `quorum.config.set(key, value)` / `quorum.config.keys()` — Runtime config access via `ConfigAccessorPort` (39 keys, all read-write)
 - `quorum.config["key"]` — Metatable proxy (`__index`/`__newindex`)
 - `quorum.keymap.set(mode, key, action)` — Custom keybindings (mode: normal/insert/command, action: string or Lua callback)
 - `quorum.command.register(name, opts)` — User-defined slash commands (opts: fn, description, usage)
@@ -122,7 +122,7 @@ User config via `~/.config/copilot-quorum/init.lua`, loaded at startup. Feature-
 - `ToolCallAfter` — tool_name, success, duration_ms, output_preview/error
 - `PhaseChanged` — phase name as string
 - `PlanCreated` — objective, task_count
-- `QuorumResult` — topic, approved, approve_count, reject_count, api_version, rule, task_id?, tool?, feedback?, quorum_met?, votes_json（`EventPublisher` 継ぎ目経由。progress bridge ではない）
+- `QuorumResult` — topic, approved, approve_count, reject_count, api_version, rule, task_id?, tool?, feedback?, quorum_met?, review_tools?, votes_json（`EventPublisher` 継ぎ目経由。progress bridge ではない）
 - `CompositeProgressNotifier<'a>` — borrowed refs, delegates to TUI + ScriptProgressBridge
 - `ScriptProgressBridge` — maps AgentProgressNotifier → ScriptingEnginePort::emit_event()
 - ToolCallBefore: Vim BufWritePre timing + BufWriteCmd cancel = hybrid design
@@ -136,7 +136,7 @@ User config via `~/.config/copilot-quorum/init.lua`, loaded at startup. Feature-
 - `repl.*` — show_progress, history_file
 - `context_budget.*` — max_entry_bytes, max_total_bytes, recent_full_count
 - `supervisor.*` — reporter (`auto`/`none` — #309)
-- `review.*` — quorum (`majority`/`all` — headless `review` の定足数。`models.review` のうち票を投じる必要があるモデルの数で、満たさなければ終了コード 2 と `quorum_met: false` — #339)、tools (`none`/`read` — headless `review` の投票するモデルに渡す道具。`read` で `read_file`・`glob_search`・`grep_search` の 3 つだけを渡し、作業ディレクトリ(`-w`)を読んでから票を投じさせる。統合役は道具を持たない。道具のターンの上限は `RunReviewInput::max_tool_turns`(既定 10、設定キーなし)で、`ExecutionParams` は使わない — #388)
+- `review.*` — quorum (`majority`/`all` — headless `review` の定足数。`models.review` のうち票を投じる必要があるモデルの数で、満たさなければ終了コード 2 と `quorum_met: false` — #339)、tools (`none`/`read` — headless `review` の投票するモデルに渡す道具。`read` で `read_file`・`glob_search`・`grep_search` の 3 つだけを渡し、作業ディレクトリ(`-w`)を読んでから票を投じさせる。統合役は道具を持たない。`--pr` の審査では、モデルを呼ぶ前に `-w` の HEAD が PR の先頭のコミットと同じことを確かめ、違えば終了コード 2。結果の JSON と JSONL と Lua に `review_tools` を出す — #388)、max_tool_turns (道具ありの票ごとの道具のターンの上限。1 以上の整数で既定 10。`execute_review` が `RunReviewInput::max_tool_turns` に渡し、`ExecutionParams` は使わない — #388)。`review` の引数 `--tools` と `--max-tool-turns` は、渡したときだけこの 2 つを上書きする
 - `response.*` — style（モデルの応答の書き方(言語と口調)の自由な文字列。空でなければ `ResponseStyleGateway`(`application/src/response_style.rs`)が全セッションの system prompt の末尾に、指示と「判定行などの機械的に読む語を指定の形のまま書く」決まった文を足す。空なら何も足さない — #353）
 - `context.*` — home_claude_md（ホームの `~/.claude/CLAUDE.md` を Agent の Context Gathering で読むか。既定は `false` で読まない。`true` でも Primary Context にせず、`ProjectContext::user_global_instructions` として独立の見出しの下でプロンプトに入れ、探索を省かない。`/init` は値に関係なく読まない。値は `ExecutionParams::include_home_claude_md` を通り、読むのは `ContextLoaderPort::load_home_claude_md` だけ — #367）
 

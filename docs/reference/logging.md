@@ -183,7 +183,8 @@ JSONL・headless `review` サブコマンド stdout（#300）・Remote Control A
 ```
 
 `pr_review`（`copilot-quorum review`、#300）は `target` に `pr` / `title` を持ち、
-moderator が投票を統合した `synthesis` と、定足数を満たしたかを表す `quorum_met`（#339）を
+moderator が投票を統合した `synthesis` と、定足数を満たしたかを表す `quorum_met`（#339）と、
+投票するモデルに道具を渡したかを表す `review_tools`（`"none"` か `"read"`、#388）を
 追加で含む（いずれも additive — 既存の plan/action/final review と debate では省略される）:
 
 ```json
@@ -194,7 +195,7 @@ moderator が投票を統合した `synthesis` と、定足数を満たしたか
  "votes":[{"model":"claude-opus-4.5","verdict":"approve","reasoning":"...","confidence":null}],
  "synthesis":{"moderator":"claude-opus-4.5","conclusion":"...",
    "key_points":[],"consensus":[],"disagreements":[]},
- "quorum_met":true}
+ "quorum_met":true,"review_tools":"none"}
 ```
 
 定足数（`review.quorum`、既定は `models.review` の過半数）に満たない `pr_review` は、
@@ -212,7 +213,7 @@ moderator が投票を統合した `synthesis` と、定足数を満たしたか
    {"model":"unavailable-model","verdict":"model_error","reasoning":"...","confidence":null},
    {"model":"claude-sonnet-5.5","verdict":"no_verdict","reasoning":"Let me quickly check ...","confidence":null}
  ],
- "quorum_met":false}
+ "quorum_met":false,"review_tools":"none"}
 ```
 
 `debate`（`agent.strategy = "debate"`、敵対的パネル v2 #316）は `target` を
@@ -244,6 +245,7 @@ moderator が投票を統合した `synthesis` と、定足数を満たしたか
 | `feedback` | string? | 否決時の rejection feedback 集約。承認時は省略 |
 | `synthesis` | object? | moderator による統合レビュー（pr_review / debate のみ。`moderator`, `conclusion`, `key_points`, `consensus`, `disagreements`）。`quorum_met` が `false` の pr_review では省略 |
 | `quorum_met` | bool? | 設定した `models.review` から定足数（`review.quorum`）以上の cast 票が投じられたか（pr_review のみ、#339）。他の topic では省略 |
+| `review_tools` | string? | 投票するモデルに渡した道具。`"none"`（道具なし）か `"read"`（`read_file`・`glob_search`・`grep_search`）で、審査に使った `review.tools` の値（pr_review のみ、#388。headless `review` は道具なしでも `"none"` を出す）。他の topic と、#388 より前の記録では省略 |
 
 **注**: `pr_review` を JSONL に発行する `RunReviewUseCase` は `target` を持たずに publish する
 （review 対象の PR 番号/タイトルは呼び出し元の CLI 層のみが知っている一時情報のため）。

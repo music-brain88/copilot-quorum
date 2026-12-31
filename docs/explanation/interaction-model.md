@@ -56,7 +56,7 @@ enum InteractionForm {
 | **ツール** | 全て（risk-based review） | read-only | なし | 既定はなし（`review.tools = read` で投票するモデルだけが `read_file`・`glob_search`・`grep_search`、#388） |
 | **SessionMode** | ✓ | ✓（モデル選択のみ） | ✓ | ✓（未使用、将来拡張用） |
 | **AgentPolicy** | ✓ | — | — | — |
-| **ExecutionParams** | ✓ | ✓（`max_tool_turns`） | — | —（道具のターンの上限は `RunReviewInput::max_tool_turns`） |
+| **ExecutionParams** | ✓ | ✓（`max_tool_turns`） | — | —（道具のターンの上限は `RunReviewInput::max_tool_turns` で、値は設定キー `review.max_tool_turns` から） |
 | **デフォルト ContextMode** | `Full` | `Projected` | `Full` | `Fresh` |
 
 ### Config 必要性の判定メソッド

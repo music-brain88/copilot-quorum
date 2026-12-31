@@ -25,6 +25,7 @@ use crate::ports::config_accessor::{ConfigAccessError, ConfigAccessorPort, Confi
 use crate::use_cases::run_agent::RunAgentInput;
 use crate::use_cases::run_ask::RunAskInput;
 use crate::use_cases::run_quorum::RunQuorumInput;
+use crate::use_cases::run_review::DEFAULT_REVIEW_MAX_TOOL_TURNS;
 use quorum_domain::agent::validation::{ConfigIssue, Severity};
 use quorum_domain::config::config_key::lookup_key;
 use quorum_domain::prompt::{RESPONSE_STYLE_MAX_CHARS, normalize_response_style};
@@ -72,6 +73,8 @@ pub struct QuorumConfig {
     review_quorum: ReviewQuorum,
     // Tools the headless `review`'s voting models may use (Issue #388)
     review_tools: ReviewTools,
+    // Tool turn limit of a headless `review` vote with read tools (Issue #388)
+    review_max_tool_turns: usize,
     // How models write their responses, appended to every session's system
     // prompt (Issue #353). Stored trimmed; empty means "no style".
     response_style: String,
@@ -102,6 +105,7 @@ impl Default for QuorumConfig {
             supervisor_reporter: SupervisorReporterMode::default(),
             review_quorum: ReviewQuorum::default(),
             review_tools: ReviewTools::default(),
+            review_max_tool_turns: DEFAULT_REVIEW_MAX_TOOL_TURNS,
             response_style: String::new(),
         }
     }
@@ -138,6 +142,7 @@ impl QuorumConfig {
             supervisor_reporter: SupervisorReporterMode::default(),
             review_quorum: ReviewQuorum::default(),
             review_tools: ReviewTools::default(),
+            review_max_tool_turns: DEFAULT_REVIEW_MAX_TOOL_TURNS,
             response_style: String::new(),
         }
     }
@@ -260,6 +265,13 @@ impl QuorumConfig {
     /// agent plan/action reviews do not use it.
     pub fn review_tools(&self) -> ReviewTools {
         self.review_tools
+    }
+
+    /// Tool turn limit of each headless `review` vote with
+    /// `review.tools = read` (at least 1; see Issue #388). Unused when
+    /// `review.tools` is `none`.
+    pub fn review_max_tool_turns(&self) -> usize {
+        self.review_max_tool_turns
     }
 
     /// How models should write their responses (language and tone), or
@@ -504,6 +516,7 @@ impl ConfigAccessorPort for QuorumConfig {
             // ---- review.* ----
             "review.quorum" => Ok(ConfigValue::String(self.review_quorum.to_string())),
             "review.tools" => Ok(ConfigValue::String(self.review_tools.to_string())),
+            "review.max_tool_turns" => Ok(ConfigValue::Integer(self.review_max_tool_turns as i64)),
             // ---- response.* ----
             "response.style" => Ok(ConfigValue::String(self.response_style.clone())),
             // ---- context.* ----
@@ -835,6 +848,19 @@ impl ConfigAccessorPort for QuorumConfig {
                             message: e,
                         })?;
                 self.review_tools = tools;
+                Ok(vec![])
+            }
+            "review.max_tool_turns" => {
+                // 0 would stop every vote before its first tool call runs
+                // (#388), so unlike `execution.max_tool_turns` the floor is 1.
+                let n = extract_positive_int(key, value)?;
+                if n == 0 {
+                    return Err(ConfigAccessError::InvalidValue {
+                        key: key.to_string(),
+                        message: "value must be at least 1".to_string(),
+                    });
+                }
+                self.review_max_tool_turns = n;
                 Ok(vec![])
             }
             // ---- response.* ----
@@ -1420,6 +1446,58 @@ mod tests {
     }
 
     #[test]
+    fn test_config_default_review_max_tool_turns_is_10() {
+        let config = QuorumConfig::default();
+        assert_eq!(config.review_max_tool_turns(), 10);
+        assert_eq!(
+            config.config_get("review.max_tool_turns").unwrap(),
+            ConfigValue::Integer(10)
+        );
+    }
+
+    #[test]
+    fn test_config_set_review_max_tool_turns() {
+        let mut config = QuorumConfig::default();
+        config
+            .config_set("review.max_tool_turns", ConfigValue::Integer(25))
+            .unwrap();
+        assert_eq!(config.review_max_tool_turns(), 25);
+        assert_eq!(
+            config.config_get("review.max_tool_turns").unwrap(),
+            ConfigValue::Integer(25)
+        );
+        config
+            .config_set("review.max_tool_turns", ConfigValue::Integer(1))
+            .unwrap();
+        assert_eq!(config.review_max_tool_turns(), 1);
+    }
+
+    // #388: 0 would stop every vote before its first tool call runs, so the
+    // key rejects it, as well as negative and non-integer values, and keeps
+    // the value it had.
+    #[test]
+    fn test_config_set_review_max_tool_turns_rejects_zero_and_invalid_values() {
+        let mut config = QuorumConfig::default();
+        for value in [
+            ConfigValue::Integer(0),
+            ConfigValue::Integer(-1),
+            ConfigValue::String("25".to_string()),
+            ConfigValue::Boolean(true),
+        ] {
+            let err = config
+                .config_set("review.max_tool_turns", value.clone())
+                .unwrap_err();
+            assert!(
+                matches!(err, ConfigAccessError::InvalidValue { .. }),
+                "{:?} should be rejected, got {:?}",
+                value,
+                err
+            );
+        }
+        assert_eq!(config.review_max_tool_turns(), 10);
+    }
+
+    #[test]
     fn test_config_default_response_style_is_empty() {
         let config = QuorumConfig::default();
         assert_eq!(config.response_style(), None);
@@ -1701,10 +1779,10 @@ mod tests {
     }
 
     #[test]
-    fn test_config_keys_returns_all_38() {
+    fn test_config_keys_returns_all_39() {
         let config = QuorumConfig::default();
         let keys = config.config_keys();
-        assert_eq!(keys.len(), 38);
+        assert_eq!(keys.len(), 39);
         // Spot-check existing keys
         assert!(keys.contains(&"models.participants".to_string()));
         assert!(keys.contains(&"output.format".to_string()));

@@ -104,5 +104,5 @@ LLM が組み込みツールと同じように `word_count` を発見して使�
 ## 6. Next / 次のステップ
 
 - [How to Write Lua Plugins](../how-to/write-lua-plugins.md) — イベントフックの実践レシピ
-- [Configuration Reference](../reference/configuration.md) — 全 38 設定キーと Lua API
+- [Configuration Reference](../reference/configuration.md) — 全 39 設定キーと Lua API
 - [Scripting Reference](../reference/scripting.md) — 全イベント一覧とサンドボックスの仕様

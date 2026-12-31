@@ -36,7 +36,7 @@ pub fn lookup_key(key: &str) -> Option<&'static ConfigKeyInfo> {
     KNOWN_KEYS.iter().find(|k| k.key == key)
 }
 
-static KNOWN_KEYS: [ConfigKeyInfo; 38] = [
+static KNOWN_KEYS: [ConfigKeyInfo; 39] = [
     // ==================== agent.* (SessionMode + AgentPolicy) ====================
     ConfigKeyInfo {
         key: "agent.consensus_level",
@@ -264,6 +264,12 @@ static KNOWN_KEYS: [ConfigKeyInfo; 38] = [
         mutability: Mutability::Mutable,
         valid_values: &["none", "read"],
     },
+    ConfigKeyInfo {
+        key: "review.max_tool_turns",
+        description: "Tool turn limit of each headless review vote with review.tools = read (an integer of at least 1; default 10)",
+        mutability: Mutability::Mutable,
+        valid_values: &[],
+    },
     // ==================== response.* ====================
     ConfigKeyInfo {
         key: "response.style",
@@ -306,12 +312,12 @@ mod tests {
 
     #[test]
     fn test_all_keys_mutable() {
-        // All 38 keys are mutable
+        // All 39 keys are mutable
         let mutable: Vec<_> = known_keys()
             .iter()
             .filter(|k| k.mutability == Mutability::Mutable)
             .collect();
-        assert_eq!(mutable.len(), 38);
+        assert_eq!(mutable.len(), 39);
     }
 
     #[test]
@@ -389,6 +395,14 @@ mod tests {
         let quorum = lookup_key("review.quorum").unwrap();
         assert_eq!(quorum.mutability, Mutability::Mutable);
         assert_eq!(quorum.valid_values, &["majority", "all"]);
+    }
+
+    #[test]
+    fn test_review_max_tool_turns_key() {
+        let key = lookup_key("review.max_tool_turns").unwrap();
+        assert_eq!(key.mutability, Mutability::Mutable);
+        // An integer, like the other limits
+        assert!(key.valid_values.is_empty());
     }
 
     #[test]

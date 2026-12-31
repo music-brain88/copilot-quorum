@@ -234,10 +234,10 @@ Turn 1 の LLM レスポンス:
 - 3 つの道具のどれかが `ToolSpec` に無いとき(`RunReviewError::ReadToolMissing`)と、審査のユースケースに道具の実行の口と schema の口が渡されていないとき(`RunReviewError::ReadToolsNotWired`)は、`review` は票を集める前にエラーで終わる。道具なしの審査に黙って切り替えない。
 - 票の system prompt は `ReviewPromptTemplate::review_tools_system` である。これは `review_system` の末尾に、道具で何を確かめるかを書いた 1 文(`ReviewPromptTemplate::READ_TOOLS_SENTENCE`)を改行して足した物である。道具なしの票の system prompt(`review_system`)と、統合役の system prompt(`synthesis_system`)は変わらない。
 - ループの形は Ask のループ(`run_ask.rs`)と同じで、違いは 3 つである。1 つ目に、名前が 3 つの中に無い呼び出しは、実行せずに、エラーの結果を返す。2 つ目に、上限に当たるターンでは、道具を実行し、結果の末尾に `TOOL_LIMIT_NOTE`(これ以上道具を呼ばずに、判定の行で終わる審査を書くよう求める文)を足す。上限の後に届いた呼び出しは、実行せずに、同じ文をエラーの結果として返す。これを、モデルが本文を書くまで、最大 `MAX_CALLS_AFTER_LIMIT`(10)件まで続ける。上限の後の呼び出しには、名前が 3 つの中に無い呼び出しにも、同じ文で答える。超えたときは、票を打ち切り、`no_verdict` にする。打ち切った票の理由(`reasoning`)には、その時点でモデルが最後に書いた本文と、打ち切りを知らせる注記(`CUT_OFF_NOTE`)が入る。その本文は、モデルが道具を呼び続けているあいだに書いた本文で、最後の答えではないので、判定の行が在っても数えない。モデルが自分から道具を呼ぶのをやめたときは、道具の呼び出しの無い最後の応答の本文を票にする(判定の行が無い本文は、ほかの票と同じく `no_verdict` になる)。道具を呼んだ後の最後の応答に本文が無いときは、最後の答えが無い票として `no_verdict` にし、理由には、それより前に書いた本文と、注記(`NO_FINAL_ANSWER_NOTE`)が入る。それより前の本文は、道具の呼び出しと一緒に、その結果を見る前に書いた本文なので、判定の行が在っても数えない(審査の system prompt は、毎回の応答を判定の行で終えるよう求めているので、モデルは、道具を呼ぶ応答にも判定の行を書きうる)。3 つ目に、進み具合の通知と HiL を持たない。
-- 道具のターンの上限は `RunReviewInput::max_tool_turns` で、既定は定数の `DEFAULT_REVIEW_MAX_TOOL_TURNS`(10)である。設定キーは無く、`ExecutionParams`(`execution.max_tool_turns`)も使わない。
+- 道具のターンの上限は `RunReviewInput::max_tool_turns` で、既定は定数の `DEFAULT_REVIEW_MAX_TOOL_TURNS`(10)である。`execute_review` が設定キー `review.max_tool_turns`(1 以上の整数)の値を渡し、`review` の引数 `--max-tool-turns` はその値を実行ごとに上書きする。`ExecutionParams`(`execution.max_tool_turns`)は使わない。
 - 上限の数え方は、提供元で違う。Copilot のアダプタは、1 回の応答につき道具の呼び出しを 1 件だけ返す(`infrastructure/src/copilot/session.rs` の `build_tool_use_response`)。モデルが 1 回の発話で並列に出した呼び出しは、次の `send_tool_results()` から 1 件ずつ届く。だから Copilot では、呼び出し 1 件が 1 ターンになる。Bedrock のように 1 回の応答に複数の呼び出しを含む提供元では、応答 1 回が 1 ターンになる。Ask のループも同じ数え方である。
 - 取り消しの扱いは道具なしの票と同じである。取り消しのトークンが立つと、`RunReviewUseCase::execute` が票のタスクを止め、タスクの中で動くループも止まる。
-- 道具は `-w`(作業ディレクトリ)の木を読む。`--pr` の審査で、作業ディレクトリのコミットが PR の先頭と同じかどうかは確かめない。手順は [How to: PR をレビューする](../how-to/review-a-pr.md) を参照。
+- 道具は `-w`(作業ディレクトリ)の木を読む。`--pr` の審査では、`cli/src/review.rs` がモデルを呼ぶ前に、作業ディレクトリの HEAD(`git -C <-w> rev-parse HEAD`)が PR の先頭のコミット(`gh pr view <N> --json headRefOid`)と同じことを確かめる。違うとき、作業ディレクトリが git の作業ツリーでないとき、どちらかを取れないときは、終了コード 2 で終わり、道具なしの審査に切り替えない。追跡しているファイルの未コミットの変更は確かめない。手順は [How to: PR をレビューする](../how-to/review-a-pr.md) を参照。
 
 #### 確かめた結果(Copilot CLI 1.0.122)
 

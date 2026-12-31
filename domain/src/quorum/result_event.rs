@@ -16,6 +16,7 @@
 //!   every other sink (stdout, RPC) must produce the identical shape via
 //!   [`QuorumResultPayload::to_record`] so the three surfaces never drift.
 
+use super::review_tools::ReviewTools;
 use super::rule::QuorumRule;
 use super::vote::{Vote, VoteResult};
 use crate::orchestration::value_objects::SynthesisResult;
@@ -131,6 +132,12 @@ pub struct QuorumResultPayload {
     /// no quorum floor (plan / action / final review, debate).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quorum_met: Option<bool>,
+    /// The tools the voting models were given (`"none"` or `"read"`, the
+    /// value of `review.tools` the review ran with; pr_review only; additive
+    /// to v1, #388). A headless `review` always sets it, `"none"` included.
+    /// Omitted for the other topics (plan / action / final review, debate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_tools: Option<ReviewTools>,
 }
 
 impl QuorumResultPayload {
@@ -146,6 +153,7 @@ impl QuorumResultPayload {
             feedback: result.aggregated_feedback.clone(),
             synthesis: None,
             quorum_met: None,
+            review_tools: None,
         }
     }
 
@@ -166,6 +174,12 @@ impl QuorumResultPayload {
         if !met {
             self.approved = false;
         }
+        self
+    }
+
+    /// Record the tools the voting models were given (pr_review, #388).
+    pub fn with_review_tools(mut self, tools: ReviewTools) -> Self {
+        self.review_tools = Some(tools);
         self
     }
 
@@ -242,6 +256,25 @@ mod tests {
         assert!(json.get("feedback").is_none());
         assert!(json.get("synthesis").is_none());
         assert!(json.get("quorum_met").is_none());
+        assert!(json.get("review_tools").is_none());
+    }
+
+    // #388: a pr_review payload records the tools its voting models were
+    // given, as `"none"` or `"read"`, without touching `api_version`.
+    #[test]
+    fn test_with_review_tools_serializes_both_values() {
+        let result = VoteResult::from_votes(vec![Vote::approve("m", "ok")]);
+        for (tools, expected) in [(ReviewTools::None, "none"), (ReviewTools::Read, "read")] {
+            let payload = QuorumResultPayload::new(QuorumTopic::PrReview, None, &result)
+                .with_quorum_met(true)
+                .with_review_tools(tools);
+            let json = serde_json::to_value(&payload).unwrap();
+            assert_eq!(json["review_tools"], expected);
+            assert_eq!(json["api_version"], 1);
+
+            let record = payload.to_record("2027-01-01T00:00:00.000Z");
+            assert_eq!(record["review_tools"], expected);
+        }
     }
 
     #[test]
@@ -282,7 +315,8 @@ mod tests {
 
     #[test]
     fn test_payload_without_quorum_met_still_deserializes() {
-        // Records written before #339 have no `quorum_met` key.
+        // Records written before #339 have no `quorum_met` key (and records
+        // written before #388 have no `review_tools` key).
         let json = serde_json::json!({
             "api_version": 1,
             "topic": "pr_review",
@@ -292,6 +326,22 @@ mod tests {
         });
         let payload: QuorumResultPayload = serde_json::from_value(json).unwrap();
         assert_eq!(payload.quorum_met, None);
+        assert_eq!(payload.review_tools, None);
+    }
+
+    #[test]
+    fn test_payload_with_review_tools_deserializes() {
+        let json = serde_json::json!({
+            "api_version": 1,
+            "topic": "pr_review",
+            "approved": true,
+            "rule": "majority",
+            "votes": [],
+            "quorum_met": true,
+            "review_tools": "read"
+        });
+        let payload: QuorumResultPayload = serde_json::from_value(json).unwrap();
+        assert_eq!(payload.review_tools, Some(ReviewTools::Read));
     }
 
     #[test]

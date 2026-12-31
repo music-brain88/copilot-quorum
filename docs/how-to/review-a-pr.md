@@ -36,7 +36,7 @@ copilot-quorum review --pr "$PR_NUMBER" --output json > review.json
 |-----------|------|
 | `0` | 合議承認（定足数を満たし、過半数の cast 票が approve） |
 | `1` | 合議否認（定足数を満たし、approve が cast 票の過半数に届かない） |
-| `2` | 実行エラー（diff 取得失敗、定足数に満たない合議など） |
+| `2` | 実行エラー（diff 取得失敗、定足数に満たない合議、道具ありの `--pr` の審査で `-w` の HEAD が PR の先頭と違うときなど） |
 
 **票の判定（#340）**: `review` は各審査モデルに、応答の最後に `VERDICT: APPROVE` か
 `VERDICT: REJECT` の 1 行（判定行）を書き、その後ろに何も書かないよう指示し、この判定行だけから票を読みます。
@@ -139,9 +139,14 @@ CI の合否は終了コードで判定し、`synthesis.conclusion` は人間向
   ],
   "synthesis": {"moderator": "...", "conclusion": "...", "key_points": [], "consensus": [], "disagreements": []},
   "quorum_met": true,
+  "review_tools": "none",
   "timestamp": "2026-07-04T..."
 }
 ```
+
+`review_tools` は、投票するモデルに道具を渡したかどうかを表します（#388）。値は `"none"`（道具なし）か
+`"read"`（読み取りの道具あり）で、`review` は道具なしの審査でも `"none"` を出します。この欄が無い記録は、
+#388 より前の copilot-quorum が出したものです。
 
 `votes[].verdict` は `approve`・`reject`・`abstain`・`model_error`・`no_verdict` のいずれかです。
 `--output json` を読んで投じられた票を数える場合は、`approve` と `reject` だけを数えてください。
@@ -168,7 +173,7 @@ quorum.config.set("models.moderator", "claude-opus-5.5")
 ## 道具ありで審査する / Review with read tools (#388)
 
 既定（`review.tools = "none"`）では、投票するモデルは道具を持たず、プロンプトに入った差分と PR の題名だけを
-読んで票を投じます。`review.tools = "read"` にすると、投票するモデルは、copilot-quorum 自前の読み取りの道具
+読んで票を投じます。`review.tools = "read"` にするか、`review` に `--tools read` を渡すと、投票するモデルは、copilot-quorum 自前の読み取りの道具
 （`read_file`・`glob_search`・`grep_search`）で作業ディレクトリ（`-w`）の木を読んでから票を投じます。
 変更された関数の呼び出し元や、差分が頼る定義、既存のテストを、差分の外まで確かめられます。統合役
 （`models.moderator`）は道具を持ちません。ファイルを書く道具とコマンドを実行する道具は、どちらの値でも渡しません。
@@ -178,32 +183,51 @@ quorum.config.set("models.moderator", "claude-opus-5.5")
 quorum.config.set("review.tools", "read")
 ```
 
+設定を変えずに、1 回の実行だけ道具ありにするときは、`review` に `--tools read` を渡します。逆に、設定が `"read"`
+でも `--tools none` を渡すと、その実行は道具なしで審査します。`--tools` を渡さないときは、設定の値を使います。
+
 **道具は `-w` の木を読みます**: `review.tools` を `"read"` にしたときは、道具が `-w` で渡した作業ディレクトリの
 木を読みます（`-w` を省くと、プロセスのカレントディレクトリの木を読みます）。PR を審査するときは、PR の先頭の
-コミットの木を `-w` に渡してください。copilot-quorum は、作業ディレクトリのコミットが PR の先頭と同じかどうかを
-確かめません。別のコミットの木を渡すと、モデルは差分と食い違うファイルを読みます。`-w` はサブコマンドの名前の前に
-置きます。`gh` は `-w` でなくプロセスのカレントディレクトリで走るので、`review --pr` はリポジトリの中で呼びます。
+コミットを checkout した git の作業ツリーを `-w` に渡してください。`-w` はサブコマンドの名前の前に置きます。
+`gh` は `-w` でなくプロセスのカレントディレクトリで走るので、`review --pr` はリポジトリの中で呼びます。
+
+**PR の先頭のコミットの確かめ**: `review --pr` を道具ありで流すと、copilot-quorum はモデルを呼ぶ前に、`-w` の
+HEAD（`git -C <-w> rev-parse HEAD`）が PR の先頭のコミット（`gh pr view <N> --json headRefOid`）と同じことを
+確かめます。2 つが違うとき、`-w` が git の作業ツリーでないとき（`git archive` で取り出した木など）、`git` か
+`gh` が失敗してどちらかを取れないときは、`review` はモデルを呼ばずに、終了コード `2` で終わります。エラーの文には、
+作業ディレクトリ・その HEAD・PR の先頭のコミットと、次の 2 つの直し方が出ます。copilot-quorum が黙って道具なしの
+審査に切り替えることはありません。
+
+- PR の先頭のコミットを checkout した作業ツリーを `-w` に渡す（下の手順）
+- `--tools none` を渡して、道具なしで審査する
+
+追跡しているファイルに未コミットの変更が在る作業ツリーでも、HEAD が PR の先頭と同じなら、確かめは通ります。
+その作業ツリーを渡すと、モデルは未コミットの変更を含む木を読みます。`--diff` と stdin の審査と、道具なしの審査では、
+確かめは走りません。
 
 ```bash
-# リポジトリの中で: PR #123 の先頭のコミットの木を、空の一時のディレクトリに取り出し、道具に読ませる
+# リポジトリの中で: PR #123 の先頭のコミットを checkout した作業ツリーを一時に作り、道具に読ませる
 git fetch origin pull/123/head
-tree="$(mktemp -d)" && git archive FETCH_HEAD | tar -x -C "$tree"
-copilot-quorum -w "$tree" review --pr 123 --output json
-rm -rf "$tree"
+tree="$(mktemp -d)"
+git worktree add --detach "$tree" FETCH_HEAD
+copilot-quorum -w "$tree" review --pr 123 --tools read --output json
+git worktree remove "$tree"
 ```
 
-取り出す先は、審査のたびに `mktemp -d` で作った空のディレクトリにします。前に取り出したディレクトリを使い回すと、
-`tar` は新しいコミットで消えたファイルを取り除かないので、道具が PR の先頭に無いファイルも読みます。
+`git worktree add --detach` は、ブランチを作らずに、指定したコミットを checkout した作業ツリーを作ります。審査が
+終わったら、`git worktree remove` で作業ツリーを消します。消さずに残すと、`git worktree list` に残り続けます。
 
 **時間と道具のターンの上限**: 道具ありの票は、道具なしの票より時間がかかります。Copilot CLI 1.0.122 で
 PR #384（差分 36KB）を審査させた確かめでは、1 人の票に、`claude-sonnet-5.5` で約 12 秒、`gpt-6.1-sol` で
-19〜22 秒、`gemini-4-carbon` で 137〜242 秒かかりました。道具のターンの上限は 10 で、設定キーはありません。
+19〜22 秒、`gemini-4-carbon` で 137〜242 秒かかりました。道具のターンの上限は、既定で 10 です。設定キー
+`review.max_tool_turns` か、`review` の引数 `--max-tool-turns <N>`（1 以上の整数）で変えられます。
 上限に達したモデルには、copilot-quorum がこれ以上道具を呼ばずに判定行を書くよう求めます。この確かめでは、
 `gemini-4-carbon` の票は毎回上限に達しました。Copilot では、モデルが並列に出した呼び出しも 1 件ずつ 1 ターンに
 数えます。上限の数え方と確かめの詳細は、[Native Tool Use](../reference/native-tool-use.md) の
 「headless `review` の道具ありの票」を参照してください。
 
-`--output json` の形は、`review.tools` の値で変わりません。
+`--output json` の JSON には、道具を渡したかどうかを表す欄 `review_tools`（`"none"` か `"read"`）が入ります。
+ほかの欄の形は、`review.tools` の値で変わりません。
 
 ---
 

@@ -35,7 +35,7 @@
 use crate::context::ContextMode;
 use crate::core::string::truncate;
 use crate::orchestration::value_objects::SynthesisResult;
-use crate::quorum::Vote;
+use crate::quorum::{ReviewTools, Vote};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -392,6 +392,8 @@ pub enum InteractionResult {
         votes: Vec<Vote>,
         /// The moderator's synthesized review (`None` when the quorum was not met).
         synthesis: Option<SynthesisResult>,
+        /// The tools the voting models were given (`review.tools`, #388).
+        review_tools: ReviewTools,
     },
 }
 
@@ -424,6 +426,7 @@ impl InteractionResult {
                 quorum_met,
                 votes,
                 synthesis,
+                ..
             } => {
                 let status = review_status(*approved, *quorum_met);
                 format!(
@@ -465,6 +468,7 @@ impl InteractionResult {
                 quorum_met,
                 votes,
                 synthesis,
+                ..
             } => {
                 let status = review_status(*approved, *quorum_met);
                 format!(
@@ -885,6 +889,7 @@ mod tests {
                 "claude-opus-4.5",
                 "Overall the change is sound.",
             )),
+            review_tools: ReviewTools::None,
         };
         assert_eq!(
             result.to_context_injection(),
@@ -902,6 +907,7 @@ mod tests {
                 "claude-opus-4.5",
                 "Needs more test coverage.",
             )),
+            review_tools: ReviewTools::None,
         };
         assert_eq!(
             result.to_parent_notification("Review PR #123"),
@@ -919,6 +925,7 @@ mod tests {
                 Vote::model_error("unknown-model", "unavailable"),
             ],
             synthesis: None,
+            review_tools: ReviewTools::None,
         };
         assert_eq!(
             result.to_context_injection(),
