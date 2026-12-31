@@ -352,7 +352,7 @@ impl ReviewSources for GhGitSources {
             return Err(format!(
                 "`gh pr view {} --json headRefOid` failed: {}",
                 pr,
-                String::from_utf8_lossy(&output.stderr).trim()
+                one_line(&output.stderr)
             ));
         }
         let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -375,9 +375,7 @@ impl ReviewSources for GhGitSources {
         match inside {
             Err(e) => return WorktreeHead::Unavailable(format!("failed to run `git`: {}", e)),
             Ok(output) if !output.status.success() => {
-                return WorktreeHead::NotAWorkTree(
-                    String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                );
+                return WorktreeHead::NotAWorkTree(one_line(&output.stderr));
             }
             Ok(output) => {
                 let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -398,7 +396,7 @@ impl ReviewSources for GhGitSources {
             Err(e) => WorktreeHead::Unavailable(format!("failed to run `git`: {}", e)),
             Ok(output) if !output.status.success() => WorktreeHead::Unavailable(format!(
                 "`git rev-parse HEAD` failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                one_line(&output.stderr)
             )),
             Ok(output) => {
                 let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -410,6 +408,17 @@ impl ReviewSources for GhGitSources {
             }
         }
     }
+}
+
+/// A command's stderr on one line, so it fits the indented lines of the
+/// commit check error (git, for one, may write a message over two lines).
+fn one_line(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Look up the PR's head commit and the working directory's HEAD, and check
@@ -1037,6 +1046,15 @@ mod tests {
                 message
             );
         }
+    }
+
+    #[test]
+    fn one_line_joins_a_multi_line_message() {
+        assert_eq!(
+            one_line(b"fatal: not a git repository\nStopping at filesystem boundary.\n"),
+            "fatal: not a git repository Stopping at filesystem boundary."
+        );
+        assert_eq!(one_line(b""), "");
     }
 
     #[test]
