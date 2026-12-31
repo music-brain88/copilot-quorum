@@ -88,8 +88,8 @@ pub struct RunReviewInput {
     pub quorum: ReviewQuorum,
     /// Tools the voting models may use (`review.tools`, #388)
     pub tools: ReviewTools,
-    /// Tool turn limit of a vote with read tools (#388); not a config key,
-    /// and not read from `ExecutionParams`
+    /// Tool turn limit of a vote with read tools (#388): `review.max_tool_turns`
+    /// (passed by `execute_review`); not read from `ExecutionParams`
     pub max_tool_turns: usize,
 }
 
@@ -170,6 +170,8 @@ pub struct RunReviewOutput {
     pub votes: Vec<Vote>,
     /// The moderator's synthesized review (`None` when the quorum was not met)
     pub synthesis: Option<SynthesisResult>,
+    /// The tools the voting models were given (`RunReviewInput::tools`, #388)
+    pub review_tools: ReviewTools,
 }
 
 /// Use case for running a headless PR/diff review
@@ -430,13 +432,15 @@ impl RunReviewUseCase {
             self.event_publisher
                 .publish(AppEvent::QuorumResult(Box::new(
                     QuorumResultPayload::new(QuorumTopic::PrReview, None, &vote_result)
-                        .with_quorum_met(false),
+                        .with_quorum_met(false)
+                        .with_review_tools(input.tools),
                 )));
             return Ok(RunReviewOutput {
                 approved: false,
                 quorum_met: false,
                 votes: vote_result.votes,
                 synthesis: None,
+                review_tools: input.tools,
             });
         }
 
@@ -455,7 +459,8 @@ impl RunReviewUseCase {
             .publish(AppEvent::QuorumResult(Box::new(
                 QuorumResultPayload::new(QuorumTopic::PrReview, None, &vote_result)
                     .with_synthesis(synthesis.clone())
-                    .with_quorum_met(true),
+                    .with_quorum_met(true)
+                    .with_review_tools(input.tools),
             )));
 
         Ok(RunReviewOutput {
@@ -463,6 +468,7 @@ impl RunReviewUseCase {
             quorum_met: true,
             votes: vote_result.votes,
             synthesis: Some(synthesis),
+            review_tools: input.tools,
         })
     }
 }
@@ -1018,10 +1024,11 @@ mod tests {
             ),
         );
 
-        use_case
+        let output = use_case
             .execute(input, &crate::ports::agent_progress::NoAgentProgress)
             .await
             .unwrap();
+        assert_eq!(output.review_tools, ReviewTools::None);
 
         let events = publisher.events.lock().unwrap();
         assert_eq!(events.len(), 1);
@@ -1033,6 +1040,9 @@ mod tests {
         assert!(!payload.approved);
         assert_eq!(payload.votes.len(), 2);
         assert!(payload.synthesis.is_none());
+        // #388: a review without tools says so too, below its quorum floor
+        // included.
+        assert_eq!(payload.review_tools, Some(ReviewTools::None));
     }
 
     #[tokio::test]
@@ -1065,10 +1075,11 @@ mod tests {
             model_config(vec![Model::ClaudeSonnet45], Model::ClaudeSonnet45),
         );
 
-        use_case
+        let output = use_case
             .execute(input, &crate::ports::agent_progress::NoAgentProgress)
             .await
             .unwrap();
+        assert_eq!(output.review_tools, ReviewTools::None);
 
         let events = publisher.events.lock().unwrap();
         assert_eq!(events.len(), 1);
@@ -1078,6 +1089,7 @@ mod tests {
         assert_eq!(payload.topic, QuorumTopic::PrReview);
         assert!(payload.synthesis.is_some());
         assert_eq!(payload.quorum_met, Some(true));
+        assert_eq!(payload.review_tools, Some(ReviewTools::None));
     }
 
     // ==================== No-verdict votes (#340) ====================
@@ -1551,6 +1563,57 @@ mod tests {
             .await
             .unwrap();
         (output, gateway, executor, log)
+    }
+
+    // #388: a review with read tools publishes `review_tools = read` and
+    // returns it in its output.
+    #[tokio::test]
+    async fn test_review_tools_read_published_in_quorum_result() {
+        struct RecordingPublisher {
+            events: Mutex<Vec<AppEvent>>,
+        }
+        impl EventPublisher for RecordingPublisher {
+            fn publish(&self, event: AppEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+        }
+
+        let (session, _log) = ToolScriptedSession::new(
+            Model::Gpt53Codex,
+            vec![LlmResponse::from_text("Looks safe.\n\nVERDICT: APPROVE")],
+        );
+        let gateway = Arc::new(ScriptedGateway::new(vec![
+            Box::new(session),
+            scripted(Model::ClaudeSonnet45, "Synthesized."),
+        ]));
+        let publisher = Arc::new(RecordingPublisher {
+            events: Mutex::new(Vec::new()),
+        });
+        let use_case = RunReviewUseCase::new(gateway)
+            .with_tools(
+                Arc::new(RecordingToolExecutor::with_read_tools_and_more()),
+                Arc::new(NameOnlySchema),
+            )
+            .with_event_publisher(publisher.clone());
+        let input = RunReviewInput::new(
+            "diff --git a b",
+            model_config(vec![Model::Gpt53Codex], Model::ClaudeSonnet45),
+        )
+        .with_tools(ReviewTools::Read);
+
+        let output = use_case
+            .execute(input, &crate::ports::agent_progress::NoAgentProgress)
+            .await
+            .unwrap();
+        assert!(output.approved);
+        assert_eq!(output.review_tools, ReviewTools::Read);
+
+        let events = publisher.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let AppEvent::QuorumResult(payload) = &events[0] else {
+            panic!("expected QuorumResult, got {:?}", events[0]);
+        };
+        assert_eq!(payload.review_tools, Some(ReviewTools::Read));
     }
 
     // `review.tools = none` (the default) keeps the votes in text-only

@@ -100,13 +100,15 @@ Vim/Neovim のプラグインエコシステムに倣い、段階的に構築さ
 | `ToolCallAfter` | No | tool_name, success, duration_ms, output_preview/error |
 | `PhaseChanged` | No | phase (string) |
 | `PlanCreated` | No | objective, task_count |
-| `QuorumResult` | No | topic, approved, approve_count, reject_count, api_version, rule, task_id?, tool?, feedback?, quorum_met?, votes_json (JSON) |
+| `QuorumResult` | No | topic, approved, approve_count, reject_count, api_version, rule, task_id?, tool?, feedback?, quorum_met?, review_tools?, votes_json (JSON) |
 
 `QuorumResult` は `EventPublisher` 継ぎ目経由で配信される（progress bridge 経由ではない）。
 `task_id` / `tool` は action_review の相関情報（他 topic では nil）、`feedback` は否決時のみ。
 `quorum_met` は pr_review だけが持つ真偽値で、定足数（`review.quorum`、#339）以上の票が
 投じられたかを表す（他 topic では nil）。定足数に満たない pr_review は `approved = false` と
 `quorum_met = false` で届くので、否認（`approved = false`、`quorum_met = true`）と区別できる。
+`review_tools` も pr_review だけが持つ文字列で、投票するモデルに道具を渡したかを `"none"` か
+`"read"` で表す（#388。headless `review` は道具なしでも `"none"` を渡す。他 topic では nil）。
 `votes_json` は `quorum_result` v1 契約の votes 配列（[Logging](logging.md) 参照）。
 `topic` は `plan_review` / `action_review` / `final_review` / `pr_review` に加え、
 Debate 戦略（`agent.strategy = "debate"`、敵対的パネル v2 #316）の最終裁定を表す

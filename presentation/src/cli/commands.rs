@@ -2,6 +2,7 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use quorum_domain::OutputFormat;
+use quorum_domain::quorum::ReviewTools;
 use std::path::PathBuf;
 
 /// Subcommands (#300 `review` / #302 `rpc`, RFC Discussion #304 D4).
@@ -23,6 +24,26 @@ pub enum ReviewOutputFormat {
     Json,
 }
 
+/// Tools the voting models of `review` may use (`--tools`, overrides
+/// `review.tools`, #388).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ReviewToolsArg {
+    /// No tools: each vote sees only the diff and the PR title
+    None,
+    /// quorum's read-only tools (read_file, glob_search, grep_search) on the
+    /// working directory (-w)
+    Read,
+}
+
+impl From<ReviewToolsArg> for ReviewTools {
+    fn from(arg: ReviewToolsArg) -> Self {
+        match arg {
+            ReviewToolsArg::None => ReviewTools::None,
+            ReviewToolsArg::Read => ReviewTools::Read,
+        }
+    }
+}
+
 /// Arguments for `copilot-quorum review`.
 #[derive(clap::Args, Debug)]
 pub struct ReviewArgs {
@@ -42,6 +63,21 @@ pub struct ReviewArgs {
     /// Output format
     #[arg(long, value_enum, default_value = "synthesis")]
     pub output: ReviewOutputFormat,
+
+    /// Tools the voting models may use; overrides `review.tools`. With
+    /// `read` and `--pr`, the working directory (-w) must be a git work tree
+    /// whose HEAD is the PR's head commit
+    #[arg(long, value_enum, value_name = "TOOLS")]
+    pub tools: Option<ReviewToolsArg>,
+
+    /// Tool turn limit of each vote with `--tools read` (at least 1);
+    /// overrides `review.max_tool_turns`
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+    )]
+    pub max_tool_turns: Option<usize>,
 }
 
 /// Arguments for `copilot-quorum rpc` — talks the same wire protocol as
@@ -298,6 +334,84 @@ mod tests {
                 assert!(matches!(args.output, ReviewOutputFormat::Synthesis));
             }
             other => panic!("Expected Command::Review, got {:?}", other),
+        }
+    }
+
+    // #388: `--tools` and `--max-tool-turns` are optional and default to
+    // "not given", so `review.tools` / `review.max_tool_turns` stay as the
+    // config sets them.
+    #[test]
+    fn review_tools_and_max_tool_turns_default_to_none() {
+        let cli = Cli::try_parse_from(["copilot-quorum", "review", "--pr", "123"]).unwrap();
+        match cli.command {
+            Some(Command::Review(args)) => {
+                assert_eq!(args.tools, None);
+                assert_eq!(args.max_tool_turns, None);
+            }
+            other => panic!("Expected Command::Review, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn review_tools_and_max_tool_turns_parse() {
+        let cli = Cli::try_parse_from([
+            "copilot-quorum",
+            "-w",
+            "/tmp/pr-head",
+            "review",
+            "--pr",
+            "392",
+            "--tools",
+            "read",
+            "--max-tool-turns",
+            "25",
+        ])
+        .unwrap();
+        assert_eq!(cli.working_dir, Some(PathBuf::from("/tmp/pr-head")));
+        match cli.command {
+            Some(Command::Review(args)) => {
+                assert_eq!(args.tools, Some(ReviewToolsArg::Read));
+                assert_eq!(ReviewTools::from(ReviewToolsArg::Read), ReviewTools::Read);
+                assert_eq!(args.max_tool_turns, Some(25));
+            }
+            other => panic!("Expected Command::Review, got {:?}", other),
+        }
+
+        let cli = Cli::try_parse_from(["copilot-quorum", "review", "--tools", "none"]).unwrap();
+        match cli.command {
+            Some(Command::Review(args)) => {
+                assert_eq!(args.tools, Some(ReviewToolsArg::None));
+                assert_eq!(ReviewTools::from(ReviewToolsArg::None), ReviewTools::None);
+            }
+            other => panic!("Expected Command::Review, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn review_tools_rejects_unknown_value() {
+        let err =
+            Cli::try_parse_from(["copilot-quorum", "review", "--tools", "write"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+    }
+
+    // #388: 0 would stop every vote before its first tool call runs, so the
+    // limit must be an integer of at least 1, as for `review.max_tool_turns`.
+    #[test]
+    fn review_max_tool_turns_rejects_zero_negative_and_non_integer() {
+        for value in ["0", "-1", "2.5", "ten", ""] {
+            let err = Cli::try_parse_from(["copilot-quorum", "review", "--max-tool-turns", value])
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err.kind(),
+                    clap::error::ErrorKind::InvalidValue
+                        | clap::error::ErrorKind::ValueValidation
+                        | clap::error::ErrorKind::UnknownArgument
+                ),
+                "--max-tool-turns {:?}: unexpected error kind {:?}",
+                value,
+                err.kind()
+            );
         }
     }
 

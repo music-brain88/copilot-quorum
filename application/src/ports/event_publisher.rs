@@ -169,6 +169,15 @@ impl EventPublisher for ScriptEventPublisher {
                             .map(ScriptValue::Boolean)
                             .unwrap_or(ScriptValue::Nil),
                     )
+                    // pr_review only (#388): "none" or "read", the tools the
+                    // voting models were given. Nil for the other topics.
+                    .with_field(
+                        "review_tools",
+                        payload
+                            .review_tools
+                            .map(|t| ScriptValue::String(t.to_string()))
+                            .unwrap_or(ScriptValue::Nil),
+                    )
                     .with_field("votes_json", ScriptValue::String(votes_json));
                 if let Err(e) = self.engine.emit_event(ScriptEventType::QuorumResult, data) {
                     warn!("QuorumResult script event failed: {}", e);
@@ -393,6 +402,43 @@ mod tests {
         assert_eq!(data.fields().get("feedback"), Some(&ScriptValue::Nil));
         // No quorum floor outside pr_review (#339)
         assert_eq!(data.fields().get("quorum_met"), Some(&ScriptValue::Nil));
+        // No review tools outside pr_review (#388)
+        assert_eq!(data.fields().get("review_tools"), Some(&ScriptValue::Nil));
+    }
+
+    // #388: a pr_review reaches Lua and the JSONL log with `review_tools`
+    // set to the tools its voting models were given, for both values.
+    #[test]
+    fn test_publishers_emit_review_tools_for_pr_review() {
+        use quorum_domain::quorum::ReviewTools;
+
+        for (tools, expected) in [(ReviewTools::None, "none"), (ReviewTools::Read, "read")] {
+            let engine = Arc::new(RecordingScriptEngine {
+                events: Mutex::new(Vec::new()),
+                available: true,
+            });
+            let logger = Arc::new(RecordingLogger {
+                events: Mutex::new(Vec::new()),
+            });
+            let result = VoteResult::from_votes(vec![Vote::approve("model-a", "OK")]);
+            let payload = QuorumResultPayload::new(QuorumTopic::PrReview, None, &result)
+                .with_quorum_met(true)
+                .with_review_tools(tools);
+
+            ScriptEventPublisher::new(engine.clone())
+                .publish(AppEvent::QuorumResult(Box::new(payload.clone())));
+            ConversationLogEventPublisher::new(logger.clone())
+                .publish(AppEvent::QuorumResult(Box::new(payload)));
+
+            let events = engine.events.lock().unwrap();
+            let (_, data) = &events[0];
+            assert_eq!(
+                data.fields().get("review_tools"),
+                Some(&ScriptValue::String(expected.into()))
+            );
+            let logged = logger.events.lock().unwrap();
+            assert_eq!(logged[0].1["review_tools"], expected);
+        }
     }
 
     // #339: a pr_review where only 1 of 3 configured models cast a vote —

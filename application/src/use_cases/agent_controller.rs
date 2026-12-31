@@ -1503,9 +1503,7 @@ impl SpawnContext {
         material: &str,
         progress: &dyn AgentProgressNotifier,
     ) -> Option<InteractionResult> {
-        let input = RunReviewInput::new(material, self.config.models().clone())
-            .with_quorum(self.config.review_quorum())
-            .with_tools(self.config.review_tools());
+        let input = review_input(material, &self.config);
 
         match self.review_use_case.execute(input, progress).await {
             Ok(output) => Some(InteractionResult::ReviewResult {
@@ -1513,6 +1511,7 @@ impl SpawnContext {
                 quorum_met: output.quorum_met,
                 votes: output.votes,
                 synthesis: output.synthesis,
+                review_tools: output.review_tools,
             }),
             Err(e) => {
                 let _ = self.tx.send(UiEvent::ReviewError {
@@ -1522,6 +1521,16 @@ impl SpawnContext {
             }
         }
     }
+}
+
+/// Build the input of a Review interaction from the configuration the
+/// interaction was spawned with: `review.quorum`, `review.tools` and
+/// `review.max_tool_turns` (#339, #388).
+fn review_input(material: &str, config: &QuorumConfig) -> RunReviewInput {
+    RunReviewInput::new(material, config.models().clone())
+        .with_quorum(config.review_quorum())
+        .with_tools(config.review_tools())
+        .with_max_tool_turns(config.review_max_tool_turns())
 }
 
 #[cfg(test)]
@@ -2732,5 +2741,36 @@ mod tests {
         let prompts = prompts.lock().unwrap();
         assert!(!prompts.is_empty());
         assert!(prompts.iter().all(|p| !p.contains(HOME_MARKER)));
+    }
+
+    // #388: `execute_review` builds its input from the spawn-time config, so
+    // `review.tools` and `review.max_tool_turns` (CLI overrides included,
+    // which `review::run` writes into the config before spawning) reach
+    // `RunReviewInput`; with the keys untouched it gets the defaults.
+    #[test]
+    fn test_review_input_passes_review_tools_and_max_tool_turns() {
+        use crate::ports::config_accessor::ConfigValue;
+        use quorum_domain::quorum::{ReviewQuorum, ReviewTools};
+
+        let defaults = review_input("diff", &QuorumConfig::default());
+        assert_eq!(defaults.tools, ReviewTools::None);
+        assert_eq!(defaults.max_tool_turns, 10);
+        assert_eq!(defaults.quorum, ReviewQuorum::Majority);
+
+        let mut config = QuorumConfig::default();
+        config
+            .config_set("review.tools", ConfigValue::String("read".to_string()))
+            .unwrap();
+        config
+            .config_set("review.max_tool_turns", ConfigValue::Integer(25))
+            .unwrap();
+        config
+            .config_set("review.quorum", ConfigValue::String("all".to_string()))
+            .unwrap();
+        let input = review_input("diff", &config);
+        assert_eq!(input.material, "diff");
+        assert_eq!(input.tools, ReviewTools::Read);
+        assert_eq!(input.max_tool_turns, 25);
+        assert_eq!(input.quorum, ReviewQuorum::All);
     }
 }

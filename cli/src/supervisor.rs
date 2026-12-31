@@ -51,6 +51,8 @@ mod tests {
             diff: None,
             focus: None,
             output: ReviewOutputFormat::Synthesis,
+            tools: None,
+            max_tool_turns: None,
         })
     }
 
