@@ -141,7 +141,10 @@ impl AgentController {
         let ask_use_case =
             RunAskUseCase::new(gateway.clone(), tool_executor.clone(), tool_schema.clone())
                 .with_conversation_logger(conversation_logger.clone());
-        let review_use_case = RunReviewUseCase::new(gateway.clone());
+        // The review gets the tool ports for `review.tools = read` (#388);
+        // with the default `none` it does not use them.
+        let review_use_case = RunReviewUseCase::new(gateway.clone())
+            .with_tools(tool_executor.clone(), tool_schema.clone());
 
         let mut interaction_tree = InteractionTree::default();
         // Agent form is the default root interaction
@@ -1501,7 +1504,8 @@ impl SpawnContext {
         progress: &dyn AgentProgressNotifier,
     ) -> Option<InteractionResult> {
         let input = RunReviewInput::new(material, self.config.models().clone())
-            .with_quorum(self.config.review_quorum());
+            .with_quorum(self.config.review_quorum())
+            .with_tools(self.config.review_tools());
 
         match self.review_use_case.execute(input, progress).await {
             Ok(output) => Some(InteractionResult::ReviewResult {

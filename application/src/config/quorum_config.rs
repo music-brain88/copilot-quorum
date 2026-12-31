@@ -28,7 +28,7 @@ use crate::use_cases::run_quorum::RunQuorumInput;
 use quorum_domain::agent::validation::{ConfigIssue, Severity};
 use quorum_domain::config::config_key::lookup_key;
 use quorum_domain::prompt::{RESPONSE_STYLE_MAX_CHARS, normalize_response_style};
-use quorum_domain::quorum::ReviewQuorum;
+use quorum_domain::quorum::{ReviewQuorum, ReviewTools};
 use quorum_domain::{
     AgentPolicy, ConsensusLevel, DebateConfig, DebateIntensity, HilMode, Model, ModelConfig,
     OrchestrationStrategy, OutputFormat, PhaseScope, ProviderConfig, SessionMode,
@@ -70,6 +70,8 @@ pub struct QuorumConfig {
     supervisor_reporter: SupervisorReporterMode,
     // Headless `review` quorum floor (Issue #339)
     review_quorum: ReviewQuorum,
+    // Tools the headless `review`'s voting models may use (Issue #388)
+    review_tools: ReviewTools,
     // How models write their responses, appended to every session's system
     // prompt (Issue #353). Stored trimmed; empty means "no style".
     response_style: String,
@@ -99,6 +101,7 @@ impl Default for QuorumConfig {
             tui_flex_threshold: 120,
             supervisor_reporter: SupervisorReporterMode::default(),
             review_quorum: ReviewQuorum::default(),
+            review_tools: ReviewTools::default(),
             response_style: String::new(),
         }
     }
@@ -134,6 +137,7 @@ impl QuorumConfig {
             tui_flex_threshold: 120,
             supervisor_reporter: SupervisorReporterMode::default(),
             review_quorum: ReviewQuorum::default(),
+            review_tools: ReviewTools::default(),
             response_style: String::new(),
         }
     }
@@ -249,6 +253,13 @@ impl QuorumConfig {
     /// see Issue #339). Agent plan/action reviews do not use it.
     pub fn review_quorum(&self) -> ReviewQuorum {
         self.review_quorum
+    }
+
+    /// Tools the headless `review` subcommand's voting models may use
+    /// (`none` | `read`; see Issue #388). The moderator never gets tools, and
+    /// agent plan/action reviews do not use it.
+    pub fn review_tools(&self) -> ReviewTools {
+        self.review_tools
     }
 
     /// How models should write their responses (language and tone), or
@@ -492,6 +503,7 @@ impl ConfigAccessorPort for QuorumConfig {
             "supervisor.reporter" => Ok(ConfigValue::String(self.supervisor_reporter.to_string())),
             // ---- review.* ----
             "review.quorum" => Ok(ConfigValue::String(self.review_quorum.to_string())),
+            "review.tools" => Ok(ConfigValue::String(self.review_tools.to_string())),
             // ---- response.* ----
             "response.style" => Ok(ConfigValue::String(self.response_style.clone())),
             // ---- context.* ----
@@ -812,6 +824,17 @@ impl ConfigAccessorPort for QuorumConfig {
                             message: e,
                         })?;
                 self.review_quorum = quorum;
+                Ok(vec![])
+            }
+            "review.tools" => {
+                let s = extract_string(key, value)?;
+                let tools =
+                    s.parse::<ReviewTools>()
+                        .map_err(|e| ConfigAccessError::InvalidValue {
+                            key: key.to_string(),
+                            message: e,
+                        })?;
+                self.review_tools = tools;
                 Ok(vec![])
             }
             // ---- response.* ----
@@ -1356,6 +1379,47 @@ mod tests {
     }
 
     #[test]
+    fn test_config_default_review_tools_is_none() {
+        let config = QuorumConfig::default();
+        assert_eq!(config.review_tools(), ReviewTools::None);
+        assert_eq!(
+            config.config_get("review.tools").unwrap(),
+            ConfigValue::String("none".to_string())
+        );
+    }
+
+    #[test]
+    fn test_config_set_review_tools_read() {
+        let mut config = QuorumConfig::default();
+        config
+            .config_set("review.tools", ConfigValue::String("read".to_string()))
+            .unwrap();
+        assert_eq!(config.review_tools(), ReviewTools::Read);
+        assert_eq!(
+            config.config_get("review.tools").unwrap(),
+            ConfigValue::String("read".to_string())
+        );
+        config
+            .config_set("review.tools", ConfigValue::String("none".to_string()))
+            .unwrap();
+        assert_eq!(config.review_tools(), ReviewTools::None);
+    }
+
+    #[test]
+    fn test_config_set_review_tools_rejects_invalid_value() {
+        let mut config = QuorumConfig::default();
+        let err = config
+            .config_set("review.tools", ConfigValue::String("write".to_string()))
+            .unwrap_err();
+        assert!(matches!(err, ConfigAccessError::InvalidValue { .. }));
+        let err = config
+            .config_set("review.tools", ConfigValue::Boolean(true))
+            .unwrap_err();
+        assert!(matches!(err, ConfigAccessError::InvalidValue { .. }));
+        assert_eq!(config.review_tools(), ReviewTools::None);
+    }
+
+    #[test]
     fn test_config_default_response_style_is_empty() {
         let config = QuorumConfig::default();
         assert_eq!(config.response_style(), None);
@@ -1637,10 +1701,10 @@ mod tests {
     }
 
     #[test]
-    fn test_config_keys_returns_all_37() {
+    fn test_config_keys_returns_all_38() {
         let config = QuorumConfig::default();
         let keys = config.config_keys();
-        assert_eq!(keys.len(), 37);
+        assert_eq!(keys.len(), 38);
         // Spot-check existing keys
         assert!(keys.contains(&"models.participants".to_string()));
         assert!(keys.contains(&"output.format".to_string()));
@@ -1655,6 +1719,7 @@ mod tests {
         assert!(keys.contains(&"supervisor.reporter".to_string()));
         // Spot-check review key (#339)
         assert!(keys.contains(&"review.quorum".to_string()));
+        assert!(keys.contains(&"review.tools".to_string()));
         // Spot-check response key (#353)
         assert!(keys.contains(&"response.style".to_string()));
         // Spot-check context key (#367)

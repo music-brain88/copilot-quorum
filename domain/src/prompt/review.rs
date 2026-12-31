@@ -52,6 +52,25 @@ Write nothing after the verdict line.
 A response without a verdict line is not counted as a vote."#
     }
 
+    /// The sentence that [`Self::review_tools_system`] adds to
+    /// [`Self::review_system`] for a vote with read tools (#388).
+    ///
+    /// Without it, `claude-sonnet-5.5` voted without calling a tool in 3 of 3
+    /// runs on Copilot CLI 1.0.122; with it, all three checked models read
+    /// the repository before they voted.
+    pub const READ_TOOLS_SENTENCE: &'static str = "You can read the repository at the reviewed commit with the read_file, glob_search and grep_search tools. Before you vote, use them to check what the diff alone cannot show, such as the callers of changed functions, the definitions the diff relies on, and the existing tests. You have a limited number of tool turns, so read only what you need.";
+
+    /// System prompt for the per-model vote phase when the voting models may
+    /// read the repository with quorum's read tools (`review.tools = read`,
+    /// #388): [`Self::review_system`] followed by
+    /// [`Self::READ_TOOLS_SENTENCE`] on a new line.
+    ///
+    /// The vote without tools keeps [`Self::review_system`], and the
+    /// moderator keeps [`Self::synthesis_system`].
+    pub fn review_tools_system() -> String {
+        format!("{}\n{}", Self::review_system(), Self::READ_TOOLS_SENTENCE)
+    }
+
     /// Generates the user prompt for the per-model vote phase.
     ///
     /// The response must end with a `VERDICT: APPROVE` or `VERDICT: REJECT`
@@ -176,6 +195,23 @@ mod tests {
         assert!(focus_pos < diff_pos);
     }
 
+    // #388: the vote with read tools gets the vote's system prompt with the
+    // read-tools sentence after it, and nothing else changes.
+    #[test]
+    fn test_review_tools_system_is_review_system_and_read_tools_sentence() {
+        let system = ReviewPromptTemplate::review_tools_system();
+        assert_eq!(
+            system,
+            format!(
+                "{}\n{}",
+                ReviewPromptTemplate::review_system(),
+                ReviewPromptTemplate::READ_TOOLS_SENTENCE
+            )
+        );
+        assert!(!ReviewPromptTemplate::review_system().contains("read_file"));
+        assert!(!ReviewPromptTemplate::synthesis_system().contains("read_file"));
+    }
+
     #[test]
     fn test_review_prompt_contains_material_and_instructions() {
         let material = ReviewPromptTemplate::build_material("diff --git a b", None, None);
@@ -196,6 +232,7 @@ mod tests {
         let material = ReviewPromptTemplate::build_material("diff --git a b", None, None);
         for text in [
             ReviewPromptTemplate::review_system().to_string(),
+            ReviewPromptTemplate::review_tools_system(),
             ReviewPromptTemplate::review_prompt(&material),
         ] {
             let examples: Vec<ReviewVerdict> = text

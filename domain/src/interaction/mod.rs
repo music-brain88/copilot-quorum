@@ -68,11 +68,15 @@ pub enum InteractionForm {
     ///
     /// Uses: `SessionMode` (consensus + strategy)
     Discuss,
-    /// Multi-model quorum review of a diff/PR — read-only, no tool use, no HiL.
+    /// Multi-model quorum review of a diff/PR — read-only, no HiL.
     ///
-    /// Uses: `ModelConfig` (`review` + `moderator`) directly; no planning or
-    /// tool-use loop, so it needs neither `AgentPolicy` nor `ExecutionParams`.
-    /// See RFC Discussion #304 D2.
+    /// Uses: `ModelConfig` (`review` + `moderator`) directly; no planning, so
+    /// it needs neither `AgentPolicy` nor `ExecutionParams`. By default
+    /// (`review.tools = none`) the votes use no tools. With
+    /// `review.tools = read` (#388) each voting model may read the repository
+    /// with quorum's read-only tools in a tool-use loop, whose turn limit is
+    /// the review's own input (`RunReviewInput::max_tool_turns`), not
+    /// `ExecutionParams`. See RFC Discussion #304 D2.
     Review,
 }
 
