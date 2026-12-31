@@ -267,6 +267,109 @@ fn lookup_passed_tools(policies: &PermissionPolicies, session_id: &str) -> Optio
         .cloned()
 }
 
+/// Routing table: session id -> sender of that session's channel.
+type RouteTable = std::sync::RwLock<HashMap<String, mpsc::UnboundedSender<RoutedMessage>>>;
+
+/// In-flight `session.create` calls: request id -> route sender that the
+/// reader loop moves into the [`RouteTable`] when the response arrives.
+type PendingCreationTable = std::sync::RwLock<HashMap<u64, mpsc::UnboundedSender<RoutedMessage>>>;
+
+/// Remove a session's route and empty its passed-tools list.
+///
+/// The one cleanup of a session's rows, shared by
+/// [`MessageRouter::deregister_session`] and [`SessionRowsGuard`].
+fn remove_session_rows(routes: &RouteTable, policies: &PermissionPolicies, session_id: &str) {
+    let mut routes = routes.write().unwrap_or_else(|e| e.into_inner());
+    if routes.remove(session_id).is_some() {
+        debug!("Router: deregistered session {}", session_id);
+    }
+    clear_passed_tools(policies, session_id);
+}
+
+/// Drop guard that cleans up a new session's rows when
+/// [`MessageRouter::create_session`] stops before it hands the session to a
+/// [`SessionChannel`] (#390).
+///
+/// `create_session` places it as soon as it learns the session id, before it
+/// sends the permission setup request (`setRequired` or `setApproveAll`).
+/// If the future is dropped while that request is in flight (a vote task
+/// aborted by `JoinSet::abort_all`, for example), or the setup fails, the
+/// guard does what [`MessageRouter::deregister_session`] does: it removes
+/// the session's route and empties its passed-tools list.
+///
+/// `create_session` disarms it after building the [`SessionChannel`] and
+/// before returning it; from then on the channel's `Drop` cleans up. The
+/// order (build, disarm, return) leaves no moment in which neither owns the
+/// cleanup.
+///
+/// **Gap not covered:** the reader loop registers the route when it
+/// processes the `session.create` response, before `create_session` receives
+/// that response. If the future is dropped in between, `create_session` does
+/// not yet know the session id, so no guard exists. What stays is the
+/// session's route, whose receiver is gone: events for the session are
+/// dropped, and a `tool.call` for it is sent into the closed channel instead
+/// of being rejected. No passed-tools row exists yet. The route stays until
+/// the reader loop ends.
+struct SessionRowsGuard<'a> {
+    routes: &'a RouteTable,
+    policies: &'a PermissionPolicies,
+    session_id: &'a str,
+    armed: bool,
+}
+
+impl<'a> SessionRowsGuard<'a> {
+    fn new(routes: &'a RouteTable, policies: &'a PermissionPolicies, session_id: &'a str) -> Self {
+        Self {
+            routes,
+            policies,
+            session_id,
+            armed: true,
+        }
+    }
+
+    /// Stop the guard from cleaning up. Call only after the
+    /// [`SessionChannel`] that takes over the cleanup has been built.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SessionRowsGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            remove_session_rows(self.routes, self.policies, self.session_id);
+        }
+    }
+}
+
+/// Drop guard that removes a `session.create` call's row from the
+/// [`PendingCreationTable`] when [`MessageRouter::create_session`] stops
+/// before it receives the response (#390).
+///
+/// Without it, a future dropped while waiting for the response would leave
+/// the row behind, and the reader loop would later move the row's sender
+/// into the route table: a route with no receiver.
+///
+/// The removal does nothing when the row is already gone. The reader loop
+/// removes the row when the response arrives, before it delivers the
+/// response, so once `create_session` holds the response, dropping this
+/// guard is a no-op. The guard only helps when the dropped side removes the
+/// row before the reader loop takes it; see [`SessionRowsGuard`] for the gap
+/// after that.
+struct PendingCreationGuard<'a> {
+    pending: &'a PendingCreationTable,
+    request_id: u64,
+}
+
+impl Drop for PendingCreationGuard<'_> {
+    fn drop(&mut self) {
+        self.pending
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.request_id);
+    }
+}
+
 /// A message routed to a specific session's channel.
 ///
 /// The background reader task classifies every incoming JSON-RPC message
@@ -1645,45 +1748,33 @@ impl MessageRouter {
                 .unwrap_or_else(|e| e.into_inner());
             pending.insert(request_id, tx);
         }
+        // Reclaims the pre-registered tx if we stop before the response
+        // arrives: on timeout, on a failed request, or when this future is
+        // dropped (#390).
+        let creation_guard = PendingCreationGuard {
+            pending: &self.pending_session_creations,
+            request_id,
+        };
 
         let response =
             match tokio::time::timeout(SESSION_CREATE_TIMEOUT, self.request(&request)).await {
                 Ok(res) => res,
                 Err(_) => {
-                    // Timeout: reclaim the pre-registered tx so it doesn't leak.
-                    let mut pending = self
-                        .pending_session_creations
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner());
-                    pending.remove(&request_id);
+                    // Timeout: `creation_guard` reclaims the pre-registered tx.
                     return Err(CopilotError::Timeout(
                         "session.create timed out waiting for response".into(),
                     ));
                 }
             };
-        let response = match response {
-            Ok(r) => r,
-            Err(e) => {
-                let mut pending = self
-                    .pending_session_creations
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                pending.remove(&request_id);
-                return Err(e);
-            }
-        };
+        // On a failed request, `creation_guard` reclaims the pre-registered tx.
+        let response = response?;
+
+        // The reader loop removed the pre-registered tx before delivering the
+        // response (and moved it into the route table if the response carries
+        // a sessionId), so dropping the guard here is defensive only.
+        drop(creation_guard);
 
         if let Some(err) = response.error {
-            // Reader loop didn't register the route (no result.sessionId on
-            // error), but defensively clean up in case the race went the
-            // other way.
-            {
-                let mut pending = self
-                    .pending_session_creations
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                pending.remove(&request_id);
-            }
             // Copilot CLI surfaces unknown / deprecated model names as
             // messages like `Model "gemini-3.1-pro-preview" is not available`.
             // Surface a dedicated variant so the caller can show a clear
@@ -1703,6 +1794,12 @@ impl MessageRouter {
         let result: CreateSessionResult = serde_json::from_value(result_value)?;
         let session_id = result.session_id;
         debug!("Router: session created: {}", session_id);
+
+        // From here until the SessionChannel exists, this guard cleans up the
+        // session's route (and passed-tools list) if we fail or are dropped
+        // (#390).
+        let rows_guard =
+            SessionRowsGuard::new(&self.routes, &self.permission_policies, &session_id);
 
         // Copilot CLI 1.0.65+ starts sessions with permission request
         // events disabled, so custom-tool calls are denied outright
@@ -1732,7 +1829,7 @@ impl MessageRouter {
                     .ok();
                 if let Err(e) = check_set_required_outcome(&session_id, outcome) {
                     warn!("Router: {}", e);
-                    self.deregister_session(&session_id);
+                    // `rows_guard` removes the route and empties the list.
                     return Err(e);
                 }
                 debug!("Router: permissions.setRequired enabled ({})", session_id);
@@ -1753,6 +1850,9 @@ impl MessageRouter {
             conversation_logger: Arc::clone(&self.conversation_logger),
             tool_names: HashMap::new(),
         };
+        // The channel's Drop owns the cleanup now; disarm only after it is
+        // built so that one of the two always does.
+        rows_guard.disarm();
 
         Ok((session_id, channel))
     }
@@ -1989,11 +2089,7 @@ impl MessageRouter {
     /// Automatically called by [`SessionChannel::drop`] — callers do not
     /// normally need to invoke this directly.
     pub fn deregister_session(&self, session_id: &str) {
-        let mut routes = self.routes.write().unwrap_or_else(|e| e.into_inner());
-        if routes.remove(session_id).is_some() {
-            debug!("Router: deregistered session {}", session_id);
-        }
-        clear_passed_tools(&self.permission_policies, session_id);
+        remove_session_rows(&self.routes, &self.permission_policies, session_id);
     }
 }
 
@@ -2916,5 +3012,155 @@ mod tests {
         }
         assert!(chunks.is_empty());
         assert_eq!(text.len(), 0);
+    }
+
+    // ==================== #390: cleanup when session creation is dropped ====================
+
+    fn route_table() -> Arc<RouteTable> {
+        Arc::new(std::sync::RwLock::new(HashMap::new()))
+    }
+
+    fn has_route(routes: &RouteTable, session_id: &str) -> bool {
+        routes.read().unwrap().contains_key(session_id)
+    }
+
+    #[tokio::test]
+    async fn dropped_creation_clears_route_and_passed_tools() {
+        // #390 path A: `create_session` is dropped while it waits for the
+        // `setRequired` response of a session that may use only the passed
+        // tools. The route goes away and the list stays, empty.
+        let routes = route_table();
+        let policies: PermissionPolicies = Arc::new(std::sync::RwLock::new(HashMap::new()));
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let task = tokio::spawn({
+            let routes = Arc::clone(&routes);
+            let policies = Arc::clone(&policies);
+            async move {
+                let session_id = "s".to_string();
+                let (tx, _rx) = mpsc::unbounded_channel();
+                routes.write().unwrap().insert(session_id.clone(), tx);
+                let _guard = SessionRowsGuard::new(&routes, &policies, &session_id);
+                register_passed_tools(&policies, &session_id, vec!["read_file".to_string()]);
+                ready_tx.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        ready_rx.await.unwrap();
+        assert!(has_route(&routes, "s"));
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        assert!(!has_route(&routes, "s"));
+        assert_eq!(lookup_passed_tools(&policies, "s"), Some(vec![]));
+    }
+
+    #[tokio::test]
+    async fn dropped_approve_all_creation_clears_route_without_adding_a_policy() {
+        // #390 path A for the other kinds: dropped while waiting for the
+        // `setApproveAll` response. The route goes away, and the session
+        // keeps the default policy (no row is added).
+        let routes = route_table();
+        let policies: PermissionPolicies = Arc::new(std::sync::RwLock::new(HashMap::new()));
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let task = tokio::spawn({
+            let routes = Arc::clone(&routes);
+            let policies = Arc::clone(&policies);
+            async move {
+                let session_id = "s".to_string();
+                let (tx, _rx) = mpsc::unbounded_channel();
+                routes.write().unwrap().insert(session_id.clone(), tx);
+                let _guard = SessionRowsGuard::new(&routes, &policies, &session_id);
+                ready_tx.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        ready_rx.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        assert!(!has_route(&routes, "s"));
+        assert!(lookup_passed_tools(&policies, "s").is_none());
+    }
+
+    #[tokio::test]
+    async fn disarmed_guard_leaves_rows_to_the_session_channel() {
+        // After `create_session` has built the SessionChannel and disarmed
+        // the guard, a drop of the task does not clean up: the channel's
+        // Drop owns the cleanup from then on.
+        let routes = route_table();
+        let policies: PermissionPolicies = Arc::new(std::sync::RwLock::new(HashMap::new()));
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let task = tokio::spawn({
+            let routes = Arc::clone(&routes);
+            let policies = Arc::clone(&policies);
+            async move {
+                let session_id = "s".to_string();
+                let (tx, _rx) = mpsc::unbounded_channel();
+                routes.write().unwrap().insert(session_id.clone(), tx);
+                let guard = SessionRowsGuard::new(&routes, &policies, &session_id);
+                register_passed_tools(&policies, &session_id, vec!["read_file".to_string()]);
+                guard.disarm();
+                ready_tx.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        ready_rx.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        assert!(has_route(&routes, "s"));
+        assert_eq!(
+            lookup_passed_tools(&policies, "s"),
+            Some(vec!["read_file".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_creation_reclaims_pending_session_creation() {
+        // #390 path B: `create_session` is dropped while it waits for the
+        // `session.create` response, before the reader loop has taken the
+        // pre-registered tx. The row goes away, so a late response finds no
+        // tx and registers no route. Other calls' rows stay.
+        let pending: Arc<PendingCreationTable> = Arc::new(std::sync::RwLock::new(HashMap::new()));
+        let (other_tx, _other_rx) = mpsc::unbounded_channel();
+        pending.write().unwrap().insert(2, other_tx);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let task = tokio::spawn({
+            let pending = Arc::clone(&pending);
+            async move {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                pending.write().unwrap().insert(1, tx);
+                let _guard = PendingCreationGuard {
+                    pending: &pending,
+                    request_id: 1,
+                };
+                ready_tx.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        ready_rx.await.unwrap();
+        assert!(pending.read().unwrap().contains_key(&1));
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        let pending = pending.read().unwrap();
+        assert!(!pending.contains_key(&1));
+        assert!(pending.contains_key(&2));
+    }
+
+    #[test]
+    fn pending_creation_guard_is_a_no_op_once_the_reader_took_the_row() {
+        // The reader loop removes the row before delivering the response;
+        // dropping the guard afterwards changes nothing.
+        let pending: PendingCreationTable = std::sync::RwLock::new(HashMap::new());
+        let (other_tx, _other_rx) = mpsc::unbounded_channel();
+        pending.write().unwrap().insert(2, other_tx);
+        drop(PendingCreationGuard {
+            pending: &pending,
+            request_id: 1,
+        });
+        let pending = pending.read().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending.contains_key(&2));
     }
 }
