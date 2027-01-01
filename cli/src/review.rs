@@ -391,6 +391,8 @@ trait ReviewSources {
     async fn pr_head_commit(&self, pr: u64) -> std::result::Result<String, String>;
     /// Whether `commit` is in the repository `dir` is in ([`find_commit`]).
     async fn find_commit(&self, dir: &str, commit: &str) -> CommitPresence;
+    /// The work tree `dir` is in, if any ([`work_tree`]).
+    async fn work_tree(&self, dir: &str) -> WorkTree;
     /// Write the tree of `commit`, from the repository `dir` is in, into the
     /// empty directory `dest` ([`extract_commit_tree`]).
     async fn extract_tree(
@@ -413,6 +415,18 @@ enum CommitPresence {
     /// git read the repository, and the commit is not in it.
     Missing,
     /// The repository could not be read, with the reason.
+    Unavailable(String),
+}
+
+/// The work tree a directory is in (#409).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkTree {
+    /// The directory is in a work tree, with its root as git printed it.
+    Root(std::path::PathBuf),
+    /// The directory is in a repository with no work tree: a `.git`
+    /// directory or a bare repository.
+    None,
+    /// git could not tell, with the reason.
     Unavailable(String),
 }
 
@@ -463,6 +477,10 @@ impl ReviewSources for GhGitSources {
 
     async fn find_commit(&self, dir: &str, commit: &str) -> CommitPresence {
         find_commit(dir, commit).await
+    }
+
+    async fn work_tree(&self, dir: &str) -> WorkTree {
+        work_tree(dir).await
     }
 
     async fn extract_tree(
@@ -533,7 +551,26 @@ async fn extract_pr_head<S: ReviewSources>(
             "working directory:",
         ),
     };
-    let snapshot = snapshot.insert(PrTreeSnapshot::create(pr, working_dir)?);
+    // The temp dir goes neither in the working directory nor in the work tree
+    // it is in (#409). One that cannot be read could hold the temp dir, so
+    // the review stops rather than check the working directory alone.
+    let work_tree = match sources.work_tree(working_dir).await {
+        WorkTree::Root(root) => Some(root),
+        WorkTree::None => None,
+        WorkTree::Unavailable(reason) => anyhow::bail!(
+            "could not read the work tree of the working directory, which the temp dir for the \
+             tree of the head commit of PR #{pr} must be outside of for --tools read: {reason}\n\
+             \x20 {:<19}{working_dir}\n\
+             To fix it, pass a directory of a git repository that has the commit as -w, or pass \
+             --tools none to review the diff without tools",
+            "working directory:",
+        ),
+    };
+    let snapshot = snapshot.insert(PrTreeSnapshot::create(
+        pr,
+        working_dir,
+        work_tree.as_deref(),
+    )?);
     sources
         .extract_tree(working_dir, &commit, snapshot.path())
         .await
@@ -557,8 +594,12 @@ async fn extract_pr_head<S: ReviewSources>(
 
 /// The temp dir a `--pr` review with read tools extracts the tree of the PR's
 /// head commit into and roots the read tools at (#400):
-/// `<system temp dir>/copilot-quorum-pr<N>-<6 random characters>`, closed to
-/// other users. It takes as much disk as the tree, with no limit.
+/// `<system temp dir>/copilot-quorum-pr<N>-<6 random characters>`, made with
+/// the permission bits `0700` (only its owner can read and write it). Only
+/// the permission bits are set: ACLs are neither checked nor changed, as for
+/// the log directory, so an ACL of the system temp dir that passes on access
+/// to new directories can let other users read the tree (#409). It takes as
+/// much disk as the tree, with no limit.
 ///
 /// [`run_with_sources`] removes it with [`PrTreeSnapshot::remove`] before
 /// `run` returns. A review killed by a signal can leave it behind.
@@ -569,17 +610,18 @@ struct PrTreeSnapshot {
 }
 
 impl PrTreeSnapshot {
-    fn create(pr: u64, working_dir: &str) -> Result<Self> {
+    fn create(pr: u64, working_dir: &str, work_tree: Option<&std::path::Path>) -> Result<Self> {
         use std::os::unix::fs::PermissionsExt;
         let cannot = |reason: String| {
             anyhow::anyhow!(
                 "could not create a temp dir for the tree of the head commit of PR #{pr}, which \
                  --tools read needs: {reason}\n\
-                 To fix it, set TMPDIR to a writable directory outside the working directory, or \
-                 pass --tools none to review the diff without tools"
+                 To fix it, set TMPDIR to a writable directory outside the working directory and \
+                 the work tree it is in, or pass --tools none to review the diff without tools"
             )
         };
-        let parent = snapshot_parent(&std::env::temp_dir(), working_dir).map_err(cannot)?;
+        let parent =
+            snapshot_parent(&std::env::temp_dir(), working_dir, work_tree).map_err(cannot)?;
         let prefix = format!("copilot-quorum-pr{}-", pr);
         let dir = tempfile::Builder::new()
             .prefix(&prefix)
@@ -619,25 +661,40 @@ impl PrTreeSnapshot {
 /// The directory the temp dir of a PR's tree goes in (#400): the system's
 /// temp dir (`temp_dir`, which is `TMPDIR` when set), made absolute and
 /// canonical — a relative `TMPDIR` is resolved against the current directory
-/// — and never inside the working directory, which the review must not
-/// write to.
+/// — and never inside the working directory or the work tree it is in
+/// (`work_tree`, the root of that work tree), which the review must not
+/// write to (#409). With no work tree (a `.git` directory, a bare
+/// repository), the working directory alone is checked.
 fn snapshot_parent(
     temp_dir: &std::path::Path,
     working_dir: &str,
+    work_tree: Option<&std::path::Path>,
 ) -> std::result::Result<std::path::PathBuf, String> {
     let parent = std::fs::canonicalize(temp_dir)
         .map_err(|e| format!("the temp dir {} cannot be used: {}", temp_dir.display(), e))?;
-    // A working directory that does not resolve contains nothing.
-    let working_dir =
-        std::fs::canonicalize(working_dir).or_else(|_| std::path::absolute(working_dir));
-    if let Ok(working_dir) = working_dir
-        && parent.starts_with(&working_dir)
-    {
+    // `dir`, resolved, when it holds `parent`. A directory that does not
+    // resolve contains nothing.
+    let holding = |dir: &std::path::Path| {
+        std::fs::canonicalize(dir)
+            .or_else(|_| std::path::absolute(dir))
+            .ok()
+            .filter(|dir| parent.starts_with(dir))
+    };
+    if let Some(working_dir) = holding(std::path::Path::new(working_dir)) {
         return Err(format!(
             "the temp dir {} is inside the working directory {}; set TMPDIR to an absolute \
              path outside it",
             parent.display(),
             working_dir.display()
+        ));
+    }
+    if let Some(root) = work_tree.and_then(holding) {
+        return Err(format!(
+            "the temp dir {} is inside the work tree {} of the working directory {}; set TMPDIR \
+             to an absolute path outside that work tree",
+            parent.display(),
+            root.display(),
+            working_dir
         ));
     }
     Ok(parent)
@@ -677,6 +734,56 @@ async fn find_commit(dir: &str, commit: &str) -> CommitPresence {
         // repository at all (not a repository, no such directory).
         Ok(output) if output.stderr.is_empty() => CommitPresence::Missing,
         Ok(output) => CommitPresence::Unavailable(one_line(&output.stderr)),
+    }
+}
+
+/// The work tree `dir` is in (#409): its root when `dir` is in one, and
+/// [`WorkTree::None`] when `dir` is in a repository with no work tree (a
+/// `.git` directory, a bare repository). Reads only.
+async fn work_tree(dir: &str) -> WorkTree {
+    // `true` in a work tree, `false` in a `.git` directory or a bare
+    // repository; git exits with 0 on both.
+    let inside = match git_command(dir, &["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .await
+    {
+        Err(e) => return WorkTree::Unavailable(format!("failed to run `git`: {}", e)),
+        Ok(output) if !output.status.success() => {
+            return WorkTree::Unavailable(format!(
+                "`git rev-parse --is-inside-work-tree` failed: {}",
+                one_line(&output.stderr)
+            ));
+        }
+        Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_string(),
+    };
+    match inside.as_str() {
+        "true" => {}
+        "false" => return WorkTree::None,
+        _ => {
+            return WorkTree::Unavailable(format!(
+                "`git rev-parse --is-inside-work-tree` printed {:?}",
+                inside
+            ));
+        }
+    }
+    match git_command(dir, &["rev-parse", "--show-toplevel"])
+        .output()
+        .await
+    {
+        Err(e) => WorkTree::Unavailable(format!("failed to run `git`: {}", e)),
+        Ok(output) if !output.status.success() => WorkTree::Unavailable(format!(
+            "`git rev-parse --show-toplevel` failed: {}",
+            one_line(&output.stderr)
+        )),
+        Ok(output) => {
+            use std::os::unix::ffi::OsStrExt;
+            let root = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+            if root.is_empty() {
+                WorkTree::Unavailable("`git rev-parse --show-toplevel` printed nothing".to_string())
+            } else {
+                WorkTree::Root(std::ffi::OsStr::from_bytes(root).into())
+            }
+        }
     }
 }
 
@@ -729,15 +836,11 @@ async fn extract_commit_tree(
             ));
         }
     }
-    for entry in entries
-        .iter()
-        .filter(|e| e.kind == TreeEntryKind::Submodule)
-    {
-        let path = dest.join(&entry.path);
-        tokio::fs::create_dir_all(&path)
-            .await
-            .map_err(|e| format!("failed to create {}: {}", path.display(), e))?;
-    }
+    // Every directory before the first link (#409): a directory made after a
+    // link could go through it — on a file system that ignores letter case,
+    // a link `A` is also the directory `a` of a path `a/b`, which passes the
+    // check above.
+    create_tree_dirs(dest, &entries).await?;
     // Symbolic links last: no link exists while the files are written.
     let blobs: Vec<&TreeEntry> = entries
         .iter()
@@ -745,6 +848,29 @@ async fn extract_commit_tree(
         .chain(entries.iter().filter(|e| e.kind == TreeEntryKind::Symlink))
         .collect();
     write_blobs(dir, dest, &blobs).await
+}
+
+/// Create every directory of `entries` under `dest`: each submodule's, and
+/// the parent of each file and symbolic link. [`read_blobs`] makes no
+/// directory, so this runs before it, while no link exists yet (#409).
+async fn create_tree_dirs(
+    dest: &std::path::Path,
+    entries: &[TreeEntry],
+) -> std::result::Result<(), String> {
+    let dirs: std::collections::BTreeSet<&std::path::Path> = entries
+        .iter()
+        .filter_map(|e| match e.kind {
+            TreeEntryKind::Submodule => Some(e.path.as_path()),
+            _ => e.path.parent(),
+        })
+        .collect();
+    for dir in dirs {
+        let path = dest.join(dir);
+        tokio::fs::create_dir_all(&path)
+            .await
+            .map_err(|e| format!("failed to create {}: {}", path.display(), e))?;
+    }
+    Ok(())
 }
 
 /// The files of the tree of `commit`, with paths from the tree's root.
@@ -842,12 +968,29 @@ async fn write_blobs(
     dest: &std::path::Path,
     entries: &[&TreeEntry],
 ) -> std::result::Result<(), String> {
-    use tokio::io::AsyncWriteExt;
     if entries.is_empty() {
         return Ok(());
     }
-    let mut child = git_command(dir, &["cat-file", "--batch"])
-        .env(NO_LAZY_FETCH, "1")
+    let mut command = git_command(dir, &["cat-file", "--batch"]);
+    command.env(NO_LAZY_FETCH, "1");
+    run_cat_file(command, dest, entries).await
+}
+
+/// How much of the stderr of `git cat-file --batch` the extraction keeps for
+/// its error message (#409): the first 64 KiB. The rest is read and dropped,
+/// so a flood of stderr takes no memory.
+const CAT_FILE_STDERR_LIMIT: usize = 64 * 1024;
+
+/// Run `command`, a `git cat-file --batch`, with the objects of `entries`
+/// on its stdin, and write each blob it answers to its entry's path under
+/// `dest`. Any command that answers like it works, so tests pass a shell.
+async fn run_cat_file(
+    mut command: tokio::process::Command,
+    dest: &std::path::Path,
+    entries: &[&TreeEntry],
+) -> std::result::Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -864,20 +1007,26 @@ async fn write_blobs(
     let writer = tokio::spawn(async move {
         let _ = stdin.write_all(&request).await;
     });
+    // Read from another task too, while stdout is read (#409): a git that
+    // filled the pipe of stderr would stop answering on stdout.
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let stderr = tokio::spawn(read_capped(stderr, CAT_FILE_STDERR_LIMIT));
     let mut stdout = tokio::io::BufReader::new(child.stdout.take().expect("stdout is piped"));
     let written = read_blobs(&mut stdout, dest, entries).await;
     if written.is_err() {
+        // Stopped before it is waited for: git may be waiting to write an
+        // answer that is no longer read.
         let _ = child.start_kill();
     }
     drop(stdout);
-    let output = child.wait_with_output().await;
+    let status = child.wait().await;
     let _ = writer.await;
-    let stderr = output
-        .as_ref()
-        .map(|o| one_line(&o.stderr))
+    let stderr = stderr
+        .await
+        .map(|bytes| one_line(&bytes))
         .unwrap_or_default();
-    match (written, output) {
-        (Ok(()), Ok(output)) if output.status.success() => Ok(()),
+    match (written, status) {
+        (Ok(()), Ok(status)) if status.success() => Ok(()),
         (Ok(()), Ok(_)) => Err(format!("`git cat-file --batch` failed: {}", stderr)),
         (Ok(()), Err(e)) => Err(format!("failed to wait for `git cat-file`: {}", e)),
         (Err(reason), _) if stderr.is_empty() => Err(reason),
@@ -885,8 +1034,35 @@ async fn write_blobs(
     }
 }
 
+/// Read `reader` to its end, keeping its first `limit` bytes and dropping
+/// the rest.
+async fn read_capped<R>(mut reader: R, limit: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => return kept,
+            Ok(n) => {
+                let room = limit.saturating_sub(kept.len());
+                kept.extend_from_slice(&buf[..n.min(room)]);
+            }
+        }
+    }
+}
+
+/// The largest blob of a symbolic link the extraction reads (#409): 4096
+/// bytes, Linux's `PATH_MAX`, the most Linux takes as a link's target. The
+/// target is read into memory to make the link, so a larger blob fails
+/// before it is read; making the link would fail anyway.
+const SYMLINK_TARGET_LIMIT: u64 = 4096;
+
 /// Read the answers of `git cat-file --batch` to the objects of `entries`,
-/// in order, and write each blob to its entry's path under `dest`.
+/// in order, and write each blob to its entry's path under `dest`. It makes
+/// no directory: [`create_tree_dirs`] has made them, and a file or link
+/// whose parent is missing fails (#409).
 async fn read_blobs<R>(
     stdout: &mut R,
     dest: &std::path::Path,
@@ -924,14 +1100,17 @@ where
         };
         let path = dest.join(&entry.path);
         let write_error = |e: std::io::Error| format!("failed to write {}: {}", path.display(), e);
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(write_error)?;
-        }
         let mut content = (&mut *stdout).take(size);
         let read = match entry.kind {
             TreeEntryKind::Symlink => {
+                if size > SYMLINK_TARGET_LIMIT {
+                    return Err(format!(
+                        "the symbolic link {} has a target of {} bytes, over the limit of {} bytes",
+                        entry.path.display(),
+                        size,
+                        SYMLINK_TARGET_LIMIT
+                    ));
+                }
                 let mut target = Vec::new();
                 let read = content.read_to_end(&mut target).await.map_err(read_error)?;
                 tokio::fs::symlink(std::ffi::OsStr::from_bytes(&target), &path)
@@ -996,12 +1175,19 @@ const GIT_REPO_LOCAL_ENV: [&str; 15] = [
     "GIT_COMMON_DIR",
 ];
 
-/// `git -C <dir> <args>` without [`GIT_REPO_LOCAL_ENV`], so `-C <dir>` alone
-/// decides which repository and work tree git reads. Every `git` call of
-/// `review` goes through here.
+/// `git --no-replace-objects -C <dir> <args>` without [`GIT_REPO_LOCAL_ENV`],
+/// so `-C <dir>` alone decides which repository and work tree git reads.
+/// Every `git` call of `review` goes through here. `--no-replace-objects`
+/// keeps the repository's replace refs (`git replace`) from putting other
+/// objects in the place of the commit's (#409): the extracted tree is the
+/// commit's own, the one the PR's diff on GitHub is of.
 fn git_command(dir: &str, args: &[&str]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("git");
-    command.arg("-C").arg(dir).args(args);
+    command
+        .arg("--no-replace-objects")
+        .arg("-C")
+        .arg(dir)
+        .args(args);
     for var in GIT_REPO_LOCAL_ENV {
         command.env_remove(var);
     }
@@ -1878,15 +2064,16 @@ mod tests {
         assert_eq!(one_line(b""), "");
     }
 
-    /// What [`StubSources`] answers for the two git lookups (#400).
+    /// What [`StubSources`] answers for the git lookups (#400, #409).
     enum StubGit {
-        /// The real lookups ([`find_commit`] and [`extract_commit_tree`]) on
-        /// the working directory.
+        /// The real lookups ([`find_commit`], [`work_tree`] and
+        /// [`extract_commit_tree`]) on the working directory.
         Real,
         /// Fixed answers. The extraction writes one file before it returns
         /// `extract`, so a failed one leaves a partial tree behind.
         Fixed {
             commit: CommitPresence,
+            work_tree: WorkTree,
             extract: std::result::Result<(), String>,
         },
     }
@@ -1919,6 +2106,7 @@ mod tests {
                 diff_error: None,
                 git: StubGit::Fixed {
                     commit: CommitPresence::Present(PR_HEAD.into()),
+                    work_tree: WorkTree::Root("/tmp/pr-head".into()),
                     extract: Ok(()),
                 },
                 calls: Mutex::new(Vec::new()),
@@ -1937,6 +2125,13 @@ mod tests {
         fn with_commit(mut self, presence: CommitPresence) -> Self {
             if let StubGit::Fixed { commit, .. } = &mut self.git {
                 *commit = presence;
+            }
+            self
+        }
+
+        fn with_work_tree(mut self, answer: WorkTree) -> Self {
+            if let StubGit::Fixed { work_tree, .. } = &mut self.git {
+                *work_tree = answer;
             }
             self
         }
@@ -1993,6 +2188,17 @@ mod tests {
             match &self.git {
                 StubGit::Real => find_commit(dir, commit_id).await,
                 StubGit::Fixed { commit, .. } => commit.clone(),
+            }
+        }
+
+        async fn work_tree(&self, dir: &str) -> WorkTree {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("work_tree {}", dir));
+            match &self.git {
+                StubGit::Real => work_tree(dir).await,
+                StubGit::Fixed { work_tree, .. } => work_tree.clone(),
             }
         }
 
@@ -2131,6 +2337,7 @@ mod tests {
             vec![
                 "pr_head_commit 392".to_string(),
                 format!("find_commit /tmp/pr-head {}", PR_HEAD),
+                "work_tree /tmp/pr-head".to_string(),
                 format!("extract_tree /tmp/pr-head {}", PR_HEAD),
                 "pr_diff 392".to_string(),
                 "pr_head_commit 392".to_string(),
@@ -2626,6 +2833,7 @@ mod tests {
                 vec![
                     "pr_head_commit 392".to_string(),
                     format!("find_commit /tmp/pr-head {}", PR_HEAD),
+                    "work_tree /tmp/pr-head".to_string(),
                     format!("extract_tree /tmp/pr-head {}", PR_HEAD),
                     "pr_diff 392".to_string(),
                     "pr_head_commit 392".to_string(),
@@ -2672,7 +2880,16 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(args, vec!["-C", "/tmp/pr-head", "rev-parse", "HEAD"]);
+        assert_eq!(
+            args,
+            vec![
+                "--no-replace-objects",
+                "-C",
+                "/tmp/pr-head",
+                "rev-parse",
+                "HEAD"
+            ]
+        );
     }
 
     // ---- #400: the real git lookups and the extracted tree ----
@@ -3077,25 +3294,25 @@ mod tests {
         let work_dir = work.path().to_str().unwrap();
         let canonical_temp = std::fs::canonicalize(temp.path()).unwrap();
         assert_eq!(
-            snapshot_parent(temp.path(), work_dir),
+            snapshot_parent(temp.path(), work_dir, None),
             Ok(canonical_temp.clone())
         );
         // A temp dir inside the working directory (or the directory itself)
         // is refused.
         let inner = work.path().join("tmp");
         std::fs::create_dir(&inner).unwrap();
-        let err = snapshot_parent(&inner, work_dir).unwrap_err();
+        let err = snapshot_parent(&inner, work_dir, None).unwrap_err();
         assert!(err.contains("TMPDIR"), "{}", err);
-        assert!(snapshot_parent(work.path(), work_dir).is_err());
+        assert!(snapshot_parent(work.path(), work_dir, None).is_err());
         // A relative temp dir is resolved against the current directory:
         // with the current directory as the working directory, it is inside.
         let cwd = std::env::current_dir().unwrap();
-        assert!(snapshot_parent(std::path::Path::new("."), cwd.to_str().unwrap()).is_err());
-        let parent = snapshot_parent(std::path::Path::new("."), work_dir).unwrap();
+        assert!(snapshot_parent(std::path::Path::new("."), cwd.to_str().unwrap(), None).is_err());
+        let parent = snapshot_parent(std::path::Path::new("."), work_dir, None).unwrap();
         assert!(parent.is_absolute(), "{}", parent.display());
         // A working directory that does not exist contains nothing.
         assert_eq!(
-            snapshot_parent(temp.path(), "/nonexistent-400/pr-head"),
+            snapshot_parent(temp.path(), "/nonexistent-400/pr-head", None),
             Ok(canonical_temp)
         );
     }
@@ -3456,5 +3673,263 @@ mod tests {
             ]
         );
         assert!(sources.extracted_to().is_empty());
+    }
+
+    // ---- #409: the review of PR #409 ----
+
+    const BLOB_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BLOB_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn test_entry(kind: TreeEntryKind, object: &str, path: &str) -> TreeEntry {
+        TreeEntry {
+            kind,
+            object: object.to_string(),
+            path: std::path::PathBuf::from(path),
+        }
+    }
+
+    /// The answer of `git cat-file --batch` for a blob with `content`.
+    fn cat_file_answer(object: &str, content: &[u8]) -> Vec<u8> {
+        let mut answer = format!("{} blob {}\n", object, content.len()).into_bytes();
+        answer.extend_from_slice(content);
+        answer.push(b'\n');
+        answer
+    }
+
+    // #409 (T1): every directory is made before the first symbolic link, and
+    // making a link makes no directory. On a file system that ignores letter
+    // case, a link `A` to a directory outside the tree and a link
+    // `a/payload` pass the check of paths under a link, and making `a/`
+    // after `A` would go through `A` and put `payload` outside the tree.
+    // Linux tells the cases apart, so the same name `A` stands for both here,
+    // and the write stage is called without that check, which refuses them.
+    #[tokio::test]
+    async fn no_directory_is_made_through_a_link_so_nothing_is_written_outside_the_tree() {
+        use std::os::unix::ffi::OsStrExt;
+        let dest = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let entries = vec![
+            test_entry(TreeEntryKind::Symlink, BLOB_A, "A"),
+            test_entry(TreeEntryKind::Symlink, BLOB_B, "A/payload"),
+        ];
+        let mut answers = cat_file_answer(BLOB_A, outside.path().as_os_str().as_bytes());
+        answers.extend(cat_file_answer(BLOB_B, b"anything"));
+        let mut reader = std::io::Cursor::new(answers);
+        let blobs: Vec<&TreeEntry> = entries.iter().collect();
+        let written = async {
+            create_tree_dirs(dest.path(), &entries).await?;
+            read_blobs(&mut reader, dest.path(), &blobs).await
+        }
+        .await;
+        assert!(written.is_err(), "the write stage succeeded");
+        let outside_paths = tree_paths(outside.path());
+        assert!(
+            outside_paths.is_empty(),
+            "written outside the tree: {:?}",
+            outside_paths
+        );
+    }
+
+    // #409 (T2): the extraction reads the commit's own blobs, not what a
+    // replace ref of the repository (`git replace`) puts in their place.
+    #[tokio::test]
+    async fn extraction_does_not_apply_a_replace_ref_of_a_blob() {
+        let repo = test_repo();
+        let r = repo.path();
+        std::fs::write(r.join("a.txt"), "original\n").unwrap();
+        std::fs::write(r.join("b.txt"), "replacement\n").unwrap();
+        let commit = test_commit(r, "a and b");
+        let object = |path: &str| {
+            String::from_utf8(test_git(r, &["rev-parse", &format!("{}:{}", commit, path)]))
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let (a, b) = (object("a.txt"), object("b.txt"));
+        test_git(r, &["replace", &a, &b]);
+        // git itself applies the replace ref.
+        assert_eq!(test_git(r, &["cat-file", "blob", &a]), b"replacement\n");
+
+        let dest = extract_for_test(r, &commit).await;
+        assert_eq!(
+            std::fs::read(dest.path().join("a.txt")).unwrap(),
+            b"original\n"
+        );
+    }
+
+    // #409 (T2): the extraction reads the commit's own tree, not the tree of
+    // the commit a replace ref puts in its place.
+    #[tokio::test]
+    async fn extraction_does_not_apply_a_replace_ref_of_a_commit() {
+        let repo = test_repo();
+        let r = repo.path();
+        std::fs::write(r.join("b.txt"), "b\n").unwrap();
+        let other = test_commit(r, "b");
+        std::fs::remove_file(r.join("b.txt")).unwrap();
+        std::fs::write(r.join("a.txt"), "a\n").unwrap();
+        let commit = test_commit(r, "a instead of b");
+        test_git(r, &["replace", &commit, &other]);
+        // git itself applies the replace ref.
+        assert_eq!(
+            test_git(r, &["ls-tree", "-r", "--name-only", &commit]),
+            b"b.txt\n"
+        );
+
+        let dest = extract_for_test(r, &commit).await;
+        assert_eq!(tree_paths(dest.path()), sorted(&["a.txt"]));
+    }
+
+    // #409 (T3): a symbolic link whose blob is over SYMLINK_TARGET_LIMIT
+    // fails before its bytes are read, so the blob never goes into memory.
+    #[tokio::test]
+    async fn a_symbolic_link_over_the_limit_fails_before_its_blob_is_read() {
+        let dest = tempfile::tempdir().unwrap();
+        let entry = test_entry(TreeEntryKind::Symlink, BLOB_A, "link");
+        let size = SYMLINK_TARGET_LIMIT + 1;
+        let header = format!("{} blob {}\n", BLOB_A, size);
+        let answer = cat_file_answer(BLOB_A, &vec![b'x'; size as usize]);
+        let mut reader = std::io::Cursor::new(answer);
+        let err = read_blobs(&mut reader, dest.path(), &[&entry])
+            .await
+            .unwrap_err();
+        for part in ["link", &size.to_string(), &SYMLINK_TARGET_LIMIT.to_string()] {
+            assert!(err.contains(part), "expected {:?} in: {}", part, err);
+        }
+        assert_eq!(
+            reader.position(),
+            header.len() as u64,
+            "the blob was read: {}",
+            err
+        );
+        assert!(std::fs::symlink_metadata(dest.path().join("link")).is_err());
+    }
+
+    // #409 (T4): the stderr of `git cat-file --batch` is read while its
+    // stdout is, so a git that writes more to stderr than a pipe holds
+    // (e.g. with an inherited GIT_TRACE_PACK_ACCESS) does not stop the
+    // extraction. A shell stands in for git.
+    #[tokio::test]
+    async fn cat_file_stderr_over_a_pipe_does_not_stop_the_extraction() {
+        let dest = tempfile::tempdir().unwrap();
+        let entry = test_entry(TreeEntryKind::File, BLOB_A, "a.txt");
+        let mut command = tokio::process::Command::new("sh");
+        command.arg("-c").arg(format!(
+            "head -c 204800 /dev/zero >&2; printf '%s blob 3\\nabc\\n' {}",
+            BLOB_A
+        ));
+        let written = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_cat_file(command, dest.path(), &[&entry]),
+        )
+        .await
+        .expect("the extraction stopped while the child wrote to stderr");
+        assert_eq!(written, Ok(()));
+        assert_eq!(std::fs::read(dest.path().join("a.txt")).unwrap(), b"abc");
+    }
+
+    // #409 (T4): when an answer cannot be read, the child is stopped before
+    // it is waited for, so a child that keeps running does not stop the
+    // extraction either.
+    #[tokio::test]
+    async fn a_failed_read_stops_the_cat_file_child_before_waiting_for_it() {
+        let dest = tempfile::tempdir().unwrap();
+        let entry = test_entry(TreeEntryKind::File, BLOB_A, "a.txt");
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("printf '%s missing\\n' {}; exec sleep 600", BLOB_A));
+        let written = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_cat_file(command, dest.path(), &[&entry]),
+        )
+        .await
+        .expect("the extraction waited for a child that kept running");
+        let err = written.unwrap_err();
+        assert!(err.contains("missing"), "{}", err);
+        assert!(!dest.path().join("a.txt").exists());
+    }
+
+    // #409 (T9): the temp dir is refused inside the work tree the working
+    // directory is in, not only inside the working directory: with `-w` a
+    // subdirectory, the root of the work tree and another subdirectory are
+    // refused. With `-w` the `.git` directory, which has no work tree, only
+    // `-w` counts, and a temp dir outside the repository is used.
+    #[tokio::test]
+    async fn snapshot_parent_refuses_the_work_tree_of_the_working_directory() {
+        let repo = test_repo();
+        let r = repo.path();
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::create_dir(r.join("other")).unwrap();
+        std::fs::write(r.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(r.join("other/b.rs"), "fn b() {}\n").unwrap();
+        test_commit(r, "a and b");
+
+        let src = r.join("src");
+        let src = src.to_str().unwrap();
+        let root = match work_tree(src).await {
+            WorkTree::Root(root) => root,
+            other => panic!("{} is in a work tree: {:?}", src, other),
+        };
+        for temp in [r.to_path_buf(), r.join("other")] {
+            let err = snapshot_parent(&temp, src, Some(&root)).unwrap_err();
+            assert!(err.contains("work tree"), "{}: {}", temp.display(), err);
+            assert!(err.contains("TMPDIR"), "{}: {}", temp.display(), err);
+        }
+
+        let git_dir = r.join(".git");
+        let git_dir = git_dir.to_str().unwrap();
+        assert_eq!(work_tree(git_dir).await, WorkTree::None);
+        let outside = tempfile::tempdir().unwrap();
+        assert_eq!(
+            snapshot_parent(outside.path(), git_dir, None),
+            Ok(std::fs::canonicalize(outside.path()).unwrap())
+        );
+    }
+
+    // #409 (T9, K5): when the work tree of the working directory cannot be
+    // read, or the temp dir is inside it, the review fails before the tree
+    // is extracted, before the diff is fetched and before any session is
+    // created.
+    #[tokio::test]
+    async fn pr_review_with_read_tools_fails_before_any_session_when_the_work_tree_is_unreadable_or_holds_the_temp_dir()
+     {
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let cases = [
+            (
+                WorkTree::Unavailable("fatal: cannot read the work tree".into()),
+                vec!["/tmp/pr-head", "fatal: cannot read the work tree"],
+            ),
+            (WorkTree::Root(temp.clone()), vec!["work tree", "TMPDIR"]),
+        ];
+        for (answer, parts) in cases {
+            let sources = StubSources::matching().with_work_tree(answer.clone());
+            let gateway = Arc::new(KindRecordingGateway::default());
+            let err = run_stubbed(
+                pr_args(Some(ReviewToolsArg::Read)),
+                review_config(None),
+                gateway.clone(),
+                Arc::new(LocalToolExecutor::new()),
+                &sources,
+            )
+            .await
+            .unwrap_err();
+            assert_pr_tools_error(&err, &parts);
+            assert!(
+                gateway.kinds.lock().unwrap().is_empty(),
+                "{:?}: no session may be created: {:#}",
+                answer,
+                err
+            );
+            assert_eq!(
+                sources.calls(),
+                vec![
+                    "pr_head_commit 392".to_string(),
+                    format!("find_commit /tmp/pr-head {}", PR_HEAD),
+                    "work_tree /tmp/pr-head".to_string(),
+                ],
+                "{:?}",
+                answer
+            );
+        }
     }
 }
