@@ -7,6 +7,11 @@
 //!   checkout give the same results. Git never tracks a path with a `.git`
 //!   component, so no tracked file is left out. Tool arguments that name
 //!   `.git` are refused ([`super::project_root::ProjectRoot::resolve`]).
+//!   The name is compared without regard to ASCII case (`.GIT` and `.Git`
+//!   are `.git`), because a case-insensitive file system opens `.git` for
+//!   them. Only ASCII case is ignored: names that HFS+ takes for `.git`
+//!   because it ignores some characters, and NTFS short names (`GIT~1`),
+//!   are not recognized.
 //! - **`.gitignore`**: a path that a `.gitignore` file inside the project
 //!   root leaves out. Only `.gitignore` files inside the root are read: not
 //!   those above it, not the user's global excludes, not
@@ -29,9 +34,12 @@ pub(crate) const GIT_DIR: &str = ".git";
 /// The name of the rule files that are read.
 pub(crate) const GITIGNORE: &str = ".gitignore";
 
-/// Whether `name` is `.git`.
+/// Whether `name` is `.git`, compared without regard to ASCII case (see
+/// the module documentation). Every comparison with `.git` goes through
+/// this function.
 pub(crate) fn is_git_name(name: &OsStr) -> bool {
-    name == GIT_DIR
+    name.as_encoded_bytes()
+        .eq_ignore_ascii_case(GIT_DIR.as_bytes())
 }
 
 /// The `.gitignore` rules for the entries of a walked directory.

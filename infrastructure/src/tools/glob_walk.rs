@@ -24,14 +24,16 @@
 //! - the pattern's fixed part (the components before the first wildcard) is
 //!   resolved lexically with the base path by the caller ([`SearchPattern`]),
 //!   and `..` after the first wildcard is refused;
-//! - entries named `.git`, and entries whose real path is inside `.git`, are
+//! - entries named `.git` (in any ASCII case), entries whose real path is
+//!   inside `.git`, and symbolic links whose target goes through `.git` are
 //!   left out and never read; a pattern whose component after the first
 //!   wildcard is the literal name `.git` is refused (Issue #401);
 //! - entries that a wildcard lists are left out when a `.gitignore` inside
 //!   the root leaves them out, and such directories are not read. Names that
-//!   the pattern gives literally are not left out, and below a named
-//!   directory that the rules leave out no rules apply (see
-//!   [`super::ignore_rules`]).
+//!   the pattern gives literally (also right after `**`) are not left out,
+//!   and below a named directory that the rules leave out no rules apply
+//!   (see [`super::ignore_rules`]). `**` itself does not walk into a
+//!   directory that the rules leave out.
 //!
 //! On a tree without `.git` and `.gitignore`, the results and their order
 //! are exactly those of `glob()`; otherwise they are `glob()`'s without the
@@ -436,7 +438,7 @@ impl Walker<'_> {
                     }
                 }
             }
-            (true, true) => self.push_children(idx, node),
+            (true, true) => self.push_children(parts, idx, node),
             (true, false) => {
                 // not a directory, nothing more to find
             }
@@ -453,7 +455,12 @@ impl Walker<'_> {
 
     /// Read `node`'s directory and push its entries (in reverse name order,
     /// so they pop in name order) with index `idx`.
-    fn push_children(&mut self, idx: usize, node: &Node) {
+    ///
+    /// The rules leave entries out, except one that the pattern names: when
+    /// `parts[idx]` is `**` followed by a fixed name, an entry with that
+    /// name is kept, with no rules below it, and pushed with the fixed
+    /// name's index, so that `**` itself does not walk into it.
+    fn push_children(&mut self, parts: &[Part], idx: usize, node: &Node) {
         let Some(dir) = node.real.as_deref() else {
             return;
         };
@@ -478,7 +485,8 @@ impl Walker<'_> {
 
         let rules = self.dir_rules(node);
         let ancestors = node.child_ancestors();
-        let mut children: Vec<Node> = names
+        let named = named_after_recursive(parts, idx);
+        let mut children: Vec<(Node, usize)> = names
             .iter()
             .filter_map(|name| {
                 if is_git_name(name) {
@@ -489,13 +497,17 @@ impl Walker<'_> {
                     Entry::Dangling => None,
                     Entry::Missing | Entry::Outside | Entry::InsideGit => return None,
                 };
-                let child = child_node(node, name, found, ancestors.clone(), rules.clone());
-                (!rules.is_ignored(&child.rel, child.is_dir)).then_some(child)
+                let mut child = child_node(node, name, found, ancestors.clone(), rules.clone());
+                if !rules.is_ignored(&child.rel, child.is_dir) {
+                    return Some((child, idx));
+                }
+                let (named_idx, _) = named.filter(|(_, fixed)| name.as_os_str() == *fixed)?;
+                child.rules = IgnoreRules::Off;
+                Some((child, named_idx))
             })
             .collect();
-        children.sort_by(|a, b| b.display.file_name().cmp(&a.display.file_name()));
-        self.todo
-            .extend(children.into_iter().map(|child| Ok((child, idx))));
+        children.sort_by(|(a, _), (b, _)| b.display.file_name().cmp(&a.display.file_name()));
+        self.todo.extend(children.into_iter().map(Ok));
     }
 
     /// What the name `name` in the real directory `dir` leads to.
@@ -513,7 +525,8 @@ impl Walker<'_> {
                 Err(_) => Entry::Missing,
             },
             Err(PathAccessError::TooManyLinks | PathAccessError::Io(_)) => Entry::Dangling,
-            // `locate` does not refuse `.git`; only `resolve` does.
+            // `locate` refuses a symbolic link whose target goes through
+            // `.git` (the name `.git` itself is skipped by the callers).
             Err(PathAccessError::GitDir) => Entry::InsideGit,
         }
     }
@@ -570,6 +583,26 @@ impl Walker<'_> {
             }
         }
         rules
+    }
+}
+
+/// When `parts[idx]` is `**` (one or more in a row) followed by a fixed
+/// name, the index of that name and the name. A fixed name there names the
+/// path, as a fixed name elsewhere in the pattern does.
+fn named_after_recursive(parts: &[Part], idx: usize) -> Option<(usize, &OsStr)> {
+    if !parts[idx].recursive {
+        return None;
+    }
+    let mut last = idx;
+    while last + 1 < parts.len() && parts[last + 1].recursive {
+        last += 1;
+    }
+    let part = parts.get(last + 1)?;
+    match part.pattern.as_str() {
+        _ if part.has_metachars => None,
+        // `.` (and an empty component) stay in the same directory.
+        "." | "" => None,
+        name => Some((last + 1, OsStr::new(name))),
     }
 }
 
@@ -967,6 +1000,57 @@ mod tests {
                 expected,
                 "pattern {pattern}"
             );
+        }
+    }
+
+    /// `**` does not walk into directories that the rules leave out: not
+    /// with a wildcard after it, and not into one that a fixed name after
+    /// it does not name (`build/` for `**/target/*.txt`).
+    #[test]
+    fn test_double_star_stays_out_of_left_out_dirs() {
+        let tmp = tempdir().unwrap();
+        let p = tmp.path();
+        for (path, content) in [
+            (".gitignore", "target/\nbuild/\n"),
+            ("target/a.txt", ""),
+            ("src/target/a.txt", ""),
+            ("build/target/x.txt", ""),
+            ("src/lib.txt", ""),
+        ] {
+            let path = p.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        let root = ProjectRoot::new(p).unwrap();
+        let rel = |path: &Path| path.strip_prefix(root.canonical()).unwrap().to_path_buf();
+
+        let mut all_txt = walk(&root, p, "**/*.txt");
+        let found: Vec<PathBuf> = all_txt.by_ref().map(|f| f.unwrap().display).collect();
+        let found: Vec<PathBuf> = found
+            .iter()
+            .map(|path| path.strip_prefix(p).unwrap().to_path_buf())
+            .collect();
+        assert_eq!(found, vec![PathBuf::from("src/lib.txt")]);
+        for dir in all_txt.read_dirs() {
+            let dir = rel(dir);
+            assert!(
+                !has_name(&dir, "target") && !has_name(&dir, "build"),
+                "read {dir:?}"
+            );
+        }
+
+        let mut named = walk(&root, p, "**/target/*.txt");
+        let found: Vec<String> = named
+            .by_ref()
+            .map(|f| display_string(&f.unwrap().display))
+            .collect();
+        assert!(
+            !found.iter().any(|path| path.contains("build")),
+            "{found:?}"
+        );
+        for dir in named.read_dirs() {
+            let dir = rel(dir);
+            assert!(!has_name(&dir, "build"), "read {dir:?}");
         }
     }
 }

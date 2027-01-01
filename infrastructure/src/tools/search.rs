@@ -41,7 +41,7 @@ const MAX_GREP_FILE_SIZE: u64 = 5 * 1024 * 1024;
 pub fn glob_search_definition() -> ToolDefinition {
     ToolDefinition::new(
         GLOB_SEARCH,
-        "Search for files matching a glob pattern (e.g., '**/*.rs', 'src/*.txt'). Only paths inside the project root are searched. '.git' is never searched, and paths that .gitignore files leave out are skipped unless the pattern names them. Shows at most max_results paths; lines at the end starting with [truncated], [skipped] or [adjusted] say what was cut, skipped or changed.",
+        "Search for files matching a glob pattern (e.g., '**/*.rs', 'src/*.txt'). Only paths inside the project root are searched. '.git' is never searched, and paths that .gitignore files leave out are skipped unless the pattern names them (a component without wildcards names a path, also right after '**'; '**' itself does not enter left-out directories). Shows at most max_results paths; lines at the end starting with [truncated], [skipped] or [adjusted] say what was cut, skipped or changed.",
         RiskLevel::Low,
     )
     .with_parameter(
@@ -69,7 +69,7 @@ pub fn glob_search_definition() -> ToolDefinition {
 pub fn grep_search_definition() -> ToolDefinition {
     ToolDefinition::new(
         GREP_SEARCH,
-        "Search for a pattern within file contents using regex. Only paths inside the project root are searched. '.git' is never searched, and paths that .gitignore files leave out are skipped unless path or file_pattern names them. Each match is shown as '<path>:<line>: <text>' (with context_lines, as a '<path>:' block whose lines start with '>' for a match and ' ' for context). Shows at most 100 matches, 1000 files searched and 50000 bytes; lines at the end starting with [truncated], [skipped] or [adjusted] say what was cut, skipped or changed.",
+        "Search for a pattern within file contents using regex. Only paths inside the project root are searched. '.git' is never searched, and paths that .gitignore files leave out are skipped unless path or file_pattern names them (a component without wildcards names a path, also right after '**'). Each match is shown as '<path>:<line>: <text>' (with context_lines, as a '<path>:' block whose lines start with '>' for a match and ' ' for context). Shows at most 100 matches, 1000 files searched and 50000 bytes; lines at the end starting with [truncated], [skipped] or [adjusted] say what was cut, skipped or changed.",
         RiskLevel::Low,
     )
     .with_parameter(
@@ -389,12 +389,15 @@ pub fn execute_grep_search(call: &ToolCall, root: &ProjectRoot) -> ToolResult {
             }
             continue;
         }
-        // Context: matches whose ranges overlap or touch share one block
+        // Context: matches whose ranges overlap or touch share one block.
+        // A block ends before the first match that is not shown, so the
+        // `>` lines are the shown matches.
         let is_match: HashSet<usize> = matched.iter().copied().collect();
+        let limit = matched.get(shown.len()).copied().unwrap_or(lines.len());
         let mut blocks: Vec<(usize, usize)> = Vec::new();
         for &index in shown {
             let start = index.saturating_sub(context_lines);
-            let end = index.saturating_add(context_lines + 1).min(lines.len());
+            let end = index.saturating_add(context_lines + 1).min(limit);
             match blocks.last_mut() {
                 Some(last) if start <= last.1 => last.1 = end,
                 _ => blocks.push((start, end)),
@@ -514,12 +517,14 @@ fn collect_files(
 /// parent directory of its file.
 ///
 /// Refuses a pattern that is not valid, that uses `..` after a wildcard, or
-/// whose fixed part leads outside the project root. A single-file `path`
-/// and a directory go through these same checks.
+/// whose fixed part leads outside the project root or into `.git`. A fixed
+/// part that cannot be resolved (a loop of symbolic links, an I/O error) is
+/// the same error as for the same `path`. A single-file `path` and a
+/// directory go through these same checks.
 ///
 /// Returns the parsed pattern and `base` followed by the fixed part,
 /// resolved. The resolved path is `None` when the pattern has no fixed part,
-/// or when the path does not exist or cannot be examined (nothing matches).
+/// or when the path does not exist (nothing matches).
 fn check_file_pattern(
     root: &ProjectRoot,
     base: &Path,
@@ -551,8 +556,11 @@ fn check_file_pattern(
                 pattern
             )));
         }
-        Err(PathAccessError::NotFound | PathAccessError::TooManyLinks | PathAccessError::Io(_)) => {
-            None
+        // Nothing matches under a missing path.
+        Err(PathAccessError::NotFound) => None,
+        // The same error as for the same `path`, not `No matches found`.
+        Err(e @ (PathAccessError::TooManyLinks | PathAccessError::Io(_))) => {
+            return Err(e.to_tool_error(root, &display_string(&fixed)));
         }
     };
     Ok((parsed, resolved))
@@ -1666,6 +1674,225 @@ mod tests {
         assert_eq!(
             out,
             vec!["No matches found", "[skipped] 1 file larger than 5 MB."]
+        );
+    }
+
+    // ---- PR #404 review: `.git` in any ASCII case, links through `.git`,
+    // file_pattern errors, context past the shown matches, and fixed names
+    // after `**` ----
+
+    fn read_file(root: &ProjectRoot, path: &str) -> ToolResult {
+        use crate::tools::file::{READ_FILE, execute_read_file};
+        execute_read_file(&ToolCall::new(READ_FILE).with_arg("path", path), root)
+    }
+
+    /// `.git` is compared without regard to ASCII case: on a
+    /// case-insensitive file system `.GIT/config` opens `.git/config`.
+    #[test]
+    fn test_search_treats_git_in_any_ascii_case_like_git() {
+        let (_tmp, root) = tree(&[
+            (".GIT/config", "needle\n"),
+            ("sub/.Git/config", "needle\n"),
+            ("src/lib.rs", "needle\n"),
+        ]);
+        for path in [
+            ".GIT/config",
+            ".GIT",
+            "sub/.Git/config",
+            "src/../.gIt/config",
+        ] {
+            assert_git_refused(&read_file(&root, path));
+        }
+        for (path, file_pattern) in [
+            (".GIT", None),
+            ("sub/.Git/config", None),
+            (".", Some(".GIT/*")),
+            (".", Some("*/.Git/*")),
+        ] {
+            let mut call = grep_call("needle", path);
+            if let Some(file_pattern) = file_pattern {
+                call = call.with_arg("file_pattern", file_pattern);
+            }
+            assert_git_refused(&execute_grep_search(&call, &root));
+        }
+        for (pattern, base_dir) in [
+            (".GIT/*", None),
+            ("*/.Git/config", None),
+            ("**/.gIt", None),
+            ("*", Some(".GIT")),
+            ("*", Some("sub/.Git")),
+        ] {
+            let mut call = glob_call(pattern);
+            if let Some(base_dir) = base_dir {
+                call = call.with_arg("base_dir", base_dir);
+            }
+            assert_git_refused(&execute_glob_search(&call, &root));
+        }
+        let result = execute_glob_search(&glob_call("**/*"), &root);
+        assert_eq!(lines(&result), vec!["src", "src/lib.rs", "sub"]);
+        let result = execute_grep_search(&grep_call("needle", "."), &root);
+        assert_eq!(lines(&result), vec!["src/lib.rs:1: needle"]);
+    }
+
+    /// A symbolic link whose target goes through `.git` is treated like
+    /// `.git` even when `.git` is itself a link (the real path is then
+    /// outside `.git`). `gitdata/` is not named `.git`, so it is read under
+    /// its own name.
+    #[cfg(unix)]
+    #[test]
+    fn test_search_refuses_symlinks_whose_target_goes_through_git() {
+        use std::os::unix::fs::symlink;
+        for git in [".git", ".GIT"] {
+            let (tmp, root) = tree(&[("gitdata/config", "needle\n"), ("src/a.txt", "needle\n")]);
+            symlink("gitdata", tmp.path().join(git)).unwrap();
+            symlink(format!("{git}/config"), tmp.path().join("cfg")).unwrap();
+            assert_git_refused(&read_file(&root, "cfg"));
+            assert_git_refused(&execute_grep_search(&grep_call("needle", "cfg"), &root));
+            let result = execute_glob_search(&glob_call("**/*"), &root);
+            assert_eq!(
+                lines(&result),
+                vec!["gitdata", "gitdata/config", "src", "src/a.txt"],
+                "{git}"
+            );
+            let result = execute_grep_search(&grep_call("needle", "."), &root);
+            assert_eq!(
+                lines(&result),
+                vec!["gitdata/config:1: needle", "src/a.txt:1: needle"],
+                "{git}"
+            );
+        }
+    }
+
+    /// A symbolic link to a missing path inside `.git` is refused as `.git`,
+    /// not reported as missing, and is left out of a walk.
+    #[cfg(unix)]
+    #[test]
+    fn test_search_refuses_symlinks_to_missing_paths_in_git() {
+        use std::os::unix::fs::symlink;
+        let (tmp, root) = tree(&[(".git/config", "needle\n"), ("src/a.txt", "needle\n")]);
+        symlink(".git/missing", tmp.path().join("gone")).unwrap();
+        assert_git_refused(&read_file(&root, "gone"));
+        assert_git_refused(&execute_grep_search(&grep_call("needle", "gone"), &root));
+        let result = execute_glob_search(&glob_call("*"), &root);
+        assert_eq!(lines(&result), vec!["src"]);
+    }
+
+    /// A link target whose `..` leaves `.git` again never touches `.git`:
+    /// it is read as the path it resolves to.
+    #[cfg(unix)]
+    #[test]
+    fn test_symlink_target_leaving_git_by_parent_dir_is_read() {
+        use std::os::unix::fs::symlink;
+        let (tmp, root) = tree(&[(".git/config", "x\n"), ("src/a.txt", "needle\n")]);
+        symlink(".git/../src/a.txt", tmp.path().join("ok")).unwrap();
+        assert_eq!(lines(&read_file(&root, "ok")), vec!["1\tneedle"]);
+        let result = execute_grep_search(&grep_call("needle", "ok"), &root);
+        assert_eq!(lines(&result), vec!["ok:1: needle"]);
+    }
+
+    /// A `file_pattern` whose fixed part cannot be resolved (a loop of
+    /// links) is an error, like the same `path`, not `No matches found`.
+    #[cfg(unix)]
+    #[test]
+    fn test_grep_search_refuses_file_pattern_through_a_link_loop() {
+        use std::os::unix::fs::symlink;
+        let (tmp, root) = tree(&[("src/lib.rs", "needle\n")]);
+        symlink("loop", tmp.path().join("loop")).unwrap();
+        let path_error = execute_grep_search(&grep_call("needle", "loop"), &root);
+        let path_code = path_error.error().unwrap().code.to_string();
+        for (path, file_pattern) in [(".", "loop/*.rs"), ("src/lib.rs", "../loop/*.rs")] {
+            let call = grep_call("needle", path).with_arg("file_pattern", file_pattern);
+            let result = execute_grep_search(&call, &root);
+            assert!(
+                !result.is_success(),
+                "{file_pattern}: {:?}",
+                result.output()
+            );
+            let error = result.error().unwrap();
+            assert_eq!(error.code.to_string(), path_code, "{}", error.message);
+            assert!(
+                error.message.contains("symbolic links") && error.message.contains("loop"),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    /// A `file_pattern` whose fixed part does not exist matches nothing.
+    #[test]
+    fn test_grep_search_file_pattern_in_missing_dir_matches_nothing() {
+        let (_tmp, root) = tree(&[("src/lib.rs", "needle\n")]);
+        let call = grep_call("needle", ".").with_arg("file_pattern", "missing/*.rs");
+        let result = execute_grep_search(&call, &root);
+        assert_eq!(lines(&result), vec!["No matches found"]);
+    }
+
+    /// With context, a block ends before the first match that is not shown:
+    /// the `>` lines are the shown matches, as many as the note says.
+    #[test]
+    fn test_grep_search_context_leaves_out_matches_not_shown() {
+        let (_tmp, root) = tree(&[("a.txt", &"needle\n".repeat(101))]);
+        let call = grep_call("needle", "a.txt").with_arg("context_lines", 1i64);
+        let result = execute_grep_search(&call, &root);
+        let out = lines(&result);
+        let marked = out.iter().filter(|line| line.starts_with('>')).count();
+        assert_eq!(marked, 100, "{:?}", &out[out.len() - 3..]);
+        assert!(!out.iter().any(|line| line.contains("101: needle")));
+        assert_eq!(
+            out.last().unwrap(),
+            "[truncated] Showing the first 100 of 101 matches. Narrow the search with `path`, `file_pattern` or `pattern`."
+        );
+        assert_eq!(result.metadata.match_count, Some(101));
+    }
+
+    /// With context, no line of a file whose matches are not shown is shown.
+    #[test]
+    fn test_grep_search_context_shows_nothing_of_a_file_past_100_matches() {
+        let (_tmp, root) = tree(&[
+            ("a.txt", &"needle\n".repeat(100)),
+            ("b.txt", "before\nneedle\nafter\n"),
+        ]);
+        let call = grep_call("needle", ".").with_arg("context_lines", 1i64);
+        let result = execute_grep_search(&call, &root);
+        let out = lines(&result);
+        let marked = out.iter().filter(|line| line.starts_with('>')).count();
+        assert_eq!(marked, 100);
+        assert!(!out.iter().any(|line| line.starts_with("b.txt")), "{out:?}");
+        assert_eq!(
+            out.last().unwrap(),
+            "[truncated] Showing the first 100 of 101 matches. Narrow the search with `path`, `file_pattern` or `pattern`."
+        );
+    }
+
+    /// A fixed name after `**` names the path, as a fixed name elsewhere in
+    /// the pattern does: it is not left out when `.gitignore` leaves it
+    /// out, and no rules apply below it. `**` itself does not walk into a
+    /// directory that the rules leave out (`build/`).
+    #[test]
+    fn test_search_names_a_fixed_name_after_double_star() {
+        let (_tmp, root) = tree(&[
+            (".gitignore", "target/\nbuild/\n*.env\n"),
+            ("target/a.txt", "needle\n"),
+            ("src/target/a.txt", "needle\n"),
+            ("src/target/deep/b.txt", "needle\n"),
+            ("build/target/x.txt", "needle\n"),
+            ("conf/secret.env", "needle\n"),
+            ("src/lib.txt", "needle\n"),
+        ]);
+        let glob = |pattern: &str| lines(&execute_glob_search(&glob_call(pattern), &root));
+        assert_eq!(
+            glob("**/target/*.txt"),
+            vec!["src/target/a.txt", "target/a.txt"]
+        );
+        assert_eq!(
+            glob("**/target/**/*.txt"),
+            vec!["src/target/a.txt", "src/target/deep/b.txt", "target/a.txt"]
+        );
+        assert_eq!(glob("**/secret.env"), vec!["conf/secret.env"]);
+        let call = grep_call("needle", ".").with_arg("file_pattern", "**/target/*.txt");
+        assert_eq!(
+            lines(&execute_grep_search(&call, &root)),
+            vec!["src/target/a.txt:1: needle", "target/a.txt:1: needle"]
         );
     }
 }

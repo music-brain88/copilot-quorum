@@ -120,8 +120,11 @@ fn read_file_output(call: &ToolCall, content: &str) -> String {
             end + 1
         )),
         Fit::All => None,
+        // Only the head of a line longer than the limit is shown; read_file
+        // has no argument to read on inside a line. With four numbers of at
+        // most 20 digits, the note fits in CUT_NOTE_ROOM.
         Fit::Cut { whole: 0 } => Some(format!(
-            "[truncated] Output cut at {MAX_OUTPUT_BYTES} bytes in line {first} of {total}. Continue with offset={}.",
+            "[truncated] Output cut at {MAX_OUTPUT_BYTES} bytes in line {first} of {total}; the rest of line {first} is not shown and cannot be read with read_file. Continue with offset={}.",
             first + 1
         )),
         Fit::Cut { whole } => Some(format!(
@@ -717,6 +720,25 @@ mod tests {
                 .starts_with("[truncated] Output cut at 50000 bytes in line 1"),
             "{out:.100}"
         );
+    }
+
+    /// A line longer than the output limit is shown only in part, and the
+    /// note says that the rest of the line cannot be read with read_file.
+    #[test]
+    fn test_read_file_says_the_rest_of_a_long_line_cannot_be_read() {
+        let project = Project::new();
+        let content = format!("first\n{}\nlast\n", "x".repeat(60_000));
+        fs::write(project.proj().join("long.txt"), content).unwrap();
+        let call = read_call("long.txt").with_arg("offset", 2i64);
+        let out = output(&execute_read_file(&call, &project.root));
+        assert!(out.len() <= 50_000, "{}", out.len());
+        assert!(out.starts_with("2\txxx"), "{out:.100}");
+        let note = out.lines().last().unwrap();
+        assert_eq!(
+            note,
+            "[truncated] Output cut at 50000 bytes in line 2 of 3; the rest of line 2 is not shown and cannot be read with read_file. Continue with offset=3."
+        );
+        assert!(note.len() <= CUT_NOTE_ROOM, "{}", note.len());
     }
 
     #[test]
