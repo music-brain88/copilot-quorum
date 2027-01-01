@@ -110,6 +110,8 @@ Vim/Neovim のプラグインエコシステムに倣い、段階的に構築さ
 `review_tools` も pr_review だけが持つ文字列で、投票するモデルに道具を渡したかを `"none"` か
 `"read"` で表す（#388。headless `review` は道具なしでも `"none"` を渡す。他 topic では nil）。
 `votes_json` は `quorum_result` v1 契約の votes 配列（[Logging](logging.md) 参照）。
+道具ありの pr_review の票は、`votes_json` の中に道具の呼び出しの記録 `tool_report` を持つ
+（#396。道具なしの票には無い。形は [Logging](logging.md) の「`votes[].tool_report` の形」）。
 `topic` は `plan_review` / `action_review` / `final_review` / `pr_review` に加え、
 Debate 戦略（`agent.strategy = "debate"`、敵対的パネル v2 #316）の最終裁定を表す
 `debate` を取り得る。

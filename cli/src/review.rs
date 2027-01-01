@@ -1136,7 +1136,117 @@ mod tests {
             );
             assert_eq!(record["review_tools"], expected);
             assert_eq!(record["api_version"], 1);
+            // A vote without a tool report has no `tool_report` key (#396).
+            assert!(record["votes"][0].get("tool_report").is_none());
         }
+    }
+
+    // ---- `tool_report` in the JSON record (#396) ----
+
+    use quorum_domain::quorum::{ToolCallRecord, ToolCallStatus, VoteEnding, VoteToolReport};
+
+    /// A tool report of `n` calls that all succeeded, cycling through the
+    /// three read tools with arguments of realistic length.
+    fn sample_tool_report(n: usize) -> VoteToolReport {
+        let calls = (0..n)
+            .map(|i| match i % 3 {
+                0 => ToolCallRecord {
+                    path: Some("application/src/use_cases/run_review/read_tools.rs".to_string()),
+                    offset: Some(120),
+                    limit: Some(80),
+                    ..ToolCallRecord::new("read_file", ToolCallStatus::Ok)
+                },
+                1 => ToolCallRecord {
+                    pattern: Some("fn query_model_for_review".to_string()),
+                    path: Some("application/src".to_string()),
+                    file_pattern: Some("*.rs".to_string()),
+                    ..ToolCallRecord::new("grep_search", ToolCallStatus::Ok)
+                },
+                _ => ToolCallRecord {
+                    pattern: Some("**/*.rs".to_string()),
+                    base_dir: Some("domain/src/quorum".to_string()),
+                    ..ToolCallRecord::new("glob_search", ToolCallStatus::Ok)
+                },
+            })
+            .collect();
+        VoteToolReport::new(VoteEnding::Final, calls)
+    }
+
+    // The record carries the tool report of each vote that has one, and no
+    // `tool_report` key for a vote without one (here a vote whose task died);
+    // `api_version` stays 1.
+    #[test]
+    fn json_record_reports_tool_report_of_votes_that_have_one() {
+        let votes = vec![
+            Vote::approve("claude-sonnet-4.5", "Looks safe\n\nVERDICT: APPROVE")
+                .with_tool_report(sample_tool_report(2)),
+            Vote::model_error("gpt-5.3-codex", "review task failed: panic"),
+        ];
+        let record = build_json_record(
+            Some(396),
+            None,
+            votes,
+            false,
+            None,
+            ReviewTools::Read,
+            "2027-01-01T00:00:00.000Z".to_string(),
+        );
+
+        assert_eq!(record["api_version"], 1);
+        let report = &record["votes"][0]["tool_report"];
+        assert_eq!(report["ending"], "final");
+        assert_eq!(report["executed"], 2);
+        assert_eq!(report["after_limit"], 0);
+        assert_eq!(report["not_available"], 0);
+        assert_eq!(
+            report["calls"],
+            serde_json::json!([
+                {"tool": "read_file",
+                 "path": "application/src/use_cases/run_review/read_tools.rs",
+                 "offset": 120, "limit": 80, "status": "ok"},
+                {"tool": "grep_search", "pattern": "fn query_model_for_review",
+                 "path": "application/src", "file_pattern": "*.rs", "status": "ok"}
+            ])
+        );
+        assert!(record["votes"][1].get("tool_report").is_none());
+    }
+
+    // Issue #396 "確かめていないこと": how much a vote with 25 tool calls
+    // adds to the JSON record, pretty-printed as `--output json` prints it
+    // and compact as the JSONL log writes it.
+    #[test]
+    fn json_record_size_of_a_vote_with_25_tool_calls() {
+        let record = |votes: Vec<Vote>| {
+            build_json_record(
+                None,
+                None,
+                votes,
+                true,
+                Some(sample_synthesis()),
+                ReviewTools::Read,
+                "2027-01-01T00:00:00.000Z".to_string(),
+            )
+        };
+        let vote = Vote::approve("claude-sonnet-4.5", "Looks safe\n\nVERDICT: APPROVE");
+        let without = record(vec![vote.clone()]);
+        let with = record(vec![vote.with_tool_report(sample_tool_report(25))]);
+
+        let pretty = |v: &serde_json::Value| serde_json::to_string_pretty(v).unwrap().len();
+        let compact = |v: &serde_json::Value| serde_json::to_string(v).unwrap().len();
+        let pretty_growth = pretty(&with) - pretty(&without);
+        let compact_growth = compact(&with) - compact(&without);
+        println!(
+            "a vote with 25 tool calls adds {} bytes to the pretty record (stdout) and {} bytes to the compact record (JSONL)",
+            pretty_growth, compact_growth
+        );
+        assert_eq!(
+            with["votes"][0]["tool_report"]["calls"]
+                .as_array()
+                .unwrap()
+                .len(),
+            25
+        );
+        assert!(pretty_growth < 8 * 1024, "{} bytes", pretty_growth);
     }
 
     // ---- The commit check of `--pr` with read tools (#388) ----

@@ -39,12 +39,21 @@
 //! The review still does not use `ExecutionParams`: the limit comes from
 //! `RunReviewInput::max_tool_turns`
 //! ([`DEFAULT_REVIEW_MAX_TOOL_TURNS`] by default).
+//!
+//! The loop also keeps a record of every call it handles (#396): the tool
+//! name, the arguments [`RECORDED_TOOL_ARGS`] names, and what became of the
+//! call ([`ToolCallStatus`]). With how the loop ended ([`VoteEnding`]), the
+//! record becomes the vote's [`VoteToolReport`], which is returned whether
+//! the loop ended with an answer or with a gateway error. The calls of the
+//! response that makes the loop cut the vote off are not recorded: the loop
+//! neither runs nor answers them.
 
 use super::VoteAnswer;
 use crate::ports::llm_gateway::{GatewayError, LlmGateway, ToolResultMessage};
 use crate::ports::tool_executor::ToolExecutorPort;
 use crate::ports::tool_schema::ToolSchemaPort;
-use quorum_domain::Model;
+use quorum_domain::quorum::{ToolCallRecord, ToolCallStatus, VoteEnding, VoteToolReport};
+use quorum_domain::{Model, ToolCall};
 use tracing::{debug, info, warn};
 
 /// The tools a voting model gets with `review.tools = read`: quorum's own
@@ -76,6 +85,30 @@ pub const CUT_OFF_NOTE: &str = "[copilot-quorum] This vote was cut off: the mode
 /// The note that ends the reasoning of a vote without a final answer
 /// ([`VoteAnswer::NoFinalAnswer`]), for the same reason as [`CUT_OFF_NOTE`].
 pub const NO_FINAL_ANSWER_NOTE: &str = "[copilot-quorum] This vote has no final answer: after calling tools, the model ended its turn without writing any text. Any text before this note was written while it was still calling tools, and is not counted as a vote.";
+
+/// The arguments the tool report of a vote keeps for each call, by tool name
+/// (#396): the ones that say what the call read. A call to any other name
+/// keeps no argument, since the arguments of a tool the vote was not given
+/// may hold anything (a command, the content of a file). Which arguments a
+/// call keeps depends only on its name, not on what became of it.
+pub const RECORDED_TOOL_ARGS: [(&str, &[&str]); 3] = [
+    ("read_file", &["path", "offset", "limit"]),
+    ("glob_search", &["pattern", "base_dir"]),
+    ("grep_search", &["pattern", "path", "file_pattern"]),
+];
+
+/// The record of `call` in the vote's tool report, with the arguments
+/// [`RECORDED_TOOL_ARGS`] names for its tool.
+fn call_record(call: &ToolCall, status: ToolCallStatus) -> ToolCallRecord {
+    let args = RECORDED_TOOL_ARGS
+        .iter()
+        .find(|(tool, _)| *tool == call.tool_name)
+        .map_or(&[][..], |(_, args)| *args);
+    args.iter().fold(
+        ToolCallRecord::new(&call.tool_name, status),
+        |record, arg| record.with_arg_of(call, arg),
+    )
+}
 
 /// The reasoning recorded for a vote that is not read for a verdict line
 /// ([`VoteAnswer::CutOff`] with [`CUT_OFF_NOTE`], [`VoteAnswer::NoFinalAnswer`]
@@ -122,6 +155,10 @@ pub(crate) fn read_tools_schema(
 /// response has no text, or when the loop stopped waiting for the model, it
 /// returns the last text the model wrote as [`VoteAnswer::NoFinalAnswer`] or
 /// [`VoteAnswer::CutOff`].
+///
+/// Returns the vote's tool report with the answer, also when the answer is a
+/// gateway error: the report then holds the calls made before the error, and
+/// its ending is [`VoteEnding::Error`].
 pub(crate) async fn query_model_for_review_with_read_tools(
     gateway: &dyn LlmGateway,
     tool_executor: &dyn ToolExecutorPort,
@@ -130,6 +167,41 @@ pub(crate) async fn query_model_for_review_with_read_tools(
     prompt: &str,
     tools: &[serde_json::Value],
     max_tool_turns: usize,
+) -> (Result<VoteAnswer, GatewayError>, VoteToolReport) {
+    let mut calls = Vec::new();
+    let answer = run_tool_loop(
+        gateway,
+        tool_executor,
+        model,
+        system_prompt,
+        prompt,
+        tools,
+        max_tool_turns,
+        &mut calls,
+    )
+    .await;
+    let ending = match &answer {
+        Ok(VoteAnswer::Final(_)) => VoteEnding::Final,
+        Ok(VoteAnswer::CutOff(_)) => VoteEnding::CutOff,
+        Ok(VoteAnswer::NoFinalAnswer(_)) => VoteEnding::NoFinalAnswer,
+        Err(_) => VoteEnding::Error,
+    };
+    (answer, VoteToolReport::new(ending, calls))
+}
+
+/// The tool loop of [`query_model_for_review_with_read_tools`]. Pushes the
+/// record of each call to `calls` as soon as the call is handled, so the
+/// calls made before a gateway error stay recorded.
+#[allow(clippy::too_many_arguments)]
+async fn run_tool_loop(
+    gateway: &dyn LlmGateway,
+    tool_executor: &dyn ToolExecutorPort,
+    model: &Model,
+    system_prompt: &str,
+    prompt: &str,
+    tools: &[serde_json::Value],
+    max_tool_turns: usize,
+    calls: &mut Vec<ToolCallRecord>,
 ) -> Result<VoteAnswer, GatewayError> {
     let session = gateway
         .create_passed_tools_only_session(model, system_prompt)
@@ -173,26 +245,39 @@ pub(crate) async fn query_model_for_review_with_read_tools(
             // call, whatever its name, gets the note that asks for the
             // verdict, so a call to a tool the model was not given does not
             // get an answer that invites it to try another tool.
-            let (mut output, is_error) = if after_limit {
-                (TOOL_LIMIT_NOTE.to_string(), true)
+            let (mut output, is_error, status) = if after_limit {
+                (
+                    TOOL_LIMIT_NOTE.to_string(),
+                    true,
+                    ToolCallStatus::AfterLimit,
+                )
             } else if !REVIEW_READ_TOOLS.contains(&call.tool_name.as_str()) {
                 warn!(
                     "Review vote by {} called '{}', which it was not given; not executed",
                     model, call.tool_name
                 );
-                (not_available_message(&call.tool_name), true)
+                (
+                    not_available_message(&call.tool_name),
+                    true,
+                    ToolCallStatus::NotAvailable,
+                )
             } else {
                 let result = tool_executor.execute(call).await;
                 if result.is_success() {
-                    (result.output().unwrap_or("").to_string(), false)
+                    (
+                        result.output().unwrap_or("").to_string(),
+                        false,
+                        ToolCallStatus::Ok,
+                    )
                 } else {
                     let message = result
                         .error()
                         .map(|e| e.message.clone())
                         .unwrap_or_else(|| "Unknown error".to_string());
-                    (message, true)
+                    (message, true, ToolCallStatus::Error)
                 }
             };
+            calls.push(call_record(call, status));
             if at_limit {
                 output.push_str("\n\n");
                 output.push_str(TOOL_LIMIT_NOTE);

@@ -62,6 +62,7 @@ pub mod result_event;
 pub mod review_quorum;
 pub mod review_tools;
 pub mod rule;
+pub mod tool_report;
 pub mod vote;
 
 // Re-export main types
@@ -77,4 +78,5 @@ pub use result_event::{
 pub use review_quorum::ReviewQuorum;
 pub use review_tools::ReviewTools;
 pub use rule::QuorumRule;
+pub use tool_report::{ToolCallRecord, ToolCallStatus, VoteEnding, VoteToolReport};
 pub use vote::{Vote, VoteResult, VoteVerdict};
