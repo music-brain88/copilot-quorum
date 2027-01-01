@@ -102,16 +102,35 @@ copilot-quorum review --pr "$PR_NUMBER" --output json > review.json
 票（`approve` か `reject`）が投じられたときにだけ、合否を出します。既定（`review.quorum = "majority"`）の
 定足数は `models.review` の過半数で、3 モデルなら 2 票、2 モデルなら 2 票、1 モデルなら 1 票です。
 `models.review` に同じモデルを重複して書いた場合、そのモデルは 1 回だけ問い合わせ、1 モデルとして数えます。
-応答を得られなかったモデルの票（`model_error`）、判定行の無い応答の票（`no_verdict`）、`abstain` の票は
-数えません。定足数に満たない
+応答を得られなかったモデルの票（`model_error`）、判定行の無い応答の票（`no_verdict`）、票を待つ時間の
+上限を超えた票（`timed_out`、#405）、`abstain` の票は数えません。定足数に満たない
 合議は承認とも否認とも扱わず、終了コードは `2` になります。このとき `--output json` は
 `"quorum_met": false` と `"approved": false` を持ち、`votes` に全モデルの票を残します（応答を得られなかった
 モデルと、審査の途中で異常終了したモデルの票は `model_error`、応答に判定行が無かったモデルの票は
-`no_verdict` になります）。呼び出し側は、どのモデルの票が
+`no_verdict`、上限の時間の内に応答を返さなかったモデルの票は `timed_out` になります）。呼び出し側は、どのモデルの票が
 欠けたかを読めます。統合役（`models.moderator`）には問い合わせないため、
 `synthesis` は出力されません（`--output synthesis` の stdout は空になり、理由は stderr に出ます）。
 全モデルが票を投じたときだけ合否を出したい場合は `review.quorum = "all"` を設定します
 （[Configuration Reference](../reference/configuration.md) の `review.*`）。
+
+**時間の上限（#405）**: `review` は、票を既定で 300 秒、統合役を既定で 90 秒まで待ちます。300 秒は全部の
+票に共通の締切で、締切までに応答を返さなかったモデルの票は `timed_out` の票になります。`timed_out` の票は
+承認にも否認にも数えず、投じられた票にも数えません。たとえば 3 モデルのうち 1 つが応答を返さず、残る 2 つが
+票を投じた回は、既定の定足数（2 票）を満たすので、`review` は締切の時刻に、2 つの票と集計で合否を出します。
+全部のモデルが応答を返さなかった回は、定足数を満たさないので、終了コードは `2` になります。票が定足数を
+満たした回は、統合役が 90 秒の内に返さなくても、統合役のセッションの作成や応答がエラーになっても、
+`review` は票と集計を持つ結果を返します。その回の終了コードは票のとおり `0` か `1` で、`--output json` は
+`"quorum_met": true` で `synthesis` を持たず、`--output synthesis` の stdout は空になります。`review` は、
+統合役の結果が無い理由を stderr に 1 行で書きます。上限は、設定キー `review.vote_timeout_secs` と
+`review.synthesis_timeout_secs`、または引数 `--vote-timeout <SECS>` と `--synthesis-timeout <SECS>`（どちらも
+1 以上の整数の秒）で変えられます。上限なしの値はありません。`review` を時間の上限つきで呼ぶスクリプト
+（`timeout` コマンドなど）は、呼び出し側の上限を「票の上限 + 統合役の上限 + 30 秒」以上にしてください。既定
+では 420 秒以上です。
+
+```bash
+# 票を 10 分、統合役を 3 分まで待ち、呼び出し側は 900 秒で打ち切る
+timeout 900 copilot-quorum review --pr 123 --output json --vote-timeout 600 --synthesis-timeout 180
+```
 
 **終了コードと統合役の結論は食い違うことがあります**: 合否（終了コードと `approved`）は票だけで
 決まり、統合役の結論（`synthesis.conclusion`）は合否に関与しません。たとえば否認票の指摘が誤りだと
@@ -171,10 +190,10 @@ CI の合否は終了コードで判定し、`synthesis.conclusion` は人間向
 票ごとに実行した呼び出しの数を見るには、`jq '.votes[] | {model, executed: .tool_report.executed}' review.json`
 のように読みます。
 
-`votes[].verdict` は `approve`・`reject`・`abstain`・`model_error`・`no_verdict` のいずれかです。
+`votes[].verdict` は `approve`・`reject`・`abstain`・`model_error`・`no_verdict`・`timed_out` のいずれかです。
 `--output json` を読んで投じられた票を数える場合は、`approve` と `reject` だけを数えてください。
-「`model_error` 以外を数える」のように除外する値を並べる数え方は、`no_verdict`（#340 で追加）のように
-値が増えたときに、票を投じていない応答を票として数えてしまいます。
+「`model_error` 以外を数える」のように除外する値を並べる数え方は、`no_verdict`（#340 で追加）や
+`timed_out`（#405 で追加）のように値が増えたときに、票を投じていない応答を票として数えてしまいます。
 
 ---
 
@@ -257,7 +276,10 @@ git worktree remove "$tree"
 PR #384（差分 36KB）を審査させた確かめでは、1 人の票に、`claude-sonnet-5.5` で約 12 秒、`gpt-6.1-sol` で
 19〜22 秒、`gemini-4-carbon` で 137〜242 秒かかりました。道具のターンの上限は、既定で 10 です。設定キー
 `review.max_tool_turns` か、`review` の引数 `--max-tool-turns <N>`（1 以上の整数）で変えられます。
-上限に達したモデルには、copilot-quorum がこれ以上道具を呼ばずに判定行を書くよう求めます。この確かめでは、
+票を待つ時間の上限（既定 300 秒、#405）は、道具のターンごとでなく、道具の実行を含む票の全体に掛かります。
+上限を超えた道具ありの票は `timed_out` の票になり、その票の `tool_report` は、票が止まるまでに返った道具の呼び出しを
+`ending: "timed_out"` で残します。組み込みの読み取りの道具は同期的に走り、票は道具が返った後の最初の待ちで止まるので、
+上限の時刻に実行中だった呼び出しも、道具が返れば載ります。上限に達したモデルには、copilot-quorum がこれ以上道具を呼ばずに判定行を書くよう求めます。この確かめでは、
 `gemini-4-carbon` の票は毎回上限に達しました。Copilot では、モデルが並列に出した呼び出しも 1 件ずつ 1 ターンに
 数えます。上限の数え方と確かめの詳細は、[Native Tool Use](../reference/native-tool-use.md) の
 「headless `review` の道具ありの票」を参照してください。

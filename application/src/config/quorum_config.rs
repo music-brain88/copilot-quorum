@@ -25,7 +25,10 @@ use crate::ports::config_accessor::{ConfigAccessError, ConfigAccessorPort, Confi
 use crate::use_cases::run_agent::RunAgentInput;
 use crate::use_cases::run_ask::RunAskInput;
 use crate::use_cases::run_quorum::RunQuorumInput;
-use crate::use_cases::run_review::DEFAULT_REVIEW_MAX_TOOL_TURNS;
+use crate::use_cases::run_review::{
+    DEFAULT_REVIEW_MAX_TOOL_TURNS, DEFAULT_REVIEW_SYNTHESIS_TIMEOUT_SECS,
+    DEFAULT_REVIEW_VOTE_TIMEOUT_SECS,
+};
 use quorum_domain::agent::validation::{ConfigIssue, Severity};
 use quorum_domain::config::config_key::lookup_key;
 use quorum_domain::prompt::{RESPONSE_STYLE_MAX_CHARS, normalize_response_style};
@@ -35,6 +38,7 @@ use quorum_domain::{
     OrchestrationStrategy, OutputFormat, PhaseScope, ProviderConfig, SessionMode,
     SupervisorReporterMode,
 };
+use std::time::Duration;
 
 /// Configuration container for buffer controllers.
 ///
@@ -75,6 +79,10 @@ pub struct QuorumConfig {
     review_tools: ReviewTools,
     // Tool turn limit of a headless `review` vote with read tools (Issue #388)
     review_max_tool_turns: usize,
+    // Seconds a headless `review` waits for the votes / the moderator
+    // (Issue #405); at least 1, no "unlimited"
+    review_vote_timeout_secs: u64,
+    review_synthesis_timeout_secs: u64,
     // How models write their responses, appended to every session's system
     // prompt (Issue #353). Stored trimmed; empty means "no style".
     response_style: String,
@@ -106,6 +114,8 @@ impl Default for QuorumConfig {
             review_quorum: ReviewQuorum::default(),
             review_tools: ReviewTools::default(),
             review_max_tool_turns: DEFAULT_REVIEW_MAX_TOOL_TURNS,
+            review_vote_timeout_secs: DEFAULT_REVIEW_VOTE_TIMEOUT_SECS,
+            review_synthesis_timeout_secs: DEFAULT_REVIEW_SYNTHESIS_TIMEOUT_SECS,
             response_style: String::new(),
         }
     }
@@ -143,6 +153,8 @@ impl QuorumConfig {
             review_quorum: ReviewQuorum::default(),
             review_tools: ReviewTools::default(),
             review_max_tool_turns: DEFAULT_REVIEW_MAX_TOOL_TURNS,
+            review_vote_timeout_secs: DEFAULT_REVIEW_VOTE_TIMEOUT_SECS,
+            review_synthesis_timeout_secs: DEFAULT_REVIEW_SYNTHESIS_TIMEOUT_SECS,
             response_style: String::new(),
         }
     }
@@ -272,6 +284,18 @@ impl QuorumConfig {
     /// `review.tools` is `none`.
     pub fn review_max_tool_turns(&self) -> usize {
         self.review_max_tool_turns
+    }
+
+    /// How long the headless `review` waits for the votes
+    /// (`review.vote_timeout_secs`, at least 1 second; see Issue #405).
+    pub fn review_vote_timeout(&self) -> Duration {
+        Duration::from_secs(self.review_vote_timeout_secs)
+    }
+
+    /// How long the headless `review` waits for the moderator
+    /// (`review.synthesis_timeout_secs`, at least 1 second; see Issue #405).
+    pub fn review_synthesis_timeout(&self) -> Duration {
+        Duration::from_secs(self.review_synthesis_timeout_secs)
     }
 
     /// How models should write their responses (language and tone), or
@@ -517,6 +541,12 @@ impl ConfigAccessorPort for QuorumConfig {
             "review.quorum" => Ok(ConfigValue::String(self.review_quorum.to_string())),
             "review.tools" => Ok(ConfigValue::String(self.review_tools.to_string())),
             "review.max_tool_turns" => Ok(ConfigValue::Integer(self.review_max_tool_turns as i64)),
+            "review.vote_timeout_secs" => {
+                Ok(ConfigValue::Integer(self.review_vote_timeout_secs as i64))
+            }
+            "review.synthesis_timeout_secs" => Ok(ConfigValue::Integer(
+                self.review_synthesis_timeout_secs as i64,
+            )),
             // ---- response.* ----
             "response.style" => Ok(ConfigValue::String(self.response_style.clone())),
             // ---- context.* ----
@@ -863,6 +893,16 @@ impl ConfigAccessorPort for QuorumConfig {
                 self.review_max_tool_turns = n;
                 Ok(vec![])
             }
+            // A review always has a finite time limit (#405): no 0 for
+            // "unlimited", and the floor is 1 second.
+            "review.vote_timeout_secs" => {
+                self.review_vote_timeout_secs = extract_timeout_secs(key, value)?;
+                Ok(vec![])
+            }
+            "review.synthesis_timeout_secs" => {
+                self.review_synthesis_timeout_secs = extract_timeout_secs(key, value)?;
+                Ok(vec![])
+            }
             // ---- response.* ----
             "response.style" => {
                 let s = extract_string(key, value)?;
@@ -934,6 +974,18 @@ fn extract_positive_int(key: &str, value: ConfigValue) -> Result<usize, ConfigAc
             message: "expected an integer value".to_string(),
         }),
     }
+}
+
+/// A review timeout in seconds (#405): an integer of at least 1.
+fn extract_timeout_secs(key: &str, value: ConfigValue) -> Result<u64, ConfigAccessError> {
+    let n = extract_positive_int(key, value)?;
+    if n == 0 {
+        return Err(ConfigAccessError::InvalidValue {
+            key: key.to_string(),
+            message: "value must be at least 1 (a review always has a time limit)".to_string(),
+        });
+    }
+    Ok(n as u64)
 }
 
 fn extract_string_list(key: &str, value: ConfigValue) -> Result<Vec<String>, ConfigAccessError> {
@@ -1497,6 +1549,66 @@ mod tests {
         assert_eq!(config.review_max_tool_turns(), 10);
     }
 
+    // #405: the review waits 300 seconds for the votes and 90 seconds for
+    // the moderator by default.
+    #[test]
+    fn test_config_default_review_timeouts() {
+        let config = QuorumConfig::default();
+        assert_eq!(config.review_vote_timeout(), Duration::from_secs(300));
+        assert_eq!(config.review_synthesis_timeout(), Duration::from_secs(90));
+        assert_eq!(
+            config.config_get("review.vote_timeout_secs").unwrap(),
+            ConfigValue::Integer(300)
+        );
+        assert_eq!(
+            config.config_get("review.synthesis_timeout_secs").unwrap(),
+            ConfigValue::Integer(90)
+        );
+    }
+
+    #[test]
+    fn test_config_set_review_timeouts() {
+        let mut config = QuorumConfig::default();
+        config
+            .config_set("review.vote_timeout_secs", ConfigValue::Integer(600))
+            .unwrap();
+        config
+            .config_set("review.synthesis_timeout_secs", ConfigValue::Integer(1))
+            .unwrap();
+        assert_eq!(config.review_vote_timeout(), Duration::from_secs(600));
+        assert_eq!(config.review_synthesis_timeout(), Duration::from_secs(1));
+        assert_eq!(
+            config.config_get("review.vote_timeout_secs").unwrap(),
+            ConfigValue::Integer(600)
+        );
+    }
+
+    // #405: a review always has a finite time limit, so 0 ("unlimited") is
+    // rejected, as well as negative and non-integer values, and the key
+    // keeps the value it had.
+    #[test]
+    fn test_config_set_review_timeouts_reject_zero_and_invalid_values() {
+        let mut config = QuorumConfig::default();
+        for key in ["review.vote_timeout_secs", "review.synthesis_timeout_secs"] {
+            for value in [
+                ConfigValue::Integer(0),
+                ConfigValue::Integer(-1),
+                ConfigValue::String("300".to_string()),
+                ConfigValue::Boolean(true),
+            ] {
+                let err = config.config_set(key, value.clone()).unwrap_err();
+                assert!(
+                    matches!(err, ConfigAccessError::InvalidValue { .. }),
+                    "{key} = {:?} should be rejected, got {:?}",
+                    value,
+                    err
+                );
+            }
+        }
+        assert_eq!(config.review_vote_timeout(), Duration::from_secs(300));
+        assert_eq!(config.review_synthesis_timeout(), Duration::from_secs(90));
+    }
+
     #[test]
     fn test_config_default_response_style_is_empty() {
         let config = QuorumConfig::default();
@@ -1779,10 +1891,10 @@ mod tests {
     }
 
     #[test]
-    fn test_config_keys_returns_all_39() {
+    fn test_config_keys_returns_all_41() {
         let config = QuorumConfig::default();
         let keys = config.config_keys();
-        assert_eq!(keys.len(), 39);
+        assert_eq!(keys.len(), 41);
         // Spot-check existing keys
         assert!(keys.contains(&"models.participants".to_string()));
         assert!(keys.contains(&"output.format".to_string()));
@@ -1798,6 +1910,8 @@ mod tests {
         // Spot-check review key (#339)
         assert!(keys.contains(&"review.quorum".to_string()));
         assert!(keys.contains(&"review.tools".to_string()));
+        assert!(keys.contains(&"review.vote_timeout_secs".to_string()));
+        assert!(keys.contains(&"review.synthesis_timeout_secs".to_string()));
         // Spot-check response key (#353)
         assert!(keys.contains(&"response.style".to_string()));
         // Spot-check context key (#367)

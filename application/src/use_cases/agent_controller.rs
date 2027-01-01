@@ -1511,6 +1511,7 @@ impl SpawnContext {
                 quorum_met: output.quorum_met,
                 votes: output.votes,
                 synthesis: output.synthesis,
+                synthesis_error: output.synthesis_error,
                 review_tools: output.review_tools,
             }),
             Err(e) => {
@@ -1524,13 +1525,16 @@ impl SpawnContext {
 }
 
 /// Build the input of a Review interaction from the configuration the
-/// interaction was spawned with: `review.quorum`, `review.tools` and
-/// `review.max_tool_turns` (#339, #388).
+/// interaction was spawned with: `review.quorum`, `review.tools`,
+/// `review.max_tool_turns`, `review.vote_timeout_secs` and
+/// `review.synthesis_timeout_secs` (#339, #388, #405).
 fn review_input(material: &str, config: &QuorumConfig) -> RunReviewInput {
     RunReviewInput::new(material, config.models().clone())
         .with_quorum(config.review_quorum())
         .with_tools(config.review_tools())
         .with_max_tool_turns(config.review_max_tool_turns())
+        .with_vote_timeout(config.review_vote_timeout())
+        .with_synthesis_timeout(config.review_synthesis_timeout())
 }
 
 #[cfg(test)]
@@ -2772,5 +2776,29 @@ mod tests {
         assert_eq!(input.tools, ReviewTools::Read);
         assert_eq!(input.max_tool_turns, 25);
         assert_eq!(input.quorum, ReviewQuorum::All);
+    }
+
+    // #405: `review.vote_timeout_secs` and `review.synthesis_timeout_secs`
+    // (CLI overrides included) reach `RunReviewInput`; with the keys
+    // untouched it gets 300 and 90 seconds.
+    #[test]
+    fn test_review_input_passes_review_timeouts() {
+        use crate::ports::config_accessor::ConfigValue;
+        use std::time::Duration;
+
+        let defaults = review_input("diff", &QuorumConfig::default());
+        assert_eq!(defaults.vote_timeout, Duration::from_secs(300));
+        assert_eq!(defaults.synthesis_timeout, Duration::from_secs(90));
+
+        let mut config = QuorumConfig::default();
+        config
+            .config_set("review.vote_timeout_secs", ConfigValue::Integer(120))
+            .unwrap();
+        config
+            .config_set("review.synthesis_timeout_secs", ConfigValue::Integer(45))
+            .unwrap();
+        let input = review_input("diff", &config);
+        assert_eq!(input.vote_timeout, Duration::from_secs(120));
+        assert_eq!(input.synthesis_timeout, Duration::from_secs(45));
     }
 }

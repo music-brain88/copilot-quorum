@@ -78,6 +78,26 @@ pub struct ReviewArgs {
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
     )]
     pub max_tool_turns: Option<usize>,
+
+    /// Seconds to wait for the votes (at least 1); a vote that has not
+    /// answered by then is recorded as timed_out and not counted. Overrides
+    /// `review.vote_timeout_secs`
+    #[arg(
+        long,
+        value_name = "SECS",
+        value_parser = clap::builder::RangedU64ValueParser::<u64>::new().range(1..)
+    )]
+    pub vote_timeout: Option<u64>,
+
+    /// Seconds to wait for the moderator (at least 1); without a synthesis
+    /// by then, the result has the votes and the tally only. Overrides
+    /// `review.synthesis_timeout_secs`
+    #[arg(
+        long,
+        value_name = "SECS",
+        value_parser = clap::builder::RangedU64ValueParser::<u64>::new().range(1..)
+    )]
+    pub synthesis_timeout: Option<u64>,
 }
 
 /// Arguments for `copilot-quorum rpc` — talks the same wire protocol as
@@ -384,6 +404,62 @@ mod tests {
                 assert_eq!(ReviewTools::from(ReviewToolsArg::None), ReviewTools::None);
             }
             other => panic!("Expected Command::Review, got {:?}", other),
+        }
+    }
+
+    // #405: `--vote-timeout` and `--synthesis-timeout` are optional (the
+    // config keys stay as they are) and take whole seconds.
+    #[test]
+    fn review_timeouts_default_to_none_and_parse() {
+        let cli = Cli::try_parse_from(["copilot-quorum", "review", "--pr", "405"]).unwrap();
+        match cli.command {
+            Some(Command::Review(args)) => {
+                assert_eq!(args.vote_timeout, None);
+                assert_eq!(args.synthesis_timeout, None);
+            }
+            other => panic!("Expected Command::Review, got {:?}", other),
+        }
+
+        let cli = Cli::try_parse_from([
+            "copilot-quorum",
+            "review",
+            "--pr",
+            "405",
+            "--vote-timeout",
+            "240",
+            "--synthesis-timeout",
+            "120",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Review(args)) => {
+                assert_eq!(args.vote_timeout, Some(240));
+                assert_eq!(args.synthesis_timeout, Some(120));
+            }
+            other => panic!("Expected Command::Review, got {:?}", other),
+        }
+    }
+
+    // #405: a review always has a finite time limit, so 0 ("unlimited") is
+    // rejected, like negative and non-integer values.
+    #[test]
+    fn review_timeouts_reject_zero_negative_and_non_integer() {
+        for flag in ["--vote-timeout", "--synthesis-timeout"] {
+            for value in ["0", "-1", "2.5", "ten", ""] {
+                let err =
+                    Cli::try_parse_from(["copilot-quorum", "review", flag, value]).unwrap_err();
+                assert!(
+                    matches!(
+                        err.kind(),
+                        clap::error::ErrorKind::InvalidValue
+                            | clap::error::ErrorKind::ValueValidation
+                            | clap::error::ErrorKind::UnknownArgument
+                    ),
+                    "{flag} {:?}: unexpected error kind {:?}",
+                    value,
+                    err.kind()
+                );
+            }
         }
     }
 

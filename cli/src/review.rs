@@ -170,8 +170,17 @@ async fn run_with_sources<S: ReviewSources>(
             quorum_met,
             votes,
             synthesis,
+            synthesis_error,
             review_tools,
         }) => {
+            if let Some(reason) = &synthesis_error {
+                // #405: the votes met the quorum, so the result still has
+                // the votes and the tally, and the exit code follows them.
+                eprintln!(
+                    "Review synthesis unavailable: {}; the result has the votes and the tally only",
+                    reason
+                );
+            }
             if !quorum_met {
                 // `RunReviewUseCase` leaves exactly one vote per distinct
                 // configured review model (a failed or crashed model becomes
@@ -232,8 +241,9 @@ fn print_output(
 ) -> Result<()> {
     match output {
         ReviewOutputFormat::Synthesis => {
-            // No synthesis when the quorum was not met: nothing on stdout,
-            // the reason already went to stderr.
+            // No synthesis when the quorum was not met, or when the
+            // moderator gave none (#405): nothing on stdout, the reason
+            // already went to stderr.
             if let Some(synthesis) = synthesis {
                 println!("{}", synthesis.conclusion);
             }
@@ -301,6 +311,18 @@ fn apply_review_overrides(config: &mut QuorumConfig, args: &ReviewArgs) -> Resul
         config
             .config_set("review.max_tool_turns", ConfigValue::Integer(turns))
             .context("failed to apply --max-tool-turns")?;
+    }
+    if let Some(secs) = args.vote_timeout {
+        let secs = i64::try_from(secs).context("--vote-timeout is too large")?;
+        config
+            .config_set("review.vote_timeout_secs", ConfigValue::Integer(secs))
+            .context("failed to apply --vote-timeout")?;
+    }
+    if let Some(secs) = args.synthesis_timeout {
+        let secs = i64::try_from(secs).context("--synthesis-timeout is too large")?;
+        config
+            .config_set("review.synthesis_timeout_secs", ConfigValue::Integer(secs))
+            .context("failed to apply --synthesis-timeout")?;
     }
     Ok(())
 }
@@ -791,6 +813,25 @@ mod tests {
     const UNAVAILABLE: &str = "unavailable-model-339";
     /// A model that answers without a verdict line (#340).
     const NO_VERDICT: &str = "no-verdict-model-340";
+    /// Models whose session never answers (#405): any name with this prefix.
+    const SILENT: &str = "silent-model-405";
+    const SILENT_2: &str = "silent-model-405-b";
+
+    /// A session whose `send` never returns (#405).
+    struct SilentSession {
+        model: Model,
+    }
+
+    #[async_trait]
+    impl LlmSession for SilentSession {
+        fn model(&self) -> &Model {
+            &self.model
+        }
+
+        async fn send(&self, _content: &str) -> Result<String, GatewayError> {
+            std::future::pending().await
+        }
+    }
 
     struct ScriptedSession {
         model: Model,
@@ -810,7 +851,8 @@ mod tests {
 
     /// Every model approves (and the moderator echoes an approval), except
     /// `UNAVAILABLE`, whose session creation fails like an unknown model,
-    /// and `NO_VERDICT`, which answers with a preamble and no verdict line.
+    /// `NO_VERDICT`, which answers with a preamble and no verdict line, and
+    /// the `SILENT` models, which never answer (#405).
     struct ScriptedGateway;
 
     #[async_trait]
@@ -819,6 +861,11 @@ mod tests {
             let name = model.to_string();
             if name == UNAVAILABLE {
                 return Err(GatewayError::Other(format!("model unavailable: {}", model)));
+            }
+            if name.starts_with(SILENT) {
+                return Ok(Box::new(SilentSession {
+                    model: model.clone(),
+                }));
             }
             let response = if name == NO_VERDICT {
                 "Let me quickly check that the docs match the repo state."
@@ -873,6 +920,33 @@ mod tests {
     }
 
     async fn run_review_exit_code(review_models: &[&str], quorum: &str, test_name: &str) -> i32 {
+        run_review_exit_code_with(
+            review_models,
+            quorum,
+            ReviewRunOptions::default(),
+            test_name,
+        )
+        .await
+    }
+
+    /// What [`run_review_exit_code_with`] sets besides the models and the
+    /// quorum (#405).
+    #[derive(Default)]
+    struct ReviewRunOptions {
+        /// `models.moderator`; left at its default when `None`
+        moderator: Option<&'static str>,
+        /// `--vote-timeout`
+        vote_timeout: Option<u64>,
+        /// `--synthesis-timeout`
+        synthesis_timeout: Option<u64>,
+    }
+
+    async fn run_review_exit_code_with(
+        review_models: &[&str],
+        quorum: &str,
+        options: ReviewRunOptions,
+        test_name: &str,
+    ) -> i32 {
         let diff_path = std::env::temp_dir().join(format!(
             "copilot-quorum-review-{}-{}.diff",
             std::process::id(),
@@ -894,6 +968,14 @@ mod tests {
         config
             .config_set("review.quorum", ConfigValue::String(quorum.to_string()))
             .unwrap();
+        if let Some(moderator) = options.moderator {
+            config
+                .config_set(
+                    "models.moderator",
+                    ConfigValue::String(moderator.to_string()),
+                )
+                .unwrap();
+        }
 
         let args = ReviewArgs {
             pr: None,
@@ -902,6 +984,8 @@ mod tests {
             output: ReviewOutputFormat::Json,
             tools: None,
             max_tool_turns: None,
+            vote_timeout: options.vote_timeout,
+            synthesis_timeout: options.synthesis_timeout,
         };
         let exit = run(
             args,
@@ -917,6 +1001,123 @@ mod tests {
         .unwrap();
         let _ = std::fs::remove_file(&diff_path);
         exit
+    }
+
+    // ---- #405: votes and moderator that never answer ----
+    //
+    // On a paused clock, each run is wrapped in a limit longer than any the
+    // review sets itself; the elapsed time is on the paused clock.
+
+    /// [`run_review_exit_code_with`] within a 3600-second outer limit, with
+    /// the time it took on the (paused) clock.
+    async fn run_review_within_outer_limit(
+        review_models: &[&str],
+        options: ReviewRunOptions,
+        test_name: &str,
+    ) -> (i32, std::time::Duration) {
+        let start = tokio::time::Instant::now();
+        let exit = tokio::time::timeout(
+            std::time::Duration::from_secs(3600),
+            run_review_exit_code_with(review_models, "majority", options, test_name),
+        )
+        .await
+        .expect("the review did not return within the test's outer limit");
+        (exit, start.elapsed())
+    }
+
+    // One model of three never answers: the other two meet the quorum, and
+    // the review exits 0 once the default vote timeout (300 s) has passed.
+    #[tokio::test(start_paused = true)]
+    async fn run_exits_0_when_one_of_three_models_never_answers() {
+        let (exit, elapsed) = run_review_within_outer_limit(
+            &["claude-sonnet-4.5", "gpt-5.3-codex", SILENT],
+            ReviewRunOptions::default(),
+            "one-silent",
+        )
+        .await;
+        assert_eq!(exit, EXIT_APPROVED);
+        assert!(
+            elapsed >= std::time::Duration::from_secs(300),
+            "{elapsed:?}"
+        );
+        assert!(elapsed < std::time::Duration::from_secs(305), "{elapsed:?}");
+    }
+
+    // No model answers: every vote times out, the quorum is not met, and the
+    // review exits 2.
+    #[tokio::test(start_paused = true)]
+    async fn run_exits_2_when_no_model_answers() {
+        let (exit, _) = run_review_within_outer_limit(
+            &[SILENT, SILENT_2],
+            ReviewRunOptions::default(),
+            "all-silent",
+        )
+        .await;
+        assert_eq!(exit, EXIT_ERROR);
+    }
+
+    // The votes meet the quorum but the moderator never answers: the review
+    // still exits as the votes decide (0), after the synthesis timeout.
+    #[tokio::test(start_paused = true)]
+    async fn run_exits_as_the_votes_decide_when_the_moderator_never_answers() {
+        let (exit, elapsed) = run_review_within_outer_limit(
+            &["claude-sonnet-4.5", "gpt-5.3-codex"],
+            ReviewRunOptions {
+                moderator: Some(SILENT),
+                ..Default::default()
+            },
+            "silent-moderator",
+        )
+        .await;
+        assert_eq!(exit, EXIT_APPROVED);
+        assert!(elapsed >= std::time::Duration::from_secs(90), "{elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(95), "{elapsed:?}");
+    }
+
+    // `--vote-timeout` and `--synthesis-timeout` override the two keys and
+    // reach the review: 7 s for the votes, then 3 s for the moderator.
+    #[tokio::test(start_paused = true)]
+    async fn timeout_arguments_reach_the_review() {
+        let (exit, elapsed) = run_review_within_outer_limit(
+            &["claude-sonnet-4.5", "gpt-5.3-codex", SILENT],
+            ReviewRunOptions {
+                moderator: Some(SILENT_2),
+                vote_timeout: Some(7),
+                synthesis_timeout: Some(3),
+            },
+            "timeout-args",
+        )
+        .await;
+        assert_eq!(exit, EXIT_APPROVED);
+        assert!(elapsed >= std::time::Duration::from_secs(10), "{elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(15), "{elapsed:?}");
+    }
+
+    // #405: the JSON record keeps a timed-out vote as `verdict: "timed_out"`,
+    // and a met quorum without a synthesis as `quorum_met: true` with no
+    // `synthesis`; `approved` follows the cast votes.
+    #[test]
+    fn json_record_reports_timed_out_vote_and_no_synthesis() {
+        let votes = vec![
+            Vote::approve("claude-sonnet-4.5", "Looks safe."),
+            Vote::approve("gpt-5.3-codex", "LGTM."),
+            Vote::timed_out("grok-4.7", "did not answer in time"),
+        ];
+        let record = build_json_record(
+            Some(404),
+            None,
+            votes,
+            true,
+            None,
+            ReviewTools::None,
+            "2027-01-01T00:00:00.000Z".to_string(),
+        );
+        assert_eq!(record["quorum_met"], true);
+        assert_eq!(record["approved"], true);
+        assert!(record.get("synthesis").is_none());
+        let votes = record["votes"].as_array().unwrap();
+        assert_eq!(votes[2]["model"], "grok-4.7");
+        assert_eq!(votes[2]["verdict"], "timed_out");
     }
 
     #[tokio::test]
@@ -1080,6 +1281,8 @@ mod tests {
             output: ReviewOutputFormat::Json,
             tools: None,
             max_tool_turns: None,
+            vote_timeout: None,
+            synthesis_timeout: None,
         };
         let exit = run(
             args,
@@ -1429,6 +1632,8 @@ mod tests {
             output: ReviewOutputFormat::Json,
             tools,
             max_tool_turns: None,
+            vote_timeout: None,
+            synthesis_timeout: None,
         }
     }
 
@@ -1603,6 +1808,8 @@ mod tests {
             output: ReviewOutputFormat::Json,
             tools: Some(ReviewToolsArg::Read),
             max_tool_turns: None,
+            vote_timeout: None,
+            synthesis_timeout: None,
         };
         let exit = run_stubbed(
             args,
@@ -1793,6 +2000,8 @@ mod tests {
             output: ReviewOutputFormat::Json,
             tools: None,
             max_tool_turns: arg_turns,
+            vote_timeout: None,
+            synthesis_timeout: None,
         };
         let exit = run_stubbed(
             args,

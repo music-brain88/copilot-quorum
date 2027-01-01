@@ -30,7 +30,7 @@ use quorum_application::ports::conversation_logger::{
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::{Child, Command};
@@ -1922,11 +1922,7 @@ impl MessageRouter {
         let request_json = serde_json::to_string(request)?;
         trace!("Router sending: {}", request_json);
 
-        let mut writer = self.writer.lock().await;
-        let header = format!("Content-Length: {}\r\n\r\n", request_json.len());
-        writer.write_all(header.as_bytes()).await?;
-        writer.write_all(request_json.as_bytes()).await?;
-        writer.flush().await?;
+        write_frame(&self.writer, request_json.as_bytes()).await?;
         Ok(())
     }
 
@@ -1939,11 +1935,7 @@ impl MessageRouter {
         let response_json = serde_json::to_string(response)?;
         trace!("Router sending response: {}", response_json);
 
-        let mut writer = self.writer.lock().await;
-        let header = format!("Content-Length: {}\r\n\r\n", response_json.len());
-        writer.write_all(header.as_bytes()).await?;
-        writer.write_all(response_json.as_bytes()).await?;
-        writer.flush().await?;
+        write_frame(&self.writer, response_json.as_bytes()).await?;
         Ok(())
     }
 
@@ -2090,6 +2082,44 @@ impl MessageRouter {
     /// normally need to invoke this directly.
     pub fn deregister_session(&self, session_id: &str) {
         remove_session_rows(&self.routes, &self.permission_policies, session_id);
+    }
+}
+
+/// Write `body` as one `Content-Length` framed message to the shared
+/// `writer`, and flush it.
+///
+/// The caller's future may be dropped at any `.await`: the headless review
+/// drops a vote at its deadline and the moderator at its timeout (#405).
+/// Written in the caller's future, a frame dropped partway would leave half
+/// a frame on the connection every session shares, and the CLI would then
+/// misread the boundaries of every later frame. So:
+///
+/// - Nothing is written until the caller holds the writer's lock: a caller
+///   dropped while it waits for the lock writes no byte, and its message
+///   never reaches the CLI later.
+/// - Once the lock is held, the whole frame and the lock go to a task of
+///   their own, which writes and flushes the frame to its last byte even if
+///   the caller is dropped (dropping a `JoinHandle` detaches the task; it
+///   does not abort it). No other frame gets in between, as the task holds
+///   the lock until the frame is flushed.
+/// - The caller waits for that task, so a write error reaches the caller
+///   while it waits, and the frames one caller sends in turn keep their
+///   order.
+async fn write_frame<W>(writer: &Arc<Mutex<W>>, body: &[u8]) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let mut frame = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+    frame.extend_from_slice(body);
+
+    let mut guard = Arc::clone(writer).lock_owned().await;
+    let write = tokio::spawn(async move {
+        guard.write_all(&frame).await?;
+        guard.flush().await
+    });
+    match write.await {
+        Ok(result) => result,
+        Err(join_error) => Err(std::io::Error::other(join_error)),
     }
 }
 
@@ -3162,5 +3192,149 @@ mod tests {
         let pending = pending.read().unwrap();
         assert_eq!(pending.len(), 1);
         assert!(pending.contains_key(&2));
+    }
+
+    // ==================== write_frame ====================
+
+    /// The test's own limit around each frame test, so a write that hangs
+    /// fails the test instead of stopping `cargo test`.
+    const FRAME_TEST_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// The capacity of the pipe the frame tests write into: small, so a
+    /// large frame fits in neither the pipe nor the `BufWriter`.
+    const PIPE_CAPACITY: usize = 64;
+
+    /// The default capacity of `tokio::io::BufWriter` (8 KiB), which the
+    /// router's writer has (`BufWriter::new` in `MessageRouter::spawn_internal`).
+    const BUF_WRITER_CAPACITY: usize = 8 * 1024;
+
+    /// `body` as the router frames it.
+    fn frame(body: &[u8]) -> Vec<u8> {
+        let mut frame = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    /// A frame body larger than the `BufWriter` and the pipe together, so
+    /// writing it has to wait for the reader partway.
+    fn large_body() -> Vec<u8> {
+        vec![b'a'; BUF_WRITER_CAPACITY + PIPE_CAPACITY + 1024]
+    }
+
+    /// Poll `fut` once; `true` when it is still pending.
+    async fn poll_once<F: std::future::Future + ?Sized>(fut: &mut std::pin::Pin<Box<F>>) -> bool {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx).is_pending())).await
+    }
+
+    /// Write frame `body` with `write_frame`, then shut the writer down while
+    /// `server` reads everything, and return the bytes `server` read. The
+    /// write and the read run together: the write is not awaited first.
+    async fn write_and_read_all(
+        writer: &Arc<Mutex<BufWriter<tokio::io::DuplexStream>>>,
+        server: &mut tokio::io::DuplexStream,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let write = async {
+            write_frame(writer, body).await.expect("writing the frame");
+            writer.lock().await.shutdown().await.expect("shutting down");
+        };
+        let read = async {
+            let mut bytes = Vec::new();
+            server.read_to_end(&mut bytes).await.expect("reading");
+            bytes
+        };
+        let ((), bytes) = tokio::join!(write, read);
+        bytes
+    }
+
+    // A frame whose caller is dropped partway through writing it (the vote
+    // deadline and the moderator's timeout drop such callers) is still
+    // written to its last byte, so the next frame follows a whole frame and
+    // the CLI reads the frame boundaries right.
+    #[tokio::test]
+    async fn write_frame_finishes_the_frame_of_a_caller_dropped_partway() {
+        tokio::time::timeout(FRAME_TEST_LIMIT, async {
+            let (client, mut server) = tokio::io::duplex(PIPE_CAPACITY);
+            let writer = Arc::new(Mutex::new(BufWriter::new(client)));
+            let body_a = large_body();
+            let body_b = br#"{"frame":"b"}"#.to_vec();
+
+            // Start writing frame A: it waits partway, the pipe being full.
+            let mut write_a = Box::pin(write_frame(&writer, &body_a));
+            assert!(
+                poll_once(&mut write_a).await,
+                "writing frame A did not wait"
+            );
+            // Let a write that runs apart from the caller fill the pipe too.
+            tokio::task::yield_now().await;
+            drop(write_a);
+
+            let bytes = write_and_read_all(&writer, &mut server, &body_b).await;
+
+            let mut expected = frame(&body_a);
+            expected.extend_from_slice(&frame(&body_b));
+            assert!(
+                bytes == expected,
+                "read {} bytes, expected frame A ({} bytes) then frame B ({} bytes)",
+                bytes.len(),
+                frame(&body_a).len(),
+                frame(&body_b).len()
+            );
+        })
+        .await
+        .expect("the frame test did not finish within its limit");
+    }
+
+    // A frame whose caller is dropped while it waits for the writer is not
+    // written at all: a request the caller gave up on does not reach the
+    // CLI later.
+    #[tokio::test]
+    async fn write_frame_writes_nothing_for_a_caller_dropped_before_writing() {
+        tokio::time::timeout(FRAME_TEST_LIMIT, async {
+            let (client, mut server) = tokio::io::duplex(PIPE_CAPACITY);
+            let writer = Arc::new(Mutex::new(BufWriter::new(client)));
+            let body_a = large_body();
+            let body_b = br#"{"frame":"b"}"#.to_vec();
+
+            let held = writer.lock().await;
+            let mut write_a = Box::pin(write_frame(&writer, &body_a));
+            assert!(
+                poll_once(&mut write_a).await,
+                "writing frame A did not wait for the writer"
+            );
+            tokio::task::yield_now().await;
+            drop(write_a);
+            drop(held);
+
+            let bytes = write_and_read_all(&writer, &mut server, &body_b).await;
+
+            assert!(
+                bytes == frame(&body_b),
+                "read {} bytes, expected frame B only ({} bytes)",
+                bytes.len(),
+                frame(&body_b).len()
+            );
+        })
+        .await
+        .expect("the frame test did not finish within its limit");
+    }
+
+    // A write that fails while the caller waits returns the error to the
+    // caller.
+    #[tokio::test]
+    async fn write_frame_returns_a_write_error_to_its_caller() {
+        tokio::time::timeout(FRAME_TEST_LIMIT, async {
+            let (client, server) = tokio::io::duplex(PIPE_CAPACITY);
+            drop(server);
+            let writer = Arc::new(Mutex::new(BufWriter::new(client)));
+
+            let error = write_frame(&writer, br#"{"frame":"a"}"#)
+                .await
+                .expect_err("writing to a closed pipe succeeded");
+
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        })
+        .await
+        .expect("the frame test did not finish within its limit");
     }
 }

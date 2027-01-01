@@ -7,10 +7,12 @@
 //!
 //! Contract notes (v1):
 //! - Per-vote outcome is a `verdict` (`approve` / `reject` / `abstain` /
-//!   `model_error` / `no_verdict`), not a boolean. `abstain`, `model_error`
-//!   and `no_verdict` are recorded for visibility but excluded from the
-//!   voting denominator. `no_verdict` (pr_review; additive to v1, #340) is a
-//!   response that declared no readable verdict.
+//!   `model_error` / `no_verdict` / `timed_out`), not a boolean. `abstain`,
+//!   `model_error`, `no_verdict` and `timed_out` are recorded for visibility
+//!   but excluded from the voting denominator. `no_verdict` (pr_review;
+//!   additive to v1, #340) is a response that declared no readable verdict.
+//!   `timed_out` (pr_review; additive to v1, #405) is a model that did not
+//!   answer within the review's vote timeout.
 //! - A full `quorum_result` **record** = [`QuorumResultPayload`] + `type` +
 //!   `timestamp`. The JSONL sink injects those two fields when logging;
 //!   every other sink (stdout, RPC) must produce the identical shape via
@@ -118,12 +120,15 @@ pub struct QuorumResultPayload {
     pub approved: bool,
     /// The rule used to aggregate votes
     pub rule: QuorumRule,
-    /// All individual votes (including abstain / model_error / no_verdict)
+    /// All individual votes (including abstain / model_error / no_verdict /
+    /// timed_out)
     pub votes: Vec<Vote>,
     /// Aggregated rejection feedback, if the vote did not pass
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feedback: Option<String>,
-    /// Moderator's synthesized review (pr_review; additive to v1, #300)
+    /// Moderator's synthesized review (pr_review; additive to v1, #300).
+    /// Omitted when the quorum was not met, and also when it was met but the
+    /// moderator gave no synthesis (timed out or failed — #405)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub synthesis: Option<SynthesisResult>,
     /// Whether enough configured models cast a vote for the outcome to count

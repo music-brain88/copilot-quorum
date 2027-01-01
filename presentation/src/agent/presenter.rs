@@ -401,7 +401,8 @@ impl ReplPresenter {
                                 quorum_domain::VoteVerdict::Approve => "✓",
                                 quorum_domain::VoteVerdict::Reject => "✗",
                                 quorum_domain::VoteVerdict::Abstain
-                                | quorum_domain::VoteVerdict::ModelError => "!",
+                                | quorum_domain::VoteVerdict::ModelError
+                                | quorum_domain::VoteVerdict::TimedOut => "!",
                                 quorum_domain::VoteVerdict::NoVerdict => "?",
                             };
                             format!("{}: {}", truncate_model_name(&v.model), icon)

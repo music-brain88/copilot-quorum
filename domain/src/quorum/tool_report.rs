@@ -36,6 +36,13 @@ pub enum VoteEnding {
     /// The loop stopped on a gateway error. The vote is `model_error`, and
     /// the report holds the calls made before the error.
     Error,
+    /// The loop did not finish within the review's vote timeout
+    /// (`review.vote_timeout_secs`, #405). The vote is `timed_out`, and the
+    /// report holds the calls whose tools returned before the vote stopped.
+    /// The vote stops at the loop's first wait after the timeout, so a call
+    /// whose synchronous tool was still running at the timeout is in it too,
+    /// once that tool returns.
+    TimedOut,
 }
 
 /// What became of one tool call of a vote
@@ -138,7 +145,10 @@ impl ToolCallRecord {
 ///
 /// The calls of the response that made the loop cut the vote off are not in
 /// `calls`: the loop neither ran nor answered them, and `ending` is
-/// [`VoteEnding::CutOff`].
+/// [`VoteEnding::CutOff`]. A call whose tool was still running at the vote
+/// timeout ([`VoteEnding::TimedOut`], #405) is in `calls` once its tool
+/// returns: a synchronous tool cannot be stopped while it runs, and the
+/// vote stops only at the loop's next wait, after the call is recorded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoteToolReport {
     ending: VoteEnding,
@@ -252,6 +262,7 @@ mod tests {
             (VoteEnding::CutOff, "cut_off"),
             (VoteEnding::NoFinalAnswer, "no_final_answer"),
             (VoteEnding::Error, "error"),
+            (VoteEnding::TimedOut, "timed_out"),
         ] {
             assert_eq!(serde_json::to_value(ending).unwrap(), expected);
         }

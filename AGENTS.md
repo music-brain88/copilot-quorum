@@ -107,7 +107,7 @@ User config via `~/.config/copilot-quorum/init.lua`, loaded at startup. Feature-
 
 **Lua APIs**:
 - `quorum.on(event, callback)` — Event subscription (ScriptLoading, ScriptLoaded, ConfigChanged, ModeChanged, SessionStarted, ToolCallBefore, ToolCallAfter, PhaseChanged, PlanCreated, QuorumResult)
-- `quorum.config.get(key)` / `quorum.config.set(key, value)` / `quorum.config.keys()` — Runtime config access via `ConfigAccessorPort` (39 keys, all read-write)
+- `quorum.config.get(key)` / `quorum.config.set(key, value)` / `quorum.config.keys()` — Runtime config access via `ConfigAccessorPort` (41 keys, all read-write)
 - `quorum.config["key"]` — Metatable proxy (`__index`/`__newindex`)
 - `quorum.keymap.set(mode, key, action)` — Custom keybindings (mode: normal/insert/command, action: string or Lua callback)
 - `quorum.command.register(name, opts)` — User-defined slash commands (opts: fn, description, usage)
@@ -136,7 +136,7 @@ User config via `~/.config/copilot-quorum/init.lua`, loaded at startup. Feature-
 - `repl.*` — show_progress, history_file
 - `context_budget.*` — max_entry_bytes, max_total_bytes, recent_full_count
 - `supervisor.*` — reporter (`auto`/`none` — #309)
-- `review.*` — quorum (`majority`/`all` — headless `review` の定足数。`models.review` のうち票を投じる必要があるモデルの数で、満たさなければ終了コード 2 と `quorum_met: false` — #339)、tools (`none`/`read` — headless `review` の投票するモデルに渡す道具。`read` で `read_file`・`glob_search`・`grep_search` の 3 つだけを渡し、作業ディレクトリ(`-w`)を読んでから票を投じさせる。統合役は道具を持たない。`--pr` の審査では、モデルを呼ぶ前に `-w` の HEAD が PR の先頭のコミットと同じことを確かめ、違えば終了コード 2。結果の JSON と JSONL と Lua に `review_tools` を出し、票ごとの道具の呼び出しの記録を `votes[].tool_report` に出す — #388・#396)、max_tool_turns (道具ありの票ごとの道具のターンの上限。1 以上の整数で既定 10。`execute_review` が `RunReviewInput::max_tool_turns` に渡し、`ExecutionParams` は使わない — #388)。`review` の引数 `--tools` と `--max-tool-turns` は、渡したときだけこの 2 つを上書きする
+- `review.*` — quorum (`majority`/`all` — headless `review` の定足数。`models.review` のうち票を投じる必要があるモデルの数で、満たさなければ終了コード 2 と `quorum_met: false` — #339)、tools (`none`/`read` — headless `review` の投票するモデルに渡す道具。`read` で `read_file`・`glob_search`・`grep_search` の 3 つだけを渡し、作業ディレクトリ(`-w`)を読んでから票を投じさせる。統合役は道具を持たない。`--pr` の審査では、モデルを呼ぶ前に `-w` の HEAD が PR の先頭のコミットと同じことを確かめ、違えば終了コード 2。結果の JSON と JSONL と Lua に `review_tools` を出し、票ごとの道具の呼び出しの記録を `votes[].tool_report` に出す — #388・#396)、max_tool_turns (道具ありの票ごとの道具のターンの上限。1 以上の整数で既定 10。`execute_review` が `RunReviewInput::max_tool_turns` に渡し、`ExecutionParams` は使わない — #388)、vote_timeout_secs (票を待つ時間の上限の秒。1 以上の整数で既定 300。全部の票に共通の締切で、タスクの中で `timeout_at` をかけ(道具ありの票は `run_tool_loop` にかけて `tool_report` を残す)、締切 + 5 秒の安全網で残ったタスクを `abort_all` する。超えた票は `verdict: timed_out`(道具ありは `ending: timed_out`)で、投じられた票に数えない — #405)、synthesis_timeout_secs (統合役を待つ時間の上限の秒。1 以上の整数で既定 90。票が定足数を満たせば、統合役が時間切れでもエラーでも、票と集計を持つ結果(`quorum_met: true`・`synthesis` 無し・終了コードは票のとおり)を返し、理由を stderr に 1 行で書く — #405)。上限なしの値は無い。`review` の引数 `--tools`・`--max-tool-turns`・`--vote-timeout`・`--synthesis-timeout` は、渡したときだけ対応するキーを上書きする
 - `response.*` — style（モデルの応答の書き方(言語と口調)の自由な文字列。空でなければ `ResponseStyleGateway`(`application/src/response_style.rs`)が全セッションの system prompt の末尾に、指示と「判定行などの機械的に読む語を指定の形のまま書く」決まった文を足す。空なら何も足さない — #353）
 - `context.*` — home_claude_md（ホームの `~/.claude/CLAUDE.md` を Agent の Context Gathering で読むか。既定は `false` で読まない。`true` でも Primary Context にせず、`ProjectContext::user_global_instructions` として独立の見出しの下でプロンプトに入れ、探索を省かない。`/init` は値に関係なく読まない。値は `ExecutionParams::include_home_claude_md` を通り、読むのは `ContextLoaderPort::load_home_claude_md` だけ — #367）
 
