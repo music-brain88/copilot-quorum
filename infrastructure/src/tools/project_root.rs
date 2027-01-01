@@ -27,12 +27,23 @@
 //! 5. Once a path is known to be outside, the error is the same whether or
 //!    not the path exists, so error differences do not tell whether a file
 //!    outside the root exists.
+//! 6. A path that leads into `.git` (Issue #401) is refused.
+//!    [`ProjectRoot::resolve`] refuses a tool argument with a `.git`
+//!    component once `.` and `..` are resolved, and a real path with a
+//!    `.git` component below the root. Both `resolve` and
+//!    [`ProjectRoot::locate`] refuse a symbolic link whose target, with `.`
+//!    and `..` resolved (rule 2), has a `.git` component, before anything
+//!    the target names is touched: so a link through a `.git` that is
+//!    itself a link, and a link to a missing path in `.git`, are refused
+//!    too. The name is compared without regard to ASCII case
+//!    ([`is_git_name`]).
 //!
 //! The check works on real (symlink-free) paths, and tools open the real path
 //! it returns without resolving the given path again. A race in which another
 //! process replaces a path component between the check and the read is out of
 //! scope.
 
+use super::ignore_rules::is_git_name;
 use quorum_domain::tool::{
     entities::ToolCall,
     value_objects::{ToolError, ToolResult},
@@ -71,6 +82,11 @@ pub enum PathAccessError {
     TooManyLinks,
     /// Any other I/O error on a path inside the project root.
     Io(io::Error),
+    /// The path leads into `.git` (rule 6): from [`ProjectRoot::resolve`]
+    /// for a tool argument, and from both `resolve` and
+    /// [`ProjectRoot::locate`] for a symbolic link whose target goes through
+    /// `.git`. Checked after [`PathAccessError::OutsideRoot`].
+    GitDir,
 }
 
 /// A path inside the project root, as found by [`ProjectRoot::locate`].
@@ -130,8 +146,18 @@ impl ProjectRoot {
 
     /// Resolve a path given in a tool argument (relative to the root, or
     /// absolute).
+    ///
+    /// Refuses a path that leads into `.git` (rule 6), whether or not it
+    /// exists.
     pub fn resolve(&self, path: &Path) -> Result<ResolvedPath, PathAccessError> {
-        let located = self.locate(&self.canonical, path)?;
+        let full = self.lexical(&[], path)?;
+        if full.iter().any(|name| is_git_name(name)) {
+            return Err(PathAccessError::GitDir);
+        }
+        let located = self.walk(&[], full)?;
+        if self.is_in_git_dir(&located.real) {
+            return Err(PathAccessError::GitDir);
+        }
         Ok(ResolvedPath {
             display: normalize_lexically(path),
             real: located.real,
@@ -145,12 +171,33 @@ impl ProjectRoot {
     /// earlier call; a relative `path` is taken relative to it. Returns the
     /// real path inside the root, or why it cannot be read (see the module
     /// documentation for the rules).
+    ///
+    /// Of rule 6, `locate` refuses only a symbolic link whose target goes
+    /// through `.git` ([`PathAccessError::GitDir`]). A `.git` component of
+    /// `path` itself, and a real path inside `.git`, are left to the caller
+    /// ([`ProjectRoot::resolve`] refuses them; a walk skips the name `.git`
+    /// and checks [`ProjectRoot::is_in_git_dir`]).
     pub(crate) fn locate(&self, base: &Path, path: &Path) -> Result<Located, PathAccessError> {
         let base_rel = self
             .relative_components(base)
             .ok_or(PathAccessError::OutsideRoot)?;
         let full = self.lexical(&base_rel, path)?;
         self.walk(&base_rel, full)
+    }
+
+    /// Whether the real path `real` has a `.git` component below the root.
+    pub(crate) fn is_in_git_dir(&self, real: &Path) -> bool {
+        self.relative_components(real)
+            .is_some_and(|names| names.iter().any(|name| is_git_name(name)))
+    }
+
+    /// The components below the root of a path accepted by
+    /// [`ProjectRoot::resolve`] (its `display`), as walked: relative to the
+    /// root, or absolute in either of the root's forms.
+    pub(crate) fn below_root(&self, display: &Path) -> PathBuf {
+        self.lexical(&[], display)
+            .map(|names| names.into_iter().collect())
+            .unwrap_or_default()
     }
 
     /// Components of a real path below the root (empty for the root itself).
@@ -232,8 +279,14 @@ impl ProjectRoot {
                     return Err(PathAccessError::TooManyLinks);
                 }
                 let target = fs::read_link(&candidate).map_err(PathAccessError::from_io)?;
-                // The target is checked before anything it names is touched.
+                // The target is checked before anything it names is touched:
+                // it must stay inside the root (rules 2 and 3) and must not
+                // go through `.git` (rule 6), even when `.git` is itself a
+                // link or the target is missing.
                 let mut next = self.lexical(&resolved, &target)?;
+                if next.iter().any(|name| is_git_name(name)) {
+                    return Err(PathAccessError::GitDir);
+                }
                 next.extend(pending.drain(..));
                 let shared = common_prefix_len(&resolved, &next);
                 while resolved.len() > shared {
@@ -280,8 +333,18 @@ impl PathAccessError {
                 io::ErrorKind::PermissionDenied => ToolError::permission_denied(path),
                 _ => ToolError::execution_failed(format!("Failed to access '{}': {}", path, error)),
             },
+            Self::GitDir => git_dir_error(&format!("Path '{}'", path)),
         }
     }
+}
+
+/// The error for an argument that leads into `.git` (Issue #401).
+pub(crate) fn git_dir_error(subject: &str) -> ToolError {
+    ToolError::invalid_argument(format!(
+        "{} leads into '.git'. Read tools never read '.git' (the git repository's own \
+         data); read the project's files instead.",
+        subject
+    ))
 }
 
 /// The error for an argument that points outside the project root.

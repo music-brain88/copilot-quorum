@@ -37,6 +37,8 @@ chrono = { workspace = true }
 
 # File system operations
 glob = "0.3"
+# .gitignore matching for the search tools (matcher only, not its walker; #401)
+ignore = "0.4"
 regex = "1"
 
 # Async utilities
