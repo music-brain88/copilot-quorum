@@ -61,7 +61,7 @@ copilot-quorum -w /tmp/pr-123 review --pr 123 --tools read --max-tool-turns 25  
 | `--pr <NUMBER>` | PR 番号（`gh pr diff` / `gh pr view --json title` で diff + title を取得。`--diff` と排他） |
 | `--diff <PATH>` | diff/patch ファイルのパス（`--pr` も `--diff` も省略すると stdin から読む） |
 | `--focus <TEXT>` | レビューの観点をモデルに指示（例: `"並行処理の安全性"`） |
-| `--output <FORMAT>` | `synthesis`（デフォルト。moderator の統合レビュー Markdown をそのまま出力）または `json`（`quorum_result` v1 の構造化 JSON。`votes` / `synthesis` / `quorum_met` / `review_tools` / `target: {pr, title}` を含む） |
+| `--output <FORMAT>` | `synthesis`（デフォルト。moderator の統合レビュー Markdown をそのまま出力）または `json`（`quorum_result` v1 の構造化 JSON。`votes` / `synthesis` / `quorum_met` / `review_tools` / `target: {pr, title}` を含む。道具ありの審査では、票ごとに道具の呼び出しの記録 `votes[].tool_report` も含む — #396） |
 | `--tools <TOOLS>` | 投票するモデルに渡す道具。`none` か `read` で、渡したときだけ設定キー `review.tools` を上書きする（#388）。`--pr` と `read` を組み合わせると、モデルを呼ぶ前に、`-w` の作業ツリーの HEAD が PR の先頭のコミットと同じことを確かめる |
 | `--max-tool-turns <N>` | 道具ありの票ごとの、道具のターンの上限。1 以上の整数で、渡したときだけ設定キー `review.max_tool_turns`（既定 10）を上書きする（#388）。`review.tools` が `none` のときは使われない |
 
