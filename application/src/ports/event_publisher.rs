@@ -529,6 +529,60 @@ mod tests {
         assert_eq!(logged_payload["votes"][2]["verdict"], "no_verdict");
     }
 
+    // #396: the tool report of a vote with read tools reaches Lua
+    // `votes_json` and the JSONL log in the shape of the stdout JSON, and a
+    // vote without tools has no `tool_report` key in either.
+    #[test]
+    fn test_publishers_emit_tool_report_of_a_vote_with_read_tools() {
+        use quorum_domain::quorum::{ToolCallRecord, ToolCallStatus, VoteEnding, VoteToolReport};
+
+        let report = VoteToolReport::new(
+            VoteEnding::Final,
+            vec![ToolCallRecord {
+                path: Some("src/lib.rs".to_string()),
+                ..ToolCallRecord::new("read_file", ToolCallStatus::Ok)
+            }],
+        );
+        let result = VoteResult::from_votes(vec![
+            Vote::approve("model-a", "OK").with_tool_report(report),
+            Vote::approve("model-b", "OK"),
+        ]);
+        let payload =
+            QuorumResultPayload::new(QuorumTopic::PrReview, None, &result).with_quorum_met(true);
+        let expected = serde_json::json!({
+            "ending": "final",
+            "executed": 1,
+            "after_limit": 0,
+            "not_available": 0,
+            "calls": [{"tool": "read_file", "path": "src/lib.rs", "status": "ok"}]
+        });
+
+        let engine = Arc::new(RecordingScriptEngine {
+            events: Mutex::new(Vec::new()),
+            available: true,
+        });
+        ScriptEventPublisher::new(engine.clone())
+            .publish(AppEvent::QuorumResult(Box::new(payload.clone())));
+        let events = engine.events.lock().unwrap();
+        let (_, data) = &events[0];
+        let votes_json = match data.fields().get("votes_json") {
+            Some(ScriptValue::String(s)) => s.clone(),
+            other => panic!("votes_json missing: {:?}", other),
+        };
+        let votes: serde_json::Value = serde_json::from_str(&votes_json).unwrap();
+        assert_eq!(votes[0]["tool_report"], expected);
+        assert!(votes[1].get("tool_report").is_none());
+
+        let logger = Arc::new(RecordingLogger {
+            events: Mutex::new(Vec::new()),
+        });
+        ConversationLogEventPublisher::new(logger.clone())
+            .publish(AppEvent::QuorumResult(Box::new(payload)));
+        let logged = logger.events.lock().unwrap();
+        assert_eq!(logged[0].1["votes"][0]["tool_report"], expected);
+        assert!(logged[0].1["votes"][1].get("tool_report").is_none());
+    }
+
     #[test]
     fn test_script_publisher_emits_quorum_met_true_for_pr_review_with_quorum() {
         let engine = Arc::new(RecordingScriptEngine {

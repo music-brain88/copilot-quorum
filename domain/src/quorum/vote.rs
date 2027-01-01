@@ -2,6 +2,7 @@
 //!
 //! This module defines the core voting primitives used in Quorum decision making.
 
+use super::tool_report::VoteToolReport;
 use serde::{Deserialize, Serialize};
 
 /// The verdict a model returned for a Quorum decision
@@ -50,6 +51,11 @@ pub struct Vote {
     pub reasoning: String,
     /// Confidence level (0.0 to 1.0, if available)
     pub confidence: Option<f64>,
+    /// What the vote did with its read tools (headless `review` with
+    /// `review.tools = read`; additive to v1, #396). Omitted for a vote
+    /// without tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_report: Option<VoteToolReport>,
 }
 
 impl Vote {
@@ -64,6 +70,7 @@ impl Vote {
             verdict,
             reasoning: reasoning.into(),
             confidence: None,
+            tool_report: None,
         }
     }
 
@@ -114,6 +121,12 @@ impl Vote {
     /// Add confidence level to the vote
     pub fn with_confidence(mut self, confidence: f64) -> Self {
         self.confidence = Some(confidence.clamp(0.0, 1.0));
+        self
+    }
+
+    /// Attach the tool report of a vote with read tools (#396)
+    pub fn with_tool_report(mut self, report: VoteToolReport) -> Self {
+        self.tool_report = Some(report);
         self
     }
 
