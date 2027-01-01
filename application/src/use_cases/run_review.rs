@@ -34,7 +34,7 @@ mod read_tools;
 
 pub use read_tools::{
     CUT_OFF_NOTE, DEFAULT_REVIEW_MAX_TOOL_TURNS, MAX_CALLS_AFTER_LIMIT, NO_FINAL_ANSWER_NOTE,
-    REVIEW_READ_TOOLS, TOOL_LIMIT_NOTE,
+    RECORDED_TOOL_ARGS, REVIEW_READ_TOOLS, TOOL_LIMIT_NOTE,
 };
 
 use super::run_agent::review::query_model_for_review;
@@ -45,7 +45,7 @@ use crate::ports::tool_executor::ToolExecutorPort;
 use crate::ports::tool_schema::ToolSchemaPort;
 use quorum_domain::quorum::{
     QuorumResultPayload, QuorumTopic, ReviewQuorum, ReviewTools, ReviewVerdict, Vote, VoteResult,
-    parse_review_verdict,
+    VoteToolReport, parse_review_verdict,
 };
 use quorum_domain::{Model, ModelConfig, ReviewPromptTemplate, SynthesisResult};
 use read_tools::{not_final_reasoning, query_model_for_review_with_read_tools, read_tools_schema};
@@ -135,6 +135,16 @@ enum VotePath {
     TextOnly,
     /// `review.tools = read`: [`query_model_for_review_with_read_tools`].
     ReadTools(Arc<ReadToolsVote>),
+}
+
+/// `vote` with the tool report of a vote with read tools (#396), if it has
+/// one. A vote whose task died (panic) has no report: the report was inside
+/// the task.
+fn with_tool_report(vote: Vote, tool_report: Option<VoteToolReport>) -> Vote {
+    match tool_report {
+        Some(report) => vote.with_tool_report(report),
+        None => vote,
+    }
 }
 
 /// What a vote task got from its model.
@@ -285,17 +295,22 @@ impl RunReviewUseCase {
             let vote_path = vote_path.clone();
 
             let handle = join_set.spawn(async move {
-                let result = match vote_path {
-                    VotePath::TextOnly => query_model_for_review(
-                        gateway.as_ref(),
-                        &task_model,
-                        system_prompt,
-                        &prompt,
-                    )
-                    .await
-                    .map(VoteAnswer::Final),
+                // A vote with read tools also returns its tool report (#396),
+                // a text-only vote has none.
+                let (result, tool_report) = match vote_path {
+                    VotePath::TextOnly => (
+                        query_model_for_review(
+                            gateway.as_ref(),
+                            &task_model,
+                            system_prompt,
+                            &prompt,
+                        )
+                        .await
+                        .map(VoteAnswer::Final),
+                        None,
+                    ),
                     VotePath::ReadTools(read) => {
-                        query_model_for_review_with_read_tools(
+                        let (answer, report) = query_model_for_review_with_read_tools(
                             gateway.as_ref(),
                             read.tool_executor.as_ref(),
                             &task_model,
@@ -304,10 +319,11 @@ impl RunReviewUseCase {
                             &read.tools,
                             read.max_tool_turns,
                         )
-                        .await
+                        .await;
+                        (answer, Some(report))
                     }
                 };
-                (task_model, result)
+                (task_model, result, tool_report)
             });
             task_models.insert(handle.id(), model.clone());
         }
@@ -333,7 +349,7 @@ impl RunReviewUseCase {
             };
 
             match result {
-                Ok((model, Ok(answer))) => {
+                Ok((model, Ok(answer), tool_report)) => {
                     // A no-verdict response reports `approved = false` to the
                     // progress notifier, like a model error: the notifier
                     // only knows approved / not approved, and the final
@@ -384,12 +400,17 @@ impl RunReviewUseCase {
                         }
                     };
                     progress.on_quorum_model_complete(&model, approved);
-                    votes.push(vote);
+                    votes.push(with_tool_report(vote, tool_report));
                 }
-                Ok((model, Err(e))) => {
+                Ok((model, Err(e), tool_report)) => {
                     warn!("Model {} failed to review: {}", model, e);
                     progress.on_quorum_model_complete(&model, false);
-                    votes.push(Vote::model_error(model.to_string(), e.to_string()));
+                    // A vote with read tools keeps the calls it made before
+                    // the error (#396).
+                    votes.push(with_tool_report(
+                        Vote::model_error(model.to_string(), e.to_string()),
+                        tool_report,
+                    ));
                 }
                 Err(e) => {
                     warn!("Task join error: {}", e);
@@ -1362,10 +1383,10 @@ mod tests {
     // ==================== review.tools = read (#388) ====================
 
     use crate::ports::llm_gateway::ToolResultMessage;
-    use quorum_domain::quorum::VoteVerdict;
+    use quorum_domain::quorum::{ToolCallRecord, ToolCallStatus, VoteEnding, VoteVerdict};
     use quorum_domain::session::response::{ContentBlock, LlmResponse, StopReason};
     use quorum_domain::tool::entities::{RiskLevel, ToolCall, ToolDefinition, ToolSpec};
-    use quorum_domain::tool::value_objects::ToolResult;
+    use quorum_domain::tool::value_objects::{ToolError, ToolResult};
 
     /// What a [`ToolScriptedSession`] saw.
     #[derive(Default)]
@@ -1442,14 +1463,32 @@ mod tests {
     /// A response with one `ToolUse` block per `(id, tool name)`, after an
     /// optional text.
     fn tool_use(text: Option<&str>, calls: &[(&str, &str)]) -> LlmResponse {
+        let calls: Vec<_> = calls
+            .iter()
+            .map(|(id, name)| (*id, *name, serde_json::json!({})))
+            .collect();
+        tool_use_with_args(text, &calls)
+    }
+
+    /// A response with one `ToolUse` block per `(id, tool name, arguments)`,
+    /// after an optional text. `arguments` is a JSON object.
+    fn tool_use_with_args(
+        text: Option<&str>,
+        calls: &[(&str, &str, serde_json::Value)],
+    ) -> LlmResponse {
         let mut content: Vec<ContentBlock> = text
             .map(|t| ContentBlock::Text(t.to_string()))
             .into_iter()
             .collect();
-        content.extend(calls.iter().map(|(id, name)| ContentBlock::ToolUse {
-            id: id.to_string(),
-            name: name.to_string(),
-            input: HashMap::new(),
+        content.extend(calls.iter().map(|(id, name, args)| {
+            ContentBlock::ToolUse {
+                id: id.to_string(),
+                name: name.to_string(),
+                input: args
+                    .as_object()
+                    .map(|map| map.clone().into_iter().collect())
+                    .unwrap_or_else(HashMap::new),
+            }
         }));
         LlmResponse {
             content,
@@ -1459,10 +1498,12 @@ mod tests {
     }
 
     /// A tool executor whose spec holds `names` and which records the calls
-    /// it executes.
+    /// it executes. A call whose `path` argument is one of `failing_paths`
+    /// fails; every other call succeeds.
     struct RecordingToolExecutor {
         spec: ToolSpec,
         executed: Mutex<Vec<String>>,
+        failing_paths: Vec<String>,
     }
 
     impl RecordingToolExecutor {
@@ -1473,7 +1514,14 @@ mod tests {
             Self {
                 spec,
                 executed: Mutex::new(Vec::new()),
+                failing_paths: Vec::new(),
             }
+        }
+
+        /// Make a call whose `path` argument is `path` fail.
+        fn failing_on_path(mut self, path: &str) -> Self {
+            self.failing_paths.push(path.to_string());
+            self
         }
 
         /// The three read tools, plus tools a review must not pass or run.
@@ -1492,8 +1540,13 @@ mod tests {
             self.executed.lock().unwrap().clone()
         }
 
-        fn result(call: &ToolCall) -> ToolResult {
-            ToolResult::success(&call.tool_name, format!("output of {}", call.tool_name))
+        fn result(&self, call: &ToolCall) -> ToolResult {
+            match call.get_string("path") {
+                Some(path) if self.failing_paths.iter().any(|p| p == path) => {
+                    ToolResult::failure(&call.tool_name, ToolError::not_found(path.to_string()))
+                }
+                _ => ToolResult::success(&call.tool_name, format!("output of {}", call.tool_name)),
+            }
         }
     }
 
@@ -1505,12 +1558,12 @@ mod tests {
 
         async fn execute(&self, call: &ToolCall) -> ToolResult {
             self.executed.lock().unwrap().push(call.tool_name.clone());
-            Self::result(call)
+            self.result(call)
         }
 
         fn execute_sync(&self, call: &ToolCall) -> ToolResult {
             self.executed.lock().unwrap().push(call.tool_name.clone());
-            Self::result(call)
+            self.result(call)
         }
     }
 
@@ -1543,12 +1596,31 @@ mod tests {
         Arc<RecordingToolExecutor>,
         Arc<Mutex<ToolSessionLog>>,
     ) {
+        run_read_tools_review_with(
+            responses,
+            max_tool_turns,
+            RecordingToolExecutor::with_read_tools_and_more(),
+        )
+        .await
+    }
+
+    /// [`run_read_tools_review`] with the given tool executor.
+    async fn run_read_tools_review_with(
+        responses: Vec<LlmResponse>,
+        max_tool_turns: usize,
+        executor: RecordingToolExecutor,
+    ) -> (
+        RunReviewOutput,
+        Arc<ScriptedGateway>,
+        Arc<RecordingToolExecutor>,
+        Arc<Mutex<ToolSessionLog>>,
+    ) {
         let (session, log) = ToolScriptedSession::new(Model::Gpt53Codex, responses);
         let gateway = Arc::new(ScriptedGateway::new(vec![
             Box::new(session),
             scripted(Model::ClaudeSonnet45, "Synthesized."),
         ]));
-        let executor = Arc::new(RecordingToolExecutor::with_read_tools_and_more());
+        let executor = Arc::new(executor);
         let use_case = RunReviewUseCase::new(gateway.clone())
             .with_tools(executor.clone(), Arc::new(NameOnlySchema));
         let input = RunReviewInput::new(
@@ -1614,6 +1686,14 @@ mod tests {
             panic!("expected QuorumResult, got {:?}", events[0]);
         };
         assert_eq!(payload.review_tools, Some(ReviewTools::Read));
+        // The published vote carries its tool report (#396), so the JSONL log
+        // and Lua `votes_json` get it too.
+        let report = payload.votes[0]
+            .tool_report
+            .as_ref()
+            .expect("a vote with read tools has a tool report");
+        assert_eq!(report.ending(), VoteEnding::Final);
+        assert!(report.calls().is_empty());
     }
 
     // `review.tools = none` (the default) keeps the votes in text-only
@@ -1647,6 +1727,11 @@ mod tests {
             ]
         );
         assert!(executor.executed().is_empty());
+        // A vote without tools has no tool report, and its JSON has no
+        // `tool_report` key (#396).
+        assert!(output.votes[0].tool_report.is_none());
+        let json = serde_json::to_value(&output.votes[0]).unwrap();
+        assert!(json.get("tool_report").is_none());
     }
 
     // `review.tools = read` collects the votes in passed-tools-only sessions
@@ -1915,6 +2000,20 @@ mod tests {
         assert!(executor.executed().is_empty());
         assert_eq!(output.votes[0].verdict, VoteVerdict::NoVerdict);
         assert_eq!(output.votes[0].reasoning, "");
+        // A vote that had tools but called none still has a tool report
+        // (#396): it tells a vote that did not use its tools from a vote
+        // that had none.
+        let report = tool_report(&output);
+        assert_eq!(report.ending(), VoteEnding::Final);
+        assert!(report.calls().is_empty());
+        assert_eq!(
+            (
+                report.executed(),
+                report.after_limit(),
+                report.not_available()
+            ),
+            (0, 0, 0)
+        );
     }
 
     // When the model stops calling tools by itself and writes its answer in
@@ -1933,6 +2032,437 @@ mod tests {
         assert!(output.approved);
         assert_eq!(output.votes[0].verdict, VoteVerdict::Approve);
         assert_eq!(output.votes[0].reasoning, "Looks fine.\n\nVERDICT: APPROVE");
+    }
+
+    // ---- The tool report of a vote with read tools (#396) ----
+
+    /// The tool report of the only vote of `output`.
+    fn tool_report(output: &RunReviewOutput) -> &VoteToolReport {
+        output.votes[0]
+            .tool_report
+            .as_ref()
+            .expect("a vote with read tools has a tool report")
+    }
+
+    /// `(executed, after_limit, not_available)` of `report`, after checking
+    /// that the length of its calls is their sum.
+    fn counts(report: &VoteToolReport) -> (usize, usize, usize) {
+        assert_eq!(
+            report.calls().len(),
+            report.executed() + report.after_limit() + report.not_available()
+        );
+        (
+            report.executed(),
+            report.after_limit(),
+            report.not_available(),
+        )
+    }
+
+    /// A record of a call to `tool` with `status` and the string arguments
+    /// `args`.
+    fn record(tool: &str, status: ToolCallStatus, args: &[(&str, &str)]) -> ToolCallRecord {
+        let call = args
+            .iter()
+            .fold(ToolCall::new(tool), |call, (name, value)| {
+                call.with_arg(*name, *value)
+            });
+        args.iter()
+            .fold(ToolCallRecord::new(tool, status), |record, (name, _)| {
+                record.with_arg_of(&call, name)
+            })
+    }
+
+    // Every read tool a vote gets has its arguments named in
+    // RECORDED_TOOL_ARGS: a tool added to REVIEW_READ_TOOLS without an entry
+    // would be recorded without any argument.
+    #[test]
+    fn test_recorded_tool_args_name_every_review_read_tool() {
+        for tool in REVIEW_READ_TOOLS {
+            assert!(
+                RECORDED_TOOL_ARGS.iter().any(|(name, _)| *name == tool),
+                "{} has no entry in RECORDED_TOOL_ARGS",
+                tool
+            );
+        }
+    }
+
+    // The report lists the calls in the order the model made them, with the
+    // arguments RECORDED_TOOL_ARGS names for each tool and no other.
+    #[tokio::test]
+    async fn test_tool_report_records_calls_in_order_with_their_arguments() {
+        let (output, _gateway, executor, _log) = run_read_tools_review(
+            vec![
+                tool_use_with_args(
+                    None,
+                    &[(
+                        "c1",
+                        "grep_search",
+                        serde_json::json!({
+                            "pattern": "fn collect_files",
+                            "path": "infrastructure",
+                            "file_pattern": "*.rs",
+                            "context_lines": 2,
+                            "case_insensitive": true
+                        }),
+                    )],
+                ),
+                tool_use_with_args(
+                    None,
+                    &[(
+                        "c2",
+                        "read_file",
+                        serde_json::json!({
+                            "path": "infrastructure/src/tools/search.rs",
+                            "offset": 360,
+                            "limit": 50
+                        }),
+                    )],
+                ),
+                tool_use_with_args(
+                    None,
+                    &[
+                        (
+                            "c3",
+                            "glob_search",
+                            serde_json::json!({
+                                "pattern": "**/*.rs",
+                                "base_dir": "domain",
+                                "max_results": 5
+                            }),
+                        ),
+                        (
+                            "c4",
+                            "read_file",
+                            serde_json::json!({"path": "domain/src/lib.rs"}),
+                        ),
+                    ],
+                ),
+                LlmResponse::from_text("Fine.\n\nVERDICT: APPROVE"),
+            ],
+            DEFAULT_REVIEW_MAX_TOOL_TURNS,
+        )
+        .await;
+
+        assert!(output.approved);
+        assert_eq!(
+            executor.executed(),
+            vec!["grep_search", "read_file", "glob_search", "read_file"]
+        );
+        let report = tool_report(&output);
+        assert_eq!(report.ending(), VoteEnding::Final);
+        assert_eq!(counts(report), (4, 0, 0));
+        assert_eq!(
+            report.calls(),
+            &[
+                record(
+                    "grep_search",
+                    ToolCallStatus::Ok,
+                    &[
+                        ("pattern", "fn collect_files"),
+                        ("path", "infrastructure"),
+                        ("file_pattern", "*.rs"),
+                    ],
+                ),
+                ToolCallRecord {
+                    path: Some("infrastructure/src/tools/search.rs".to_string()),
+                    offset: Some(360),
+                    limit: Some(50),
+                    ..ToolCallRecord::new("read_file", ToolCallStatus::Ok)
+                },
+                record(
+                    "glob_search",
+                    ToolCallStatus::Ok,
+                    &[("pattern", "**/*.rs"), ("base_dir", "domain")],
+                ),
+                record(
+                    "read_file",
+                    ToolCallStatus::Ok,
+                    &[("path", "domain/src/lib.rs")],
+                ),
+            ]
+        );
+
+        let json = serde_json::to_value(&output.votes[0]).unwrap();
+        assert_eq!(
+            json["tool_report"]["calls"][0],
+            serde_json::json!({
+                "tool": "grep_search",
+                "pattern": "fn collect_files",
+                "path": "infrastructure",
+                "file_pattern": "*.rs",
+                "status": "ok"
+            })
+        );
+        assert_eq!(
+            json["tool_report"]["calls"][1],
+            serde_json::json!({
+                "tool": "read_file",
+                "path": "infrastructure/src/tools/search.rs",
+                "offset": 360,
+                "limit": 50,
+                "status": "ok"
+            })
+        );
+    }
+
+    // A call the tool ran and that failed is recorded as `error`, and counts
+    // as executed.
+    #[tokio::test]
+    async fn test_tool_report_records_a_failed_call_as_error() {
+        let (output, _gateway, executor, log) = run_read_tools_review_with(
+            vec![
+                tool_use_with_args(
+                    None,
+                    &[(
+                        "c1",
+                        "read_file",
+                        serde_json::json!({"path": "no/such/file.rs"}),
+                    )],
+                ),
+                tool_use_with_args(
+                    None,
+                    &[("c2", "read_file", serde_json::json!({"path": "src/lib.rs"}))],
+                ),
+                LlmResponse::from_text("Fine.\n\nVERDICT: APPROVE"),
+            ],
+            DEFAULT_REVIEW_MAX_TOOL_TURNS,
+            RecordingToolExecutor::with_read_tools_and_more().failing_on_path("no/such/file.rs"),
+        )
+        .await;
+
+        assert_eq!(executor.executed(), vec!["read_file", "read_file"]);
+        assert!(log.lock().unwrap().results[0][0].is_error);
+        let report = tool_report(&output);
+        assert_eq!(report.ending(), VoteEnding::Final);
+        assert_eq!(counts(report), (2, 0, 0));
+        assert_eq!(
+            report.calls(),
+            &[
+                record(
+                    "read_file",
+                    ToolCallStatus::Error,
+                    &[("path", "no/such/file.rs")],
+                ),
+                record("read_file", ToolCallStatus::Ok, &[("path", "src/lib.rs")]),
+            ]
+        );
+    }
+
+    // Calls after the limit are recorded as `after_limit` and counted, a
+    // call to a tool the vote was not given included (the limit is checked
+    // before the name). A read tool keeps its arguments after the limit; any
+    // other name keeps none.
+    #[tokio::test]
+    async fn test_tool_report_counts_calls_after_the_limit() {
+        let (output, _gateway, executor, _log) = run_read_tools_review(
+            vec![
+                tool_use_with_args(
+                    None,
+                    &[("c1", "read_file", serde_json::json!({"path": "a.rs"}))],
+                ),
+                tool_use_with_args(
+                    None,
+                    &[
+                        (
+                            "c2",
+                            "grep_search",
+                            serde_json::json!({"pattern": "todo", "path": "src"}),
+                        ),
+                        (
+                            "c3",
+                            "run_command",
+                            serde_json::json!({"command": "ls", "path": "src"}),
+                        ),
+                    ],
+                ),
+                LlmResponse::from_text("Missing tests.\n\nVERDICT: REJECT"),
+            ],
+            1,
+        )
+        .await;
+
+        assert_eq!(output.votes[0].verdict, VoteVerdict::Reject);
+        assert_eq!(executor.executed(), vec!["read_file"]);
+        let report = tool_report(&output);
+        assert_eq!(report.ending(), VoteEnding::Final);
+        assert_eq!(counts(report), (1, 2, 0));
+        assert_eq!(
+            report.calls(),
+            &[
+                record("read_file", ToolCallStatus::Ok, &[("path", "a.rs")]),
+                record(
+                    "grep_search",
+                    ToolCallStatus::AfterLimit,
+                    &[("pattern", "todo"), ("path", "src")],
+                ),
+                ToolCallRecord::new("run_command", ToolCallStatus::AfterLimit),
+            ]
+        );
+    }
+
+    // Boundary: a call to a tool the vote was not given is recorded as
+    // `not_available`, with no argument, and counted in `not_available`, not
+    // in `executed`.
+    #[tokio::test]
+    async fn test_tool_report_records_a_tool_it_was_not_given_as_not_available() {
+        let (output, _gateway, executor, _log) = run_read_tools_review(
+            vec![
+                tool_use_with_args(
+                    None,
+                    &[
+                        (
+                            "c1",
+                            "run_command",
+                            serde_json::json!({"command": "cat secret", "path": "secret"}),
+                        ),
+                        ("c2", "read_file", serde_json::json!({"path": "a.rs"})),
+                    ],
+                ),
+                LlmResponse::from_text("Fine.\n\nVERDICT: APPROVE"),
+            ],
+            DEFAULT_REVIEW_MAX_TOOL_TURNS,
+        )
+        .await;
+
+        assert_eq!(executor.executed(), vec!["read_file"]);
+        let report = tool_report(&output);
+        assert_eq!(report.ending(), VoteEnding::Final);
+        assert_eq!(counts(report), (1, 0, 1));
+        assert_eq!(
+            report.calls(),
+            &[
+                ToolCallRecord::new("run_command", ToolCallStatus::NotAvailable),
+                record("read_file", ToolCallStatus::Ok, &[("path", "a.rs")]),
+            ]
+        );
+        let json = serde_json::to_value(&output.votes[0]).unwrap();
+        assert_eq!(
+            json["tool_report"]["calls"][0],
+            serde_json::json!({"tool": "run_command", "status": "not_available"})
+        );
+    }
+
+    // Boundary: the calls of the response that makes the loop cut the vote
+    // off are not recorded (the loop neither runs nor answers them); the
+    // report ends with `cut_off` and counts the MAX_CALLS_AFTER_LIMIT calls
+    // answered after the limit.
+    #[tokio::test]
+    async fn test_tool_report_of_a_cut_off_vote_leaves_out_the_last_calls() {
+        let mut responses = vec![tool_use_with_args(
+            None,
+            &[("c0", "read_file", serde_json::json!({"path": "a.rs"}))],
+        )];
+        for i in 0..MAX_CALLS_AFTER_LIMIT {
+            responses.push(tool_use(None, &[(&format!("c{}", i + 1), "grep_search")]));
+        }
+        // The response that makes the loop cut the vote off.
+        responses.push(tool_use_with_args(
+            None,
+            &[(
+                "cut",
+                "read_file",
+                serde_json::json!({"path": "cut/off.rs"}),
+            )],
+        ));
+        let (output, _gateway, executor, log) = run_read_tools_review(responses, 1).await;
+
+        assert_eq!(output.votes[0].verdict, VoteVerdict::NoVerdict);
+        assert_eq!(executor.executed(), vec!["read_file"]);
+        assert_eq!(log.lock().unwrap().results.len(), 1 + MAX_CALLS_AFTER_LIMIT);
+        let report = tool_report(&output);
+        assert_eq!(report.ending(), VoteEnding::CutOff);
+        assert_eq!(counts(report), (1, MAX_CALLS_AFTER_LIMIT, 0));
+        assert_eq!(report.calls().len(), 1 + MAX_CALLS_AFTER_LIMIT);
+        assert_eq!(
+            report.calls()[0],
+            record("read_file", ToolCallStatus::Ok, &[("path", "a.rs")])
+        );
+        assert!(
+            report.calls()[1..]
+                .iter()
+                .all(|c| c.tool == "grep_search" && c.status == ToolCallStatus::AfterLimit)
+        );
+        assert!(
+            report
+                .calls()
+                .iter()
+                .all(|c| c.path.as_deref() != Some("cut/off.rs"))
+        );
+    }
+
+    // A vote whose last response after calling tools has no text ends with
+    // `no_final_answer`.
+    #[tokio::test]
+    async fn test_tool_report_of_a_vote_without_a_final_answer() {
+        let (output, _gateway, _executor, _log) = run_read_tools_review(
+            vec![
+                tool_use_with_args(
+                    Some("Looks fine so far.\n\nVERDICT: APPROVE"),
+                    &[("c0", "read_file", serde_json::json!({"path": "a.rs"}))],
+                ),
+                LlmResponse::from_text(""),
+            ],
+            DEFAULT_REVIEW_MAX_TOOL_TURNS,
+        )
+        .await;
+
+        assert_eq!(output.votes[0].verdict, VoteVerdict::NoVerdict);
+        let report = tool_report(&output);
+        assert_eq!(report.ending(), VoteEnding::NoFinalAnswer);
+        assert_eq!(counts(report), (1, 0, 0));
+        assert_eq!(
+            report.calls(),
+            &[record("read_file", ToolCallStatus::Ok, &[("path", "a.rs")])]
+        );
+    }
+
+    // Boundary: when the loop returns a gateway error, the vote is
+    // `model_error` and its report keeps the calls made before the error,
+    // with the ending `error`. An error before the first call leaves a
+    // report without calls.
+    #[tokio::test]
+    async fn test_tool_report_of_a_vote_that_fails_keeps_the_calls_before_the_error() {
+        // The session has no response for the tool results: sending them
+        // fails.
+        let (output, _gateway, executor, _log) = run_read_tools_review(
+            vec![tool_use_with_args(
+                None,
+                &[
+                    ("c1", "read_file", serde_json::json!({"path": "a.rs"})),
+                    ("c2", "run_command", serde_json::json!({"command": "ls"})),
+                ],
+            )],
+            DEFAULT_REVIEW_MAX_TOOL_TURNS,
+        )
+        .await;
+
+        assert!(!output.quorum_met);
+        assert_eq!(output.votes[0].verdict, VoteVerdict::ModelError);
+        assert_eq!(executor.executed(), vec!["read_file"]);
+        let report = tool_report(&output);
+        assert_eq!(report.ending(), VoteEnding::Error);
+        assert_eq!(counts(report), (1, 0, 1));
+        assert_eq!(
+            report.calls(),
+            &[
+                record("read_file", ToolCallStatus::Ok, &[("path", "a.rs")]),
+                ToolCallRecord::new("run_command", ToolCallStatus::NotAvailable),
+            ]
+        );
+        let json = serde_json::to_value(&output.votes[0]).unwrap();
+        assert_eq!(json["verdict"], "model_error");
+        assert_eq!(json["tool_report"]["ending"], "error");
+
+        // The first request fails: no call was made.
+        let (output, _gateway, executor, _log) =
+            run_read_tools_review(Vec::new(), DEFAULT_REVIEW_MAX_TOOL_TURNS).await;
+
+        assert_eq!(output.votes[0].verdict, VoteVerdict::ModelError);
+        assert!(executor.executed().is_empty());
+        let report = tool_report(&output);
+        assert_eq!(report.ending(), VoteEnding::Error);
+        assert!(report.calls().is_empty());
+        assert_eq!(counts(report), (0, 0, 0));
     }
 
     // `review.tools = read` without the tool ports, or with an executor that

@@ -148,6 +148,29 @@ CI の合否は終了コードで判定し、`synthesis.conclusion` は人間向
 `"read"`（読み取りの道具あり）で、`review` は道具なしの審査でも `"none"` を出します。この欄が無い記録は、
 #388 より前の copilot-quorum が出したものです。
 
+道具ありの審査（`review_tools` が `"read"`）では、票ごとに、その票が呼んだ道具の記録 `tool_report` が入ります
+（#396）:
+
+```jsonc
+"votes": [
+  {"model": "...", "verdict": "reject", "reasoning": "...", "confidence": null,
+   "tool_report": {
+     "ending": "final",                 // final / cut_off / no_final_answer / error
+     "executed": 2, "after_limit": 0, "not_available": 1,
+     "calls": [                         // モデルが呼んだ順
+       {"tool": "grep_search", "pattern": "fn collect_files", "path": "infrastructure", "status": "ok"},
+       {"tool": "read_file", "path": "infrastructure/src/tools/search.rs", "offset": 360, "limit": 50, "status": "ok"},
+       {"tool": "run_command", "status": "not_available"}
+     ]}}
+]
+```
+
+`calls` の長さは、`executed`・`after_limit`・`not_available` の和です。`read_file` の `offset` と `limit` は、
+`read_file` の引数の値をそのまま出します。道具なしの審査の票には `tool_report` がありません。
+欄と値の意味は、[logging.md](../reference/logging.md) の「`votes[].tool_report` の形」を参照してください。
+票ごとに実行した呼び出しの数を見るには、`jq '.votes[] | {model, executed: .tool_report.executed}' review.json`
+のように読みます。
+
 `votes[].verdict` は `approve`・`reject`・`abstain`・`model_error`・`no_verdict` のいずれかです。
 `--output json` を読んで投じられた票を数える場合は、`approve` と `reject` だけを数えてください。
 「`model_error` 以外を数える」のように除外する値を並べる数え方は、`no_verdict`（#340 で追加）のように
@@ -240,7 +263,9 @@ PR #384（差分 36KB）を審査させた確かめでは、1 人の票に、`cl
 「headless `review` の道具ありの票」を参照してください。
 
 `--output json` の JSON には、道具を渡したかどうかを表す欄 `review_tools`（`"none"` か `"read"`）が入ります。
-ほかの欄の形は、`review.tools` の値で変わりません。
+道具ありの審査では、票ごとの道具の呼び出しの記録 `votes[].tool_report` も入ります（#396。形は上の
+「`--output json`」の例と [logging.md](../reference/logging.md) を参照）。この 2 つのほかの欄の形は、
+`review.tools` の値で変わりません。
 
 ---
 

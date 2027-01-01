@@ -246,6 +246,7 @@ moderator が投票を統合した `synthesis` と、定足数を満たしたか
 | `synthesis` | object? | moderator による統合レビュー（pr_review / debate のみ。`moderator`, `conclusion`, `key_points`, `consensus`, `disagreements`）。`quorum_met` が `false` の pr_review では省略 |
 | `quorum_met` | bool? | 設定した `models.review` から定足数（`review.quorum`）以上の cast 票が投じられたか（pr_review のみ、#339）。他の topic では省略 |
 | `review_tools` | string? | 投票するモデルに渡した道具。`"none"`（道具なし）か `"read"`（`read_file`・`glob_search`・`grep_search`）で、審査に使った `review.tools` の値（pr_review のみ、#388。headless `review` は道具なしでも `"none"` を出す）。他の topic と、#388 より前の記録では省略 |
+| `votes[].tool_report` | object? | 道具ありの票の、道具の呼び出しの記録（pr_review のみ、additive、#396）。形は下の「`votes[].tool_report` の形」を参照。道具なしの票、タスクが panic した票、他の topic と、#396 より前の記録では省略 |
 
 **注**: `pr_review` を JSONL に発行する `RunReviewUseCase` は `target` を持たずに publish する
 （review 対象の PR 番号/タイトルは呼び出し元の CLI 層のみが知っている一時情報のため）。
@@ -266,6 +267,60 @@ cast 票を数える利用者は `approve` と `reject` だけを数える（除
 レビュー自体がエラー（`QuorumFailed`）になる。pr_review では、cast 票の数を設定した
 `models.review` のモデル数に対する定足数と比べ、満たさなければ `quorum_met: false` の
 レコードを出す（全票が非 cast の場合も同じ。#339）。
+
+**`votes[].tool_report` の形**（#396）: headless `review` を道具あり（`review.tools = read`）で流すと、
+道具ありの経路を通った票は、呼び出しが 0 件でも `tool_report` を持つ。copilot-quorum は、この記録を
+票のループが持つ値だけから作り、モデルの文は読まない。`api_version` は 1 のままで、道具なしの票には欄が無い。
+
+```jsonc
+"tool_report": {
+  "ending": "final",
+  "executed": 3,
+  "after_limit": 0,
+  "not_available": 1,
+  "calls": [
+    {"tool": "grep_search", "pattern": "fn collect_files", "path": "infrastructure", "file_pattern": "*.rs", "status": "ok"},
+    {"tool": "read_file", "path": "infrastructure/src/tools/search.rs", "offset": 360, "limit": 50, "status": "ok"},
+    {"tool": "read_file", "path": "no/such/file.rs", "status": "error"},
+    {"tool": "run_command", "status": "not_available"}
+  ]
+}
+```
+
+| フィールド | 型 | 説明 |
+|-----------|------|------|
+| `ending` | string | 票のループの終わり方。`final`（道具を呼ばない応答で終わり、その応答から判定行を読んだ）/ `cut_off`（上限の後も道具を呼び続けたので打ち切った。票は `no_verdict`）/ `no_final_answer`（道具を呼んだ後の最後の応答に文が無い。票は `no_verdict`）/ `error`（ゲートウェイのエラーでループが止まった。票は `model_error`） |
+| `executed` | int | 道具を実行した呼び出しの数（`status` が `ok` か `error`） |
+| `after_limit` | int | 道具のターンの上限の後なので、実行せずに答えた呼び出しの数（`status` が `after_limit`） |
+| `not_available` | int | 渡していない名前なので、実行せずに答えた呼び出しの数（`status` が `not_available`） |
+| `calls` | array | 呼び出しの一覧。モデルが呼んだ順に並ぶ。長さは `executed`・`after_limit`・`not_available` の和 |
+| `calls[].tool` | string | モデルが呼んだ道具の名前 |
+| `calls[].status` | string | `ok`（実行して成功）/ `error`（実行して失敗）/ `not_available`（渡していない名前なので実行しなかった）/ `after_limit`（上限の後なので実行しなかった。渡していない名前の呼び出しも、上限の後ならこちらになる） |
+| `calls[].path` ほか | string? / int? | 呼び出しの引数のうち、下の表が名指すもの |
+
+記録する引数は、道具の名前だけで決まる（`status` には依らない）:
+
+| 道具 | 記録する引数 |
+|------|-------------|
+| `read_file` | `path`（string）、`offset`（int）、`limit`（int） |
+| `glob_search` | `pattern`（string）、`base_dir`（string） |
+| `grep_search` | `pattern`（string）、`path`（string）、`file_pattern`（string） |
+| ほかの名前 | なし（`tool` と `status` だけ） |
+
+引数の欄は、モデルが渡した値をそのまま出す。モデルが渡さなかった引数と、型が表と違う引数は、欄ごと省く。
+`read_file` の `offset` と `limit` も、`read_file` の引数の値をそのまま出す。現在の `read_file` は `offset` を
+0 始まりの行番号として読む（`infrastructure/src/tools/file.rs` の `read_file_definition`）。
+`path` と `pattern` はモデルが書いた文字列なので、ホームの下の絶対パスや差分に在った値が入ることがある。
+copilot-quorum は、`reasoning` と同じく、これらを変換せずに出す。
+
+打ち切り（`ending: "cut_off"`）を起こした最後の応答の呼び出しは、`calls` に載らない。copilot-quorum は、
+その呼び出しを実行も返答もしないからである。タスクが panic した `model_error` の票は、記録がタスクの中で
+失われるので、`tool_report` を持たない。ゲートウェイのエラーで止まった票（`ending: "error"`）は、
+エラーより前の呼び出しを `calls` に持つ。
+
+25 件の呼び出しを持つ票の記録は、stdout の JSON（`--output json` の pretty な出力）を約 5.1KB、
+JSONL の 1 行を約 2.8KB 増やす（引数の長さによる。`cli/src/review.rs` の
+`json_record_size_of_a_vote_with_25_tool_calls` で測った値）。
 
 このイベントは `EventPublisher` 継ぎ目（`application/ports/event_publisher.rs`）経由で
 発行され、JSONL（`ConversationLogEventPublisher`）と Lua の `QuorumResult` イベント
