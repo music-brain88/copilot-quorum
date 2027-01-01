@@ -961,7 +961,7 @@ where
         };
         // Each blob is followed by a newline.
         let mut newline = [0u8; 1];
-        if read != size || stdout.read_exact(&mut newline).await.is_err() || newline != [b'\n'] {
+        if read != size || stdout.read_exact(&mut newline).await.is_err() || newline != *b"\n" {
             return Err(format!(
                 "`git cat-file --batch` ended in the middle of the blob of {}",
                 entry.path.display()
