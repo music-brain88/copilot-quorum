@@ -563,6 +563,10 @@ async fn main() -> Result<()> {
         tool_executor = tool_executor.with_custom_tool_defs(&custom_tools);
         info!("Registered {} custom tool(s) from Lua", custom_tools.len());
     }
+    // `review --pr` with read tools roots the read tools at the tree of the
+    // PR's head commit, extracted into a temp dir (#400): it builds that
+    // executor from a copy of this one, with only the root changed.
+    let review_tool_executor_base = tool_executor.clone();
     let tool_executor: Arc<dyn ToolExecutorPort> = Arc::new(tool_executor);
 
     let tool_schema: Arc<dyn quorum_application::ToolSchemaPort> =
@@ -585,10 +589,14 @@ async fn main() -> Result<()> {
     // TUI instead of running the review (#300; see the is_tui-branch
     // regression this worktree's CLAUDE.md warns about).
     if let Some(Command::Review(args)) = cli.command.take() {
+        let tool_executor_at = move |root: &str| -> Arc<dyn ToolExecutorPort> {
+            Arc::new(review_tool_executor_base.clone().with_working_dir(root))
+        };
         let exit_code = review::run(
             args,
             gateway,
             tool_executor,
+            &tool_executor_at,
             tool_schema,
             context_loader,
             shared_config,

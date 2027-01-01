@@ -10,9 +10,10 @@
 //!
 //! `--tools` and `--max-tool-turns` override `review.tools` and
 //! `review.max_tool_turns` here, before the interaction is spawned (#388).
-//! A `--pr` review with `review.tools = read` first checks that the working
-//! directory (`-w`) is a git work tree whose HEAD is the PR's head commit, so
-//! the voting models read the tree the diff came from.
+//! A `--pr` review with `review.tools = read` first extracts the tree of the
+//! PR's head commit, from the repository of the working directory (`-w`),
+//! into a temp dir and roots the read tools there, so the voting models read
+//! the tree the diff came from whatever happens to `-w` meanwhile (#400).
 
 use anyhow::{Context, Result};
 use quorum_application::QuorumConfig;
@@ -44,6 +45,7 @@ pub async fn run(
     args: ReviewArgs,
     gateway: Arc<dyn LlmGateway>,
     tool_executor: Arc<dyn ToolExecutorPort>,
+    tool_executor_at: &ToolExecutorAt,
     tool_schema: Arc<dyn ToolSchemaPort>,
     context_loader: Arc<dyn ContextLoaderPort>,
     shared_config: Arc<Mutex<QuorumConfig>>,
@@ -54,6 +56,7 @@ pub async fn run(
         args,
         gateway,
         tool_executor,
+        tool_executor_at,
         tool_schema,
         context_loader,
         shared_config,
@@ -66,17 +69,61 @@ pub async fn run(
 
 /// [`run`], with the `gh` and `git` lookups taken from `sources` so tests can
 /// stub them.
+///
+/// A `--pr` review with read tools extracts the tree of the PR's head commit
+/// into a temp dir (#400). This removes it after the review and its tools are
+/// done, whichever way the review ended, before it returns: `main` calls
+/// `std::process::exit` right after `run`, which runs no `Drop`.
 #[allow(clippy::too_many_arguments)]
 async fn run_with_sources<S: ReviewSources>(
     args: ReviewArgs,
     gateway: Arc<dyn LlmGateway>,
     tool_executor: Arc<dyn ToolExecutorPort>,
+    tool_executor_at: &ToolExecutorAt,
     tool_schema: Arc<dyn ToolSchemaPort>,
     context_loader: Arc<dyn ContextLoaderPort>,
     shared_config: Arc<Mutex<QuorumConfig>>,
     conversation_logger: Arc<dyn ConversationLogger>,
     scripting_engine: Arc<dyn ScriptingEnginePort>,
     sources: &S,
+) -> Result<i32> {
+    let mut snapshot = None;
+    let result = review_with_sources(
+        args,
+        gateway,
+        tool_executor,
+        tool_executor_at,
+        tool_schema,
+        context_loader,
+        shared_config,
+        conversation_logger,
+        scripting_engine,
+        sources,
+        &mut snapshot,
+    )
+    .await;
+    if let Some(snapshot) = snapshot {
+        snapshot.remove();
+    }
+    result
+}
+
+/// The review of [`run_with_sources`]. A `--pr` review with read tools puts
+/// the temp dir it extracts the PR's head commit into in `snapshot` as soon
+/// as the directory exists, so the caller removes it whatever happens next.
+#[allow(clippy::too_many_arguments)]
+async fn review_with_sources<S: ReviewSources>(
+    args: ReviewArgs,
+    gateway: Arc<dyn LlmGateway>,
+    tool_executor: Arc<dyn ToolExecutorPort>,
+    tool_executor_at: &ToolExecutorAt,
+    tool_schema: Arc<dyn ToolSchemaPort>,
+    context_loader: Arc<dyn ContextLoaderPort>,
+    shared_config: Arc<Mutex<QuorumConfig>>,
+    conversation_logger: Arc<dyn ConversationLogger>,
+    scripting_engine: Arc<dyn ScriptingEnginePort>,
+    sources: &S,
+    snapshot: &mut Option<PrTreeSnapshot>,
 ) -> Result<i32> {
     // The overrides go into the shared config before the interaction is
     // spawned: the Review interaction reads `review.tools` and
@@ -93,10 +140,11 @@ async fn run_with_sources<S: ReviewSources>(
     let (diff, pr, title) = match (args.pr, &args.diff) {
         (Some(pr), _) => {
             // Before any model is called, and before the diff is fetched:
-            // with read tools the models read the working directory, which
-            // must be the tree the PR's diff came from.
-            let verified_head = if review_tools == ReviewTools::Read {
-                Some(verify_working_dir_at_pr_head(sources, pr, working_dir.as_deref()).await?)
+            // with read tools the models read the tree of the PR's head
+            // commit, extracted from the working directory's repository into
+            // a temp dir (#400).
+            let extracted_head = if review_tools == ReviewTools::Read {
+                Some(extract_pr_head(sources, pr, working_dir.as_deref(), snapshot).await?)
             } else {
                 None
             };
@@ -104,7 +152,7 @@ async fn run_with_sources<S: ReviewSources>(
             // `gh pr diff` cannot be pinned to a commit, so read the head
             // again: a push between the two lookups would give the votes the
             // diff of a newer head than the tree they read.
-            if let Some(before) = verified_head {
+            if let Some(before) = extracted_head {
                 let after = sources.pr_head_commit(pr).await;
                 check_pr_head_unchanged(pr, &before, &after)?;
             }
@@ -141,6 +189,13 @@ async fn run_with_sources<S: ReviewSources>(
     let label = match pr {
         Some(pr) => format!("Review PR #{}", pr),
         None => "Review diff".to_string(),
+    };
+
+    // With the tree of the PR's head commit extracted, the read tools read
+    // it, not the working directory (#400).
+    let tool_executor = match snapshot.as_ref() {
+        Some(snapshot) => tool_executor_at(snapshot.root()),
+        None => tool_executor,
     };
 
     // No clipboard, no --listen: review is a one-shot, non-interactive
@@ -327,32 +382,38 @@ fn apply_review_overrides(config: &mut QuorumConfig, args: &ReviewArgs) -> Resul
     Ok(())
 }
 
-/// What `git` said about the working directory's HEAD (#388).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum WorktreeHead {
-    /// The commit HEAD points at.
-    Commit(String),
-    /// The directory is not inside a git work tree (for example, a tree
-    /// extracted with `git archive`), with git's message.
-    NotAWorkTree(String),
-    /// HEAD could not be read (`git` could not be run or failed), with the
-    /// reason.
-    Unavailable(String),
-    /// The directory is inside a git work tree but is not its root; the
-    /// tools would read only part of the tree, under paths that differ from
-    /// the diff's (which are relative to the root).
-    NotWorkTreeRoot { dir: String, toplevel: String },
-}
-
-/// Where `review` gets a PR's diff, title and head commit, and the HEAD of the
-/// working directory. [`GhGitSources`] runs `gh` and `git`; tests stub it.
+/// Where `review` gets a PR's diff, title and head commit, and the tree of
+/// that commit. [`GhGitSources`] runs `gh` and `git`; tests stub it.
 trait ReviewSources {
     /// The PR's diff and title ([`fetch_pr_diff`]).
     async fn pr_diff(&self, pr: u64) -> Result<(String, Option<String>)>;
     /// The PR's head commit, or why it could not be read.
     async fn pr_head_commit(&self, pr: u64) -> std::result::Result<String, String>;
-    /// The HEAD of the work tree at `dir`.
-    async fn worktree_head(&self, dir: &str) -> WorktreeHead;
+    /// Whether `commit` is in the repository `dir` is in ([`find_commit`]).
+    async fn find_commit(&self, dir: &str, commit: &str) -> CommitPresence;
+    /// Write the tree of `commit`, from the repository `dir` is in, into the
+    /// empty directory `dest` ([`extract_commit_tree`]).
+    async fn extract_tree(
+        &self,
+        dir: &str,
+        commit: &str,
+        dest: &std::path::Path,
+    ) -> std::result::Result<(), String>;
+}
+
+/// Builds the tool executor whose read tools are rooted at the given
+/// directory (#400).
+pub type ToolExecutorAt = dyn Fn(&str) -> Arc<dyn ToolExecutorPort> + Send + Sync;
+
+/// Whether a commit is in the repository of a directory (#400).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CommitPresence {
+    /// The commit is in the repository, with its full ID as git printed it.
+    Present(String),
+    /// git read the repository, and the commit is not in it.
+    Missing,
+    /// The repository could not be read, with the reason.
+    Unavailable(String),
 }
 
 /// [`ReviewSources`] that runs `gh` in the process's current directory, like
@@ -400,82 +461,514 @@ impl ReviewSources for GhGitSources {
         Ok(commit)
     }
 
-    async fn worktree_head(&self, dir: &str) -> WorktreeHead {
-        // `rev-parse HEAD` alone also succeeds inside a bare repository or a
-        // `.git` directory, which have no work tree for the tools to read.
-        let inside = git_command(dir, &["rev-parse", "--is-inside-work-tree"])
-            .output()
-            .await;
-        match inside {
-            Err(e) => return WorktreeHead::Unavailable(format!("failed to run `git`: {}", e)),
-            Ok(output) if !output.status.success() => {
-                return WorktreeHead::NotAWorkTree(one_line(&output.stderr));
-            }
-            Ok(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if stdout != "true" {
-                    return WorktreeHead::NotAWorkTree(format!(
-                        "`git rev-parse --is-inside-work-tree` printed {:?}",
-                        stdout
-                    ));
-                }
-            }
-        }
+    async fn find_commit(&self, dir: &str, commit: &str) -> CommitPresence {
+        find_commit(dir, commit).await
+    }
 
-        // The tools read `dir`, so it must be the root of the work tree: a
-        // subdirectory (or a plain directory inside a checkout) would pass on
-        // the checkout's HEAD while the tools read another tree.
-        let toplevel = git_command(dir, &["rev-parse", "--show-toplevel"])
-            .output()
-            .await;
-        let toplevel = match toplevel {
-            Err(e) => return WorktreeHead::Unavailable(format!("failed to run `git`: {}", e)),
-            Ok(output) if !output.status.success() => {
-                return WorktreeHead::Unavailable(format!(
-                    "`git rev-parse --show-toplevel` failed: {}",
-                    one_line(&output.stderr)
-                ));
-            }
-            // git ends the path with one newline: only that newline is removed,
-            // so a root whose name starts or ends with whitespace is kept as is.
-            Ok(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                stdout.strip_suffix('\n').unwrap_or(&stdout).to_string()
-            }
+    async fn extract_tree(
+        &self,
+        dir: &str,
+        commit: &str,
+        dest: &std::path::Path,
+    ) -> std::result::Result<(), String> {
+        extract_commit_tree(dir, commit, dest).await
+    }
+}
+
+/// Steps 1 to 3 of a `--pr` review with read tools (#400): read the PR's head
+/// commit, check that it is in the repository of the working directory, and
+/// extract its tree into a new temp dir. The temp dir goes into `snapshot` as
+/// soon as it exists, so the caller removes it even when the extraction fails
+/// halfway. Returns the PR's head commit as `gh` gave it.
+///
+/// Every failure is an error (exit code 2) before any model is called: the
+/// review never falls back to reading the working directory, or to
+/// `review.tools = none`, on its own. The working directory's HEAD does not
+/// matter, nor does which directory of the repository it is.
+async fn extract_pr_head<S: ReviewSources>(
+    sources: &S,
+    pr: u64,
+    working_dir: Option<&str>,
+    snapshot: &mut Option<PrTreeSnapshot>,
+) -> Result<String> {
+    let pr_head = sources.pr_head_commit(pr).await.map_err(|reason| {
+        anyhow::anyhow!(
+            "could not read the head commit of PR #{pr}, whose tree --tools read needs: {reason}\n\
+             To fix it, run the review again once `gh pr view {pr}` works, or pass --tools none \
+             to review the diff without tools"
+        )
+    })?;
+    // `main` falls back to the current directory, so this only happens when
+    // that could not be read either.
+    let Some(working_dir) = working_dir else {
+        anyhow::bail!(
+            "the working directory is not known, so the head commit of PR #{pr} cannot be \
+             looked up for --tools read\n\
+             To fix it, pass a directory of the repository as -w, or pass --tools none to review \
+             the diff without tools"
+        );
+    };
+    let pr_label = format!("PR #{} head:", pr);
+    let commit = match sources.find_commit(working_dir, &pr_head).await {
+        CommitPresence::Present(commit) => commit,
+        CommitPresence::Missing => anyhow::bail!(
+            "the head commit of PR #{pr} is not in the repository of the working directory, \
+             so its tree cannot be extracted for --tools read\n\
+             \x20 {:<19}{working_dir}\n\
+             \x20 {pr_label:<19}{pr_head}\n\
+             To fix it, do one of these:\n\
+             \x20 - fetch the commit into that repository (copilot-quorum does not fetch), e.g. \
+             in the working directory:\n\
+             \x20     git fetch origin pull/{pr}/head\n\
+             \x20 - pass --tools none to review the diff without tools",
+            "working directory:",
+        ),
+        CommitPresence::Unavailable(reason) => anyhow::bail!(
+            "could not look up the head commit of PR #{pr} in the repository of the working \
+             directory, whose tree --tools read needs: {reason}\n\
+             \x20 {:<19}{working_dir}\n\
+             \x20 {pr_label:<19}{pr_head}\n\
+             To fix it, pass a directory of a git repository that has the commit as -w, or pass \
+             --tools none to review the diff without tools",
+            "working directory:",
+        ),
+    };
+    let snapshot = snapshot.insert(PrTreeSnapshot::create(pr, working_dir)?);
+    sources
+        .extract_tree(working_dir, &commit, snapshot.path())
+        .await
+        .map_err(|reason| {
+            anyhow::anyhow!(
+                "could not extract the tree of the head commit of PR #{pr} ({commit}) into {}, \
+                 which --tools read needs: {reason}\n\
+                 To fix it, remove the cause and run the review again, or pass --tools none to \
+                 review the diff without tools",
+                snapshot.root()
+            )
+        })?;
+    tracing::info!(
+        "review: extracted the tree of the head commit {} of PR #{} into {}; the read tools read it",
+        commit,
+        pr,
+        snapshot.root()
+    );
+    Ok(pr_head)
+}
+
+/// The temp dir a `--pr` review with read tools extracts the tree of the PR's
+/// head commit into and roots the read tools at (#400):
+/// `<system temp dir>/copilot-quorum-pr<N>-<6 random characters>`, closed to
+/// other users. It takes as much disk as the tree, with no limit.
+///
+/// [`run_with_sources`] removes it with [`PrTreeSnapshot::remove`] before
+/// `run` returns. A review killed by a signal can leave it behind.
+struct PrTreeSnapshot {
+    dir: tempfile::TempDir,
+    /// `dir`'s path, as the read tools' root.
+    root: String,
+}
+
+impl PrTreeSnapshot {
+    fn create(pr: u64, working_dir: &str) -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let cannot = |reason: String| {
+            anyhow::anyhow!(
+                "could not create a temp dir for the tree of the head commit of PR #{pr}, which \
+                 --tools read needs: {reason}\n\
+                 To fix it, set TMPDIR to a writable directory outside the working directory, or \
+                 pass --tools none to review the diff without tools"
+            )
         };
-        match (std::fs::canonicalize(dir), std::fs::canonicalize(&toplevel)) {
-            (Ok(dir_path), Ok(top_path)) if dir_path == top_path => {}
-            (Ok(_), Ok(_)) => {
-                return WorktreeHead::NotWorkTreeRoot {
-                    dir: dir.to_string(),
-                    toplevel,
-                };
-            }
-            (Err(e), _) | (_, Err(e)) => {
-                return WorktreeHead::Unavailable(format!(
-                    "failed to resolve the working directory or its work tree root {}: {}",
-                    toplevel, e
-                ));
-            }
-        }
+        let parent = snapshot_parent(&std::env::temp_dir(), working_dir).map_err(cannot)?;
+        let prefix = format!("copilot-quorum-pr{}-", pr);
+        let dir = tempfile::Builder::new()
+            .prefix(&prefix)
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(&parent)
+            .map_err(|e| cannot(format!("{}: {}", parent.display(), e)))?;
+        let root = dir
+            .path()
+            .to_str()
+            .ok_or_else(|| cannot(format!("{} is not valid UTF-8", dir.path().display())))?
+            .to_string();
+        Ok(Self { dir, root })
+    }
 
-        let head = git_command(dir, &["rev-parse", "HEAD"]).output().await;
-        match head {
-            Err(e) => WorktreeHead::Unavailable(format!("failed to run `git`: {}", e)),
-            Ok(output) if !output.status.success() => WorktreeHead::Unavailable(format!(
-                "`git rev-parse HEAD` failed: {}",
-                one_line(&output.stderr)
-            )),
-            Ok(output) => {
-                let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if commit.is_empty() {
-                    WorktreeHead::Unavailable("`git rev-parse HEAD` printed nothing".to_string())
-                } else {
-                    WorktreeHead::Commit(commit)
-                }
-            }
+    fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+
+    fn root(&self) -> &str {
+        &self.root
+    }
+
+    /// Remove the temp dir. A failure is reported on stderr in one line,
+    /// with the path left behind; the exit code stays as the review decided,
+    /// since the review's result is valid.
+    fn remove(self) {
+        let root = self.root;
+        if let Err(e) = self.dir.close() {
+            eprintln!(
+                "Review could not remove the temp dir of the PR's tree, which is left at {}: {}",
+                root, e
+            );
         }
     }
+}
+
+/// The directory the temp dir of a PR's tree goes in (#400): the system's
+/// temp dir (`temp_dir`, which is `TMPDIR` when set), made absolute and
+/// canonical — a relative `TMPDIR` is resolved against the current directory
+/// — and never inside the working directory, which the review must not
+/// write to.
+fn snapshot_parent(
+    temp_dir: &std::path::Path,
+    working_dir: &str,
+) -> std::result::Result<std::path::PathBuf, String> {
+    let parent = std::fs::canonicalize(temp_dir)
+        .map_err(|e| format!("the temp dir {} cannot be used: {}", temp_dir.display(), e))?;
+    // A working directory that does not resolve contains nothing.
+    let working_dir =
+        std::fs::canonicalize(working_dir).or_else(|_| std::path::absolute(working_dir));
+    if let Ok(working_dir) = working_dir
+        && parent.starts_with(&working_dir)
+    {
+        return Err(format!(
+            "the temp dir {} is inside the working directory {}; set TMPDIR to an absolute \
+             path outside it",
+            parent.display(),
+            working_dir.display()
+        ));
+    }
+    Ok(parent)
+}
+
+/// Keeps git from fetching an object a partial clone lacks from its promisor
+/// remote, so the commit lookup and the extraction only read what the
+/// repository has (#400: copilot-quorum does not fetch). It is set on those
+/// git commands only, never in the process's environment.
+const NO_LAZY_FETCH: &str = "GIT_NO_LAZY_FETCH";
+
+/// Whether `commit`, a full commit ID, is in the repository `dir` is in
+/// (#400). `dir` can be any directory of the repository, one with no work
+/// tree (a `.git` directory, a bare repository) included. Reads only.
+async fn find_commit(dir: &str, commit: &str) -> CommitPresence {
+    // `gh` gives a full ID; anything else is never passed to git.
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return CommitPresence::Unavailable(format!("{:?} is not a full commit ID", commit));
+    }
+    let spec = format!("{}^{{commit}}", commit);
+    let output = git_command(dir, &["rev-parse", "--verify", "--quiet", &spec])
+        .env(NO_LAZY_FETCH, "1")
+        .output()
+        .await;
+    match output {
+        Err(e) => CommitPresence::Unavailable(format!("failed to run `git`: {}", e)),
+        Ok(output) if output.status.success() => {
+            let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if id.is_empty() {
+                CommitPresence::Unavailable("`git rev-parse` printed nothing".to_string())
+            } else {
+                CommitPresence::Present(id)
+            }
+        }
+        // With `--quiet`, a name that is not a commit of the repository fails
+        // without a message; git writes one when it cannot read the
+        // repository at all (not a repository, no such directory).
+        Ok(output) if output.stderr.is_empty() => CommitPresence::Missing,
+        Ok(output) => CommitPresence::Unavailable(one_line(&output.stderr)),
+    }
+}
+
+/// What a file of a commit's tree is, from its mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeEntryKind {
+    File,
+    Executable,
+    Symlink,
+    Submodule,
+}
+
+/// One file of a commit's tree, from `git ls-tree`.
+struct TreeEntry {
+    kind: TreeEntryKind,
+    object: String,
+    path: std::path::PathBuf,
+}
+
+/// Write the tree of `commit`, from the repository `dir` is in, into the
+/// empty directory `dest` (#400).
+///
+/// git only reads: `git ls-tree` lists the files, `git cat-file --batch`
+/// gives each blob's bytes, and this function writes the files. So the
+/// repository's work tree, index, HEAD, refs and config stay as they were, a
+/// repository with no work tree works too, and each file is its blob as
+/// committed: no line-ending conversion, no filter (no filter program runs,
+/// and a Git LFS file stays its pointer), and `export-ignore` leaves nothing
+/// out. An executable file keeps its executable bit, a symbolic link is made
+/// as a link, a submodule is an empty directory, and there is no `.git`.
+async fn extract_commit_tree(
+    dir: &str,
+    commit: &str,
+    dest: &std::path::Path,
+) -> std::result::Result<(), String> {
+    let entries = list_tree(dir, commit).await?;
+    // Like git's checkout, refuse a path under a symbolic link of the tree,
+    // which would lead out of `dest`.
+    let links: std::collections::HashSet<&std::path::Path> = entries
+        .iter()
+        .filter(|e| e.kind == TreeEntryKind::Symlink)
+        .map(|e| e.path.as_path())
+        .collect();
+    for entry in &entries {
+        if let Some(link) = entry.path.ancestors().skip(1).find(|a| links.contains(a)) {
+            return Err(format!(
+                "the tree has {} under the symbolic link {}",
+                entry.path.display(),
+                link.display()
+            ));
+        }
+    }
+    for entry in entries
+        .iter()
+        .filter(|e| e.kind == TreeEntryKind::Submodule)
+    {
+        let path = dest.join(&entry.path);
+        tokio::fs::create_dir_all(&path)
+            .await
+            .map_err(|e| format!("failed to create {}: {}", path.display(), e))?;
+    }
+    // Symbolic links last: no link exists while the files are written.
+    let blobs: Vec<&TreeEntry> = entries
+        .iter()
+        .filter(|e| matches!(e.kind, TreeEntryKind::File | TreeEntryKind::Executable))
+        .chain(entries.iter().filter(|e| e.kind == TreeEntryKind::Symlink))
+        .collect();
+    write_blobs(dir, dest, &blobs).await
+}
+
+/// The files of the tree of `commit`, with paths from the tree's root.
+async fn list_tree(dir: &str, commit: &str) -> std::result::Result<Vec<TreeEntry>, String> {
+    // `--full-tree`: the whole tree, also when `dir` is a subdirectory.
+    let output = git_command(dir, &["ls-tree", "-r", "-z", "--full-tree", commit])
+        .env(NO_LAZY_FETCH, "1")
+        .output()
+        .await
+        .map_err(|e| format!("failed to run `git ls-tree`: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`git ls-tree {}` failed: {}",
+            commit,
+            one_line(&output.stderr)
+        ));
+    }
+    output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|record| !record.is_empty())
+        .map(parse_tree_entry)
+        .collect()
+}
+
+/// One record of `git ls-tree -z`: `<mode> SP <type> SP <object> TAB <path>`.
+fn parse_tree_entry(record: &[u8]) -> std::result::Result<TreeEntry, String> {
+    let unexpected = || {
+        format!(
+            "unexpected output of `git ls-tree`: {:?}",
+            String::from_utf8_lossy(record)
+        )
+    };
+    let tab = record
+        .iter()
+        .position(|&b| b == b'\t')
+        .ok_or_else(unexpected)?;
+    let (meta, path) = (&record[..tab], &record[tab + 1..]);
+    let meta = std::str::from_utf8(meta).map_err(|_| unexpected())?;
+    let mut fields = meta.split(' ');
+    let (Some(mode), Some(_), Some(object), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err(unexpected());
+    };
+    if object.is_empty() || !object.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(unexpected());
+    }
+    let kind = match mode {
+        "100644" | "100664" => TreeEntryKind::File,
+        "100755" => TreeEntryKind::Executable,
+        "120000" => TreeEntryKind::Symlink,
+        "160000" => TreeEntryKind::Submodule,
+        _ => {
+            return Err(format!(
+                "the tree has {:?} with a mode the extraction does not know: {}",
+                String::from_utf8_lossy(path),
+                mode
+            ));
+        }
+    };
+    Ok(TreeEntry {
+        kind,
+        object: object.to_string(),
+        path: checked_tree_path(path)?,
+    })
+}
+
+/// A path of `git ls-tree`, as a relative path under the extracted tree's
+/// root, or why it cannot be one. Like git's checkout, this refuses a path
+/// that would leave the root (an empty, `.` or `..` component, a leading
+/// `/`) or go into `.git` (in any letter case, as the read tools match it).
+fn checked_tree_path(path: &[u8]) -> std::result::Result<std::path::PathBuf, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let refused = path.is_empty()
+        || path.split(|&b| b == b'/').any(|component| {
+            component.is_empty()
+                || component == b"."
+                || component == b".."
+                || component.eq_ignore_ascii_case(b".git")
+        });
+    if refused {
+        return Err(format!(
+            "the tree has a path git would not check out: {:?}",
+            String::from_utf8_lossy(path)
+        ));
+    }
+    Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+}
+
+/// Write the blob of each of `entries` (files and symbolic links) to its
+/// path under `dest`, reading the blobs from one `git cat-file --batch`.
+async fn write_blobs(
+    dir: &str,
+    dest: &std::path::Path,
+    entries: &[&TreeEntry],
+) -> std::result::Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut child = git_command(dir, &["cat-file", "--batch"])
+        .env(NO_LAZY_FETCH, "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("failed to run `git cat-file`: {}", e))?;
+    let mut request = Vec::new();
+    for entry in entries {
+        request.extend_from_slice(entry.object.as_bytes());
+        request.push(b'\n');
+    }
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    // Written from another task, since git answers while it reads.
+    let writer = tokio::spawn(async move {
+        let _ = stdin.write_all(&request).await;
+    });
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().expect("stdout is piped"));
+    let written = read_blobs(&mut stdout, dest, entries).await;
+    if written.is_err() {
+        let _ = child.start_kill();
+    }
+    drop(stdout);
+    let output = child.wait_with_output().await;
+    let _ = writer.await;
+    let stderr = output
+        .as_ref()
+        .map(|o| one_line(&o.stderr))
+        .unwrap_or_default();
+    match (written, output) {
+        (Ok(()), Ok(output)) if output.status.success() => Ok(()),
+        (Ok(()), Ok(_)) => Err(format!("`git cat-file --batch` failed: {}", stderr)),
+        (Ok(()), Err(e)) => Err(format!("failed to wait for `git cat-file`: {}", e)),
+        (Err(reason), _) if stderr.is_empty() => Err(reason),
+        (Err(reason), _) => Err(format!("{} (git: {})", reason, stderr)),
+    }
+}
+
+/// Read the answers of `git cat-file --batch` to the objects of `entries`,
+/// in order, and write each blob to its entry's path under `dest`.
+async fn read_blobs<R>(
+    stdout: &mut R,
+    dest: &std::path::Path,
+    entries: &[&TreeEntry],
+) -> std::result::Result<(), String>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use std::os::unix::ffi::OsStrExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let read_error = |e: std::io::Error| format!("failed to read from `git cat-file`: {}", e);
+    let mut header = Vec::new();
+    for entry in entries {
+        header.clear();
+        stdout
+            .read_until(b'\n', &mut header)
+            .await
+            .map_err(read_error)?;
+        let line = String::from_utf8_lossy(&header);
+        let line = line.strip_suffix('\n').unwrap_or(&line);
+        // `<object> SP blob SP <size>`, or `<object> SP missing`.
+        let size = match line.split(' ').collect::<Vec<_>>()[..] {
+            [object, "blob", size] if object.eq_ignore_ascii_case(&entry.object) => {
+                size.parse::<u64>().ok()
+            }
+            _ => None,
+        };
+        let Some(size) = size else {
+            return Err(format!(
+                "could not read the blob {} of {}: `git cat-file --batch` answered {:?}",
+                entry.object,
+                entry.path.display(),
+                line
+            ));
+        };
+        let path = dest.join(&entry.path);
+        let write_error = |e: std::io::Error| format!("failed to write {}: {}", path.display(), e);
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(write_error)?;
+        }
+        let mut content = (&mut *stdout).take(size);
+        let read = match entry.kind {
+            TreeEntryKind::Symlink => {
+                let mut target = Vec::new();
+                let read = content.read_to_end(&mut target).await.map_err(read_error)?;
+                tokio::fs::symlink(std::ffi::OsStr::from_bytes(&target), &path)
+                    .await
+                    .map_err(write_error)?;
+                read as u64
+            }
+            kind => {
+                let mode = if kind == TreeEntryKind::Executable {
+                    0o755
+                } else {
+                    0o644
+                };
+                let mut file = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(mode)
+                    .open(&path)
+                    .await
+                    .map_err(write_error)?;
+                let read = tokio::io::copy(&mut content, &mut file)
+                    .await
+                    .map_err(write_error)?;
+                file.flush().await.map_err(write_error)?;
+                read
+            }
+        };
+        // Each blob is followed by a newline.
+        let mut newline = [0u8; 1];
+        if read != size || stdout.read_exact(&mut newline).await.is_err() || newline != [b'\n'] {
+            return Err(format!(
+                "`git cat-file --batch` ended in the middle of the blob of {}",
+                entry.path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The environment variables git treats as local to one repository (the list
@@ -484,7 +977,7 @@ impl ReviewSources for GhGitSources {
 /// not just `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR`/`GIT_INDEX_FILE`: any of
 /// them set by a caller such as a git hook or `git rebase --exec` would make
 /// git read a repository, object store or index other than the one at `-C
-/// <dir>`, and none of them is needed to read `<dir>`'s own HEAD.
+/// <dir>`, and none of them is needed to read `<dir>`'s own repository.
 const GIT_REPO_LOCAL_ENV: [&str; 15] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CONFIG",
@@ -504,8 +997,8 @@ const GIT_REPO_LOCAL_ENV: [&str; 15] = [
 ];
 
 /// `git -C <dir> <args>` without [`GIT_REPO_LOCAL_ENV`], so `-C <dir>` alone
-/// decides which repository and work tree git reads. Every `git` call of the
-/// commit check goes through here.
+/// decides which repository and work tree git reads. Every `git` call of
+/// `review` goes through here.
 fn git_command(dir: &str, args: &[&str]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("git");
     command.arg("-C").arg(dir).args(args);
@@ -516,7 +1009,7 @@ fn git_command(dir: &str, args: &[&str]) -> tokio::process::Command {
 }
 
 /// After the diff is fetched, check that the PR's head commit read again is
-/// still the one the working directory was checked against (#388).
+/// still the one whose tree was extracted (#388, #400).
 fn check_pr_head_unchanged(
     pr: u64,
     before: &str,
@@ -532,8 +1025,9 @@ fn check_pr_head_unchanged(
          read again), so the diff may not match the tree the voting models would read\n\
          \x20 PR #{pr} head before the diff: {before}\n\
          \x20 PR #{pr} head after the diff:  {after}\n\
-         To fix it, check out the new head commit in the work tree passed as -w and run \
-         the review again, or pass --tools none to review the diff without tools"
+         To fix it, fetch the new head commit into the repository of the working directory \
+         (git fetch origin pull/{pr}/head) and run the review again, or pass --tools none to \
+         review the diff without tools"
     )
 }
 
@@ -546,96 +1040,6 @@ fn one_line(stderr: &[u8]) -> String {
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// Look up the PR's head commit and the working directory's HEAD, check them
-/// with [`check_working_dir_at_pr_head`], and return the PR's head commit.
-async fn verify_working_dir_at_pr_head<S: ReviewSources>(
-    sources: &S,
-    pr: u64,
-    working_dir: Option<&str>,
-) -> Result<String> {
-    let pr_head = sources.pr_head_commit(pr).await;
-    let (working_dir, worktree_head) = match working_dir {
-        Some(dir) => (dir.to_string(), sources.worktree_head(dir).await),
-        // `main` falls back to the current directory, so this only happens
-        // when that could not be read either.
-        None => (
-            "(unknown)".to_string(),
-            WorktreeHead::Unavailable("the working directory is not known".to_string()),
-        ),
-    };
-    check_working_dir_at_pr_head(&working_dir, pr, &pr_head, &worktree_head)?;
-    pr_head.map_err(anyhow::Error::msg)
-}
-
-/// Decide whether a `--pr` review with `review.tools = read` may run (#388):
-/// only when the working directory's HEAD is the PR's head commit. Every
-/// other case is an error that names the working directory, its HEAD and the
-/// PR's head commit, and the two ways to fix it; the review never falls back
-/// to `review.tools = none` on its own.
-///
-/// Uncommitted changes in the work tree are not checked: a work tree whose
-/// HEAD matches passes.
-fn check_working_dir_at_pr_head(
-    working_dir: &str,
-    pr: u64,
-    pr_head: &std::result::Result<String, String>,
-    worktree_head: &WorktreeHead,
-) -> Result<()> {
-    let summary = match (worktree_head, pr_head) {
-        (WorktreeHead::Commit(head), Ok(pr_head)) if head.eq_ignore_ascii_case(pr_head) => {
-            return Ok(());
-        }
-        (WorktreeHead::Commit(_), Ok(_)) => format!(
-            "the working directory's HEAD is not the head commit of PR #{}, so with \
-             --tools read the voting models would read a different tree than the diff",
-            pr
-        ),
-        (WorktreeHead::NotAWorkTree(_), _) => format!(
-            "the working directory is not a git work tree, so it cannot be checked against \
-             the head commit of PR #{} that --tools read needs",
-            pr
-        ),
-        (WorktreeHead::NotWorkTreeRoot { .. }, _) => format!(
-            "the working directory is not the root of its git work tree, so with --tools \
-             read the voting models would read only part of the tree of PR #{} (the diff's \
-             paths are relative to the root)",
-            pr
-        ),
-        (WorktreeHead::Unavailable(_), _) | (WorktreeHead::Commit(_), Err(_)) => format!(
-            "could not check the working directory against the head commit of PR #{}, \
-             which --tools read needs",
-            pr
-        ),
-    };
-    let head = match worktree_head {
-        WorktreeHead::Commit(commit) => commit.clone(),
-        WorktreeHead::NotAWorkTree(message) => format!("(not a git work tree: {})", message),
-        WorktreeHead::Unavailable(reason) => format!("(could not be read: {})", reason),
-        WorktreeHead::NotWorkTreeRoot { toplevel, .. } => {
-            format!("(not checked: the root of its work tree is {})", toplevel)
-        }
-    };
-    let pr_head = match pr_head {
-        Ok(commit) => commit.clone(),
-        Err(reason) => format!("(could not be read: {})", reason),
-    };
-    let pr_label = format!("PR #{} head:", pr);
-    anyhow::bail!(
-        "{summary}\n\
-         \x20 {:<19}{working_dir}\n\
-         \x20 {:<19}{head}\n\
-         \x20 {pr_label:<19}{pr_head}\n\
-         To fix it, do one of these:\n\
-         \x20 - pass a git work tree checked out at the PR's head commit as -w, e.g.\n\
-         \x20     git fetch origin pull/{pr}/head && git worktree add --detach <dir> FETCH_HEAD\n\
-         \x20     copilot-quorum -w <dir> review --pr {pr} --tools read\n\
-         \x20 - pass the root of that work tree as -w (not a subdirectory of it)\n\
-         \x20 - pass --tools none to review the diff without tools",
-        "working directory:",
-        "its HEAD:",
-    )
 }
 
 /// Fetch a PR's diff and title via the `gh` CLI.
@@ -809,6 +1213,7 @@ mod tests {
     use quorum_domain::Model;
     use quorum_infrastructure::{JsonSchemaToolConverter, LocalContextLoader, LocalToolExecutor};
     use quorum_presentation::ReviewToolsArg;
+    use std::os::unix::fs::PermissionsExt;
 
     const UNAVAILABLE: &str = "unavailable-model-339";
     /// A model that answers without a verdict line (#340).
@@ -816,6 +1221,8 @@ mod tests {
     /// Models whose session never answers (#405): any name with this prefix.
     const SILENT: &str = "silent-model-405";
     const SILENT_2: &str = "silent-model-405-b";
+    /// A model that rejects (#400).
+    const REJECTS: &str = "rejecting-model-400";
 
     /// A session whose `send` never returns (#405).
     struct SilentSession {
@@ -851,8 +1258,9 @@ mod tests {
 
     /// Every model approves (and the moderator echoes an approval), except
     /// `UNAVAILABLE`, whose session creation fails like an unknown model,
-    /// `NO_VERDICT`, which answers with a preamble and no verdict line, and
-    /// the `SILENT` models, which never answer (#405).
+    /// `NO_VERDICT`, which answers with a preamble and no verdict line,
+    /// `REJECTS`, which rejects (#400), and the `SILENT` models, which never
+    /// answer (#405).
     struct ScriptedGateway;
 
     #[async_trait]
@@ -869,6 +1277,8 @@ mod tests {
             }
             let response = if name == NO_VERDICT {
                 "Let me quickly check that the docs match the repo state."
+            } else if name == REJECTS {
+                "This breaks the build.\n\nVERDICT: REJECT"
             } else {
                 "Looks safe.\n\nVERDICT: APPROVE"
             };
@@ -991,6 +1401,7 @@ mod tests {
             args,
             Arc::new(ScriptedGateway),
             Arc::new(LocalToolExecutor::new()),
+            &tools_at,
             Arc::new(JsonSchemaToolConverter),
             Arc::new(LocalContextLoader::new()),
             Arc::new(Mutex::new(config)),
@@ -1288,6 +1699,7 @@ mod tests {
             args,
             gateway.clone(),
             Arc::new(LocalToolExecutor::new()),
+            &tools_at,
             Arc::new(JsonSchemaToolConverter),
             Arc::new(LocalContextLoader::new()),
             Arc::new(Mutex::new(config)),
@@ -1452,30 +1864,10 @@ mod tests {
         assert!(pretty_growth < 8 * 1024, "{} bytes", pretty_growth);
     }
 
-    // ---- The commit check of `--pr` with read tools (#388) ----
+    // ---- `--pr` with read tools: the tree of the PR's head commit (#388, #400) ----
 
     const PR_HEAD: &str = "abcdef0123456789abcdef0123456789abcdef01";
     const OTHER_HEAD: &str = "2222222222222222222222222222222222222222";
-
-    /// Assert that a commit check error names the working directory, both
-    /// commits (or why they could not be read) and the two ways to fix it.
-    fn assert_check_error(err: &anyhow::Error, parts: &[&str]) {
-        let message = format!("{:#}", err);
-        for part in parts.iter().chain(&[
-            "/tmp/pr-head",
-            "PR #392",
-            "git worktree add",
-            "-w",
-            "--tools none",
-        ]) {
-            assert!(
-                message.contains(part),
-                "expected {:?} in the error, got:\n{}",
-                part,
-                message
-            );
-        }
-    }
 
     #[test]
     fn one_line_joins_a_multi_line_message() {
@@ -1486,99 +1878,96 @@ mod tests {
         assert_eq!(one_line(b""), "");
     }
 
-    #[test]
-    fn check_passes_when_head_is_pr_head() {
-        let head = WorktreeHead::Commit(PR_HEAD.to_string());
-        assert!(
-            check_working_dir_at_pr_head("/tmp/pr-head", 392, &Ok(PR_HEAD.into()), &head).is_ok()
-        );
-        // Hex case does not matter.
-        let upper = WorktreeHead::Commit(PR_HEAD.to_uppercase());
-        assert!(
-            check_working_dir_at_pr_head("/tmp/pr-head", 392, &Ok(PR_HEAD.into()), &upper).is_ok()
-        );
+    /// What [`StubSources`] answers for the two git lookups (#400).
+    enum StubGit {
+        /// The real lookups ([`find_commit`] and [`extract_commit_tree`]) on
+        /// the working directory.
+        Real,
+        /// Fixed answers. The extraction writes one file before it returns
+        /// `extract`, so a failed one leaves a partial tree behind.
+        Fixed {
+            commit: CommitPresence,
+            extract: std::result::Result<(), String>,
+        },
     }
 
-    #[test]
-    fn check_fails_when_head_differs() {
-        let head = WorktreeHead::Commit(OTHER_HEAD.to_string());
-        let err = check_working_dir_at_pr_head("/tmp/pr-head", 392, &Ok(PR_HEAD.into()), &head)
-            .unwrap_err();
-        assert_check_error(&err, &[PR_HEAD, OTHER_HEAD, "not the head commit"]);
-    }
-
-    #[test]
-    fn check_fails_when_not_a_work_tree() {
-        let head = WorktreeHead::NotAWorkTree("fatal: not a git repository".to_string());
-        let err = check_working_dir_at_pr_head("/tmp/pr-head", 392, &Ok(PR_HEAD.into()), &head)
-            .unwrap_err();
-        assert_check_error(
-            &err,
-            &[
-                PR_HEAD,
-                "not a git work tree",
-                "fatal: not a git repository",
-            ],
-        );
-    }
-
-    #[test]
-    fn check_fails_when_a_commit_cannot_be_read() {
-        // git failed
-        let head = WorktreeHead::Unavailable("failed to run `git`: not found".to_string());
-        let err = check_working_dir_at_pr_head("/tmp/pr-head", 392, &Ok(PR_HEAD.into()), &head)
-            .unwrap_err();
-        assert_check_error(&err, &[PR_HEAD, "could not be read", "failed to run `git`"]);
-
-        // gh failed
-        let head = WorktreeHead::Commit(PR_HEAD.to_string());
-        let err = check_working_dir_at_pr_head(
-            "/tmp/pr-head",
-            392,
-            &Err("`gh pr view 392 --json headRefOid` failed: no auth".to_string()),
-            &head,
-        )
-        .unwrap_err();
-        assert_check_error(&err, &[PR_HEAD, "could not be read", "no auth"]);
-    }
-
-    /// [`ReviewSources`] that returns fixed answers and records each lookup.
+    /// [`ReviewSources`] that returns fixed answers (or, with
+    /// [`StubGit::Real`], runs the real git lookups) and records each lookup.
     struct StubSources {
         /// The answer of each `pr_head_commit` call in turn; the last one
         /// repeats.
         pr_heads: Vec<std::result::Result<String, String>>,
-        worktree_head: WorktreeHead,
+        /// What `pr_diff` fails with, when it fails.
+        diff_error: Option<String>,
+        git: StubGit,
         calls: Mutex<Vec<String>>,
+        /// The `dest` of each `extract_tree` call, with its permission bits
+        /// at the time of the call.
+        extracted_to: Mutex<Vec<(std::path::PathBuf, u32)>>,
     }
 
     impl StubSources {
-        fn new(pr_head: std::result::Result<String, String>, worktree_head: WorktreeHead) -> Self {
-            Self::with_pr_heads(vec![pr_head], worktree_head)
+        /// PR #392 with its head at [`PR_HEAD`], which is in the repository
+        /// and extracts.
+        fn matching() -> Self {
+            Self::with_pr_heads(vec![Ok(PR_HEAD.into())])
         }
 
-        fn with_pr_heads(
-            pr_heads: Vec<std::result::Result<String, String>>,
-            worktree_head: WorktreeHead,
-        ) -> Self {
+        fn with_pr_heads(pr_heads: Vec<std::result::Result<String, String>>) -> Self {
             Self {
                 pr_heads,
-                worktree_head,
+                diff_error: None,
+                git: StubGit::Fixed {
+                    commit: CommitPresence::Present(PR_HEAD.into()),
+                    extract: Ok(()),
+                },
                 calls: Mutex::new(Vec::new()),
+                extracted_to: Mutex::new(Vec::new()),
             }
         }
 
-        fn matching() -> Self {
-            Self::new(Ok(PR_HEAD.into()), WorktreeHead::Commit(PR_HEAD.into()))
+        /// PR #392 with its head at `pr_head`, and the real git lookups.
+        fn real_git(pr_head: &str) -> Self {
+            Self {
+                git: StubGit::Real,
+                ..Self::with_pr_heads(vec![Ok(pr_head.to_string())])
+            }
+        }
+
+        fn with_commit(mut self, presence: CommitPresence) -> Self {
+            if let StubGit::Fixed { commit, .. } = &mut self.git {
+                *commit = presence;
+            }
+            self
+        }
+
+        fn with_extract(mut self, result: std::result::Result<(), String>) -> Self {
+            if let StubGit::Fixed { extract, .. } = &mut self.git {
+                *extract = result;
+            }
+            self
+        }
+
+        fn with_diff_error(mut self, reason: &str) -> Self {
+            self.diff_error = Some(reason.to_string());
+            self
         }
 
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
+        }
+
+        fn extracted_to(&self) -> Vec<(std::path::PathBuf, u32)> {
+            self.extracted_to.lock().unwrap().clone()
         }
     }
 
     impl ReviewSources for StubSources {
         async fn pr_diff(&self, pr: u64) -> Result<(String, Option<String>)> {
             self.calls.lock().unwrap().push(format!("pr_diff {}", pr));
+            if let Some(reason) = &self.diff_error {
+                anyhow::bail!("{}", reason);
+            }
             Ok((
                 "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1,2 @@\n+// doc\n fn a() {}\n"
                     .to_string(),
@@ -1596,12 +1985,41 @@ mod tests {
             self.pr_heads[n.min(self.pr_heads.len() - 1)].clone()
         }
 
-        async fn worktree_head(&self, dir: &str) -> WorktreeHead {
+        async fn find_commit(&self, dir: &str, commit_id: &str) -> CommitPresence {
             self.calls
                 .lock()
                 .unwrap()
-                .push(format!("worktree_head {}", dir));
-            self.worktree_head.clone()
+                .push(format!("find_commit {} {}", dir, commit_id));
+            match &self.git {
+                StubGit::Real => find_commit(dir, commit_id).await,
+                StubGit::Fixed { commit, .. } => commit.clone(),
+            }
+        }
+
+        async fn extract_tree(
+            &self,
+            dir: &str,
+            commit_id: &str,
+            dest: &std::path::Path,
+        ) -> std::result::Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("extract_tree {} {}", dir, commit_id));
+            let mode = std::fs::metadata(dest)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0);
+            self.extracted_to
+                .lock()
+                .unwrap()
+                .push((dest.to_path_buf(), mode));
+            match &self.git {
+                StubGit::Real => extract_commit_tree(dir, commit_id, dest).await,
+                StubGit::Fixed { extract, .. } => {
+                    std::fs::write(dest.join("a.rs"), "fn a() {}\n").map_err(|e| e.to_string())?;
+                    extract.clone()
+                }
+            }
         }
     }
 
@@ -1652,6 +2070,12 @@ mod tests {
         diff_path
     }
 
+    /// [`ToolExecutorAt`] for the tests: a [`LocalToolExecutor`] rooted at
+    /// the directory, as `main` builds it.
+    fn tools_at(root: &str) -> Arc<dyn ToolExecutorPort> {
+        Arc::new(LocalToolExecutor::new().with_working_dir(root))
+    }
+
     async fn run_stubbed(
         args: ReviewArgs,
         config: QuorumConfig,
@@ -1663,6 +2087,7 @@ mod tests {
             args,
             gateway,
             tool_executor,
+            &tools_at,
             Arc::new(JsonSchemaToolConverter),
             Arc::new(LocalContextLoader::new()),
             Arc::new(Mutex::new(config)),
@@ -1673,57 +2098,22 @@ mod tests {
         .await
     }
 
-    // A `--pr` review with read tools whose working directory is not at the
-    // PR's head — a different commit, not a work tree, or a commit that
-    // cannot be read — fails before any session is created, and never falls
-    // back to a review without tools.
-    #[tokio::test]
-    async fn pr_review_with_read_tools_fails_before_any_session_when_check_fails() {
-        let cases = [
-            StubSources::new(Ok(PR_HEAD.into()), WorktreeHead::Commit(OTHER_HEAD.into())),
-            StubSources::new(
-                Ok(PR_HEAD.into()),
-                WorktreeHead::NotAWorkTree("fatal: not a git repository".into()),
-            ),
-            StubSources::new(
-                Ok(PR_HEAD.into()),
-                WorktreeHead::Unavailable("failed to run `git`".into()),
-            ),
-            StubSources::new(
-                Err("`gh pr view` failed".into()),
-                WorktreeHead::Commit(PR_HEAD.into()),
-            ),
-        ];
-        for sources in cases {
-            for (config_tools, arg_tools) in
-                [(None, Some(ReviewToolsArg::Read)), (Some("read"), None)]
-            {
-                let gateway = Arc::new(KindRecordingGateway::default());
-                let err = run_stubbed(
-                    pr_args(arg_tools),
-                    review_config(config_tools),
-                    gateway.clone(),
-                    Arc::new(LocalToolExecutor::new()),
-                    &sources,
-                )
-                .await
-                .unwrap_err();
-                assert_check_error(&err, &[]);
-                assert!(
-                    gateway.kinds.lock().unwrap().is_empty(),
-                    "no session may be created when the check fails"
-                );
-                assert!(
-                    !sources.calls().iter().any(|c| c.starts_with("pr_diff")),
-                    "the diff is not fetched when the check fails: {:?}",
-                    sources.calls()
-                );
-            }
-        }
+    fn session_kinds(gateway: &KindRecordingGateway) -> Vec<&'static str> {
+        gateway
+            .kinds
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, _)| *k)
+            .collect()
     }
 
+    // #400 (K6): a `--pr` review with read tools reads the PR's head, checks
+    // that the commit is in the repository of the working directory,
+    // extracts its tree, fetches the diff and reads the head again, in this
+    // order, and then votes with the read tools.
     #[tokio::test]
-    async fn pr_review_with_read_tools_runs_when_head_is_pr_head() {
+    async fn pr_review_with_read_tools_checks_extracts_and_fetches_in_order() {
         let sources = StubSources::matching();
         let gateway = Arc::new(KindRecordingGateway::default());
         let exit = run_stubbed(
@@ -1740,24 +2130,104 @@ mod tests {
             sources.calls(),
             vec![
                 "pr_head_commit 392".to_string(),
-                "worktree_head /tmp/pr-head".to_string(),
+                format!("find_commit /tmp/pr-head {}", PR_HEAD),
+                format!("extract_tree /tmp/pr-head {}", PR_HEAD),
                 "pr_diff 392".to_string(),
                 "pr_head_commit 392".to_string(),
             ]
         );
-        let kinds: Vec<&str> = gateway
-            .kinds
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(k, _)| *k)
-            .collect();
-        assert_eq!(kinds, vec!["passed_tools_only", "text_only"]);
+        assert_eq!(
+            session_kinds(&gateway),
+            vec!["passed_tools_only", "text_only"]
+        );
+    }
+
+    /// Assert that `err` says why a `--pr` review with read tools could not
+    /// run, with each of `parts` and the way out without tools.
+    fn assert_pr_tools_error(err: &anyhow::Error, parts: &[&str]) {
+        let message = format!("{:#}", err);
+        for part in parts.iter().chain(&["PR #392", "--tools none"]) {
+            assert!(
+                message.contains(part),
+                "expected {:?} in the error, got:\n{}",
+                part,
+                message
+            );
+        }
+    }
+
+    // #400 (K5, K7): when the PR's head cannot be read, is not in the
+    // repository of the working directory (or that repository cannot be
+    // read), or its tree cannot be extracted, the review fails before the
+    // diff is fetched and before any session is created. It never falls back
+    // to the working directory or to a review without tools.
+    #[tokio::test]
+    async fn pr_review_with_read_tools_fails_before_any_session_when_the_commit_is_missing_or_extraction_fails()
+     {
+        type Make = fn() -> StubSources;
+        let cases: Vec<(Make, Vec<&str>)> = vec![
+            (
+                || StubSources::matching().with_commit(CommitPresence::Missing),
+                vec![
+                    PR_HEAD,
+                    "/tmp/pr-head",
+                    "not in the repository",
+                    "git fetch origin pull/392/head",
+                ],
+            ),
+            (
+                || {
+                    StubSources::matching().with_commit(CommitPresence::Unavailable(
+                        "fatal: not a git repository".into(),
+                    ))
+                },
+                vec![PR_HEAD, "/tmp/pr-head", "fatal: not a git repository"],
+            ),
+            (
+                || StubSources::matching().with_extract(Err("No space left on device".into())),
+                vec![PR_HEAD, "No space left on device"],
+            ),
+            (
+                || StubSources::with_pr_heads(vec![Err("`gh pr view` failed: no auth".into())]),
+                vec!["no auth"],
+            ),
+        ];
+        for (make, parts) in cases {
+            for (config_tools, arg_tools) in
+                [(None, Some(ReviewToolsArg::Read)), (Some("read"), None)]
+            {
+                let sources = make();
+                let gateway = Arc::new(KindRecordingGateway::default());
+                let err = run_stubbed(
+                    pr_args(arg_tools),
+                    review_config(config_tools),
+                    gateway.clone(),
+                    Arc::new(LocalToolExecutor::new()),
+                    &sources,
+                )
+                .await
+                .unwrap_err();
+                assert_pr_tools_error(&err, &parts);
+                assert!(
+                    gateway.kinds.lock().unwrap().is_empty(),
+                    "no session may be created: {:#}",
+                    err
+                );
+                assert!(
+                    !sources.calls().iter().any(|c| c.starts_with("pr_diff")),
+                    "the diff is not fetched: {:?}",
+                    sources.calls()
+                );
+                for (dest, _) in sources.extracted_to() {
+                    assert!(!dest.exists(), "{} is left", dest.display());
+                }
+            }
+        }
     }
 
     // `review.tools = none` — by default, or by `--tools none` over a config
-    // that says `read` — runs no commit check, even with a working directory
-    // that would fail it.
+    // that says `read` — only fetches the diff: it extracts no tree and
+    // passes when the PR's head commit is not in the repository (#400).
     #[tokio::test]
     async fn pr_review_without_read_tools_runs_no_check() {
         for (config_tools, arg_tools) in [
@@ -1765,8 +2235,9 @@ mod tests {
             (Some("read"), Some(ReviewToolsArg::None)),
             (None, Some(ReviewToolsArg::None)),
         ] {
-            let sources =
-                StubSources::new(Ok(PR_HEAD.into()), WorktreeHead::Commit(OTHER_HEAD.into()));
+            let sources = StubSources::matching()
+                .with_commit(CommitPresence::Missing)
+                .with_extract(Err("must not be called".into()));
             let gateway = Arc::new(KindRecordingGateway::default());
             let exit = run_stubbed(
                 pr_args(arg_tools),
@@ -1779,27 +2250,20 @@ mod tests {
             .unwrap();
             assert_eq!(exit, EXIT_APPROVED);
             assert_eq!(sources.calls(), vec!["pr_diff 392".to_string()]);
-            let kinds: Vec<&str> = gateway
-                .kinds
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(k, _)| *k)
-                .collect();
-            assert_eq!(kinds, vec!["text_only", "text_only"]);
+            assert!(sources.extracted_to().is_empty());
+            assert_eq!(session_kinds(&gateway), vec!["text_only", "text_only"]);
         }
     }
 
-    // A `--diff` review with `--tools read` runs no commit check (there is
-    // no PR to compare with), and the override reaches the review: the vote
-    // runs in a passed-tools-only session.
+    // A `--diff` review with `--tools read` runs no commit check and extracts
+    // no tree (there is no PR to compare with), and the override reaches the
+    // review: the vote runs in a passed-tools-only session.
     #[tokio::test]
     async fn diff_review_with_tools_read_runs_no_check_and_votes_with_tools() {
         let diff_path = temp_diff("diff-tools-read");
-        let sources = StubSources::new(
-            Err("must not be called".into()),
-            WorktreeHead::Unavailable("must not be called".into()),
-        );
+        let sources = StubSources::with_pr_heads(vec![Err("must not be called".into())])
+            .with_commit(CommitPresence::Unavailable("must not be called".into()))
+            .with_extract(Err("must not be called".into()));
         let gateway = Arc::new(KindRecordingGateway::default());
         let args = ReviewArgs {
             pr: None,
@@ -1823,14 +2287,109 @@ mod tests {
         let _ = std::fs::remove_file(&diff_path);
         assert_eq!(exit, EXIT_APPROVED);
         assert!(sources.calls().is_empty(), "{:?}", sources.calls());
-        let kinds: Vec<&str> = gateway
-            .kinds
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(k, _)| *k)
-            .collect();
-        assert_eq!(kinds, vec!["passed_tools_only", "text_only"]);
+        assert_eq!(
+            session_kinds(&gateway),
+            vec!["passed_tools_only", "text_only"]
+        );
+    }
+
+    // #400 (K3, K4): the temp dir the tree was extracted into is gone when
+    // the review returns, however it ends: approved, rejected, quorum not
+    // met, the interaction failed, the diff could not be fetched, the PR's
+    // head moved, or the extraction failed halfway. It is created in the
+    // system's temp dir, closed to other users.
+    #[tokio::test]
+    async fn temporary_tree_is_removed_whichever_way_the_review_ends() {
+        let temp_dir = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        type Make = fn() -> StubSources;
+        let cases: Vec<(&str, Vec<&str>, Make, std::result::Result<i32, &str>)> = vec![
+            (
+                "approved",
+                vec!["gpt-5.3-codex"],
+                StubSources::matching,
+                Ok(EXIT_APPROVED),
+            ),
+            (
+                "rejected",
+                vec![REJECTS],
+                StubSources::matching,
+                Ok(EXIT_REJECTED),
+            ),
+            (
+                "quorum not met",
+                vec![UNAVAILABLE],
+                StubSources::matching,
+                Ok(EXIT_ERROR),
+            ),
+            (
+                "interaction failed",
+                vec![],
+                StubSources::matching,
+                Ok(EXIT_ERROR),
+            ),
+            (
+                "diff failed",
+                vec!["gpt-5.3-codex"],
+                || StubSources::matching().with_diff_error("`gh pr diff 392` failed: HTTP 502"),
+                Err("HTTP 502"),
+            ),
+            (
+                "head moved",
+                vec!["gpt-5.3-codex"],
+                || StubSources::with_pr_heads(vec![Ok(PR_HEAD.into()), Ok(OTHER_HEAD.into())]),
+                Err("moved while its diff was fetched"),
+            ),
+            (
+                "extraction failed",
+                vec!["gpt-5.3-codex"],
+                || StubSources::matching().with_extract(Err("No space left on device".into())),
+                Err("No space left on device"),
+            ),
+        ];
+        for (name, models, make, expected) in cases {
+            let sources = make();
+            let mut config = review_config(Some("read"));
+            config
+                .config_set(
+                    "models.review",
+                    ConfigValue::StringList(models.iter().map(|m| m.to_string()).collect()),
+                )
+                .unwrap();
+            let result = run_stubbed(
+                pr_args(None),
+                config,
+                Arc::new(KindRecordingGateway::default()),
+                Arc::new(LocalToolExecutor::new()),
+                &sources,
+            )
+            .await;
+            match (&result, expected) {
+                (Ok(exit), Ok(want)) => assert_eq!(*exit, want, "{}", name),
+                (Err(err), Err(part)) => {
+                    assert!(format!("{:#}", err).contains(part), "{}: {:#}", name, err)
+                }
+                _ => panic!(
+                    "{}: unexpected result {:?}",
+                    name,
+                    result.map_err(|e| format!("{:#}", e))
+                ),
+            }
+            let extracted = sources.extracted_to();
+            assert_eq!(extracted.len(), 1, "{}: {:?}", name, sources.calls());
+            let (dest, mode) = &extracted[0];
+            assert!(!dest.exists(), "{}: {} is left", name, dest.display());
+            assert_eq!(dest.parent(), Some(temp_dir.as_path()), "{}", name);
+            assert!(
+                dest.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("copilot-quorum-pr392-"),
+                "{}: {}",
+                name,
+                dest.display()
+            );
+            assert_eq!(mode & 0o077, 0, "{}: mode {:o}", name, mode);
+        }
     }
 
     // ---- `--max-tool-turns` reaches the vote's tool loop (#388) ----
@@ -2042,10 +2601,7 @@ mod tests {
             Ok(OTHER_HEAD.to_string()),
             Err("`gh pr view` failed".to_string()),
         ] {
-            let sources = StubSources::with_pr_heads(
-                vec![Ok(PR_HEAD.into()), second],
-                WorktreeHead::Commit(PR_HEAD.into()),
-            );
+            let sources = StubSources::with_pr_heads(vec![Ok(PR_HEAD.into()), second]);
             let gateway = Arc::new(KindRecordingGateway::default());
             let err = run_stubbed(
                 pr_args(Some(ReviewToolsArg::Read)),
@@ -2069,7 +2625,8 @@ mod tests {
                 sources.calls(),
                 vec![
                     "pr_head_commit 392".to_string(),
-                    "worktree_head /tmp/pr-head".to_string(),
+                    format!("find_commit /tmp/pr-head {}", PR_HEAD),
+                    format!("extract_tree /tmp/pr-head {}", PR_HEAD),
                     "pr_diff 392".to_string(),
                     "pr_head_commit 392".to_string(),
                 ]
@@ -2089,25 +2646,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn check_fails_when_not_the_work_tree_root() {
-        let head = WorktreeHead::NotWorkTreeRoot {
-            dir: "/tmp/pr-head".to_string(),
-            toplevel: "/tmp/checkout-root".to_string(),
-        };
-        let err = check_working_dir_at_pr_head("/tmp/pr-head", 392, &Ok(PR_HEAD.into()), &head)
-            .unwrap_err();
-        assert_check_error(
-            &err,
-            &[
-                "/tmp/checkout-root",
-                "not the root of its git work tree",
-                "root of that work tree",
-            ],
-        );
-    }
-
-    // Every `git` call of the commit check runs without the variables that
+    // Every `git` call of the review runs without the variables that
     // point git at another repository (e.g. `GIT_DIR` set by a git hook).
     #[test]
     fn git_command_removes_repository_env_vars() {
@@ -2136,74 +2675,786 @@ mod tests {
         assert_eq!(args, vec!["-C", "/tmp/pr-head", "rev-parse", "HEAD"]);
     }
 
-    // The real `GhGitSources::worktree_head`: the root of a work tree (or a
-    // symlink to it) gives its commit; a subdirectory is not the root.
+    // ---- #400: the real git lookups and the extracted tree ----
+
+    /// `git -C <dir> <args>` for the #400 tests, without the variables that
+    /// point git at another repository (a git hook running the tests may set
+    /// them); panics when git fails, and returns its stdout.
+    fn test_git(dir: &std::path::Path, args: &[&str]) -> Vec<u8> {
+        let mut command = std::process::Command::new("git");
+        command.arg("-C").arg(dir).args(args);
+        for var in GIT_REPO_LOCAL_ENV {
+            command.env_remove(var);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    /// Commit what is staged in the repository at `dir`, unsigned and
+    /// without hooks whatever the user's git config says; returns the new
+    /// commit.
+    fn commit_staged(dir: &std::path::Path, message: &str) -> String {
+        test_git(
+            dir,
+            &[
+                "-c",
+                "user.name=quorum-test",
+                "-c",
+                "user.email=quorum-test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ],
+        );
+        String::from_utf8(test_git(dir, &["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    /// Stage everything in the repository at `dir` and commit it.
+    fn test_commit(dir: &std::path::Path, message: &str) -> String {
+        test_git(dir, &["add", "-A"]);
+        commit_staged(dir, message)
+    }
+
+    /// A new git repository in a temp dir, removed when dropped.
+    fn test_repo() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        test_git(repo.path(), &["init", "-q"]);
+        // The user's line-ending settings must not change (or stop) what the
+        // tests commit.
+        test_git(repo.path(), &["config", "core.autocrlf", "false"]);
+        test_git(repo.path(), &["config", "core.safecrlf", "false"]);
+        repo
+    }
+
+    /// Extract the tree of `commit` from the repository `dir` is in into a
+    /// new temp dir, as the review does.
+    async fn extract_for_test(dir: &std::path::Path, commit: &str) -> tempfile::TempDir {
+        let dest = tempfile::tempdir().unwrap();
+        extract_commit_tree(dir.to_str().unwrap(), commit, dest.path())
+            .await
+            .unwrap();
+        dest
+    }
+
+    fn blob(repo: &std::path::Path, commit: &str, path: &str) -> Vec<u8> {
+        test_git(repo, &["cat-file", "blob", &format!("{}:{}", commit, path)])
+    }
+
+    /// Every path under `root`, relative to it and sorted; a directory ends
+    /// with `/`. Symbolic links are listed, not followed.
+    fn tree_paths(root: &std::path::Path) -> Vec<String> {
+        fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                    out.push(format!("{}/", rel));
+                    walk(root, &path, out);
+                } else {
+                    out.push(rel);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    fn mode_of(path: &std::path::Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+    }
+
+    fn sorted(paths: &[&str]) -> Vec<String> {
+        let mut paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+        paths.sort();
+        paths
+    }
+
+    // K1: the extracted tree has every file the commit tracks, with the
+    // blob's bytes — a path `git archive` leaves out (`export-ignore`)
+    // included — keeps the executable bit and symbolic links, leaves a
+    // submodule empty, and has no `.git`, no uncommitted change and no
+    // untracked or ignored file.
     #[tokio::test]
-    async fn worktree_head_requires_the_work_tree_root() {
-        let base =
-            std::env::temp_dir().join(format!("copilot-quorum-wt-root-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let repo = base.join("repo");
-        // A work tree root whose name ends with whitespace (#399 review).
-        let spaced = base.join("spaced root ");
-        std::fs::create_dir_all(repo.join("sub")).unwrap();
-        std::fs::create_dir_all(&spaced).unwrap();
-        let git = |dir: &std::path::Path, args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(args)
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {:?} failed", args);
-        };
-        for dir in [&repo, &spaced] {
-            git(dir, &["init", "-q"]);
-            git(
-                dir,
-                &[
-                    "-c",
-                    "user.name=quorum-test",
-                    "-c",
-                    "user.email=quorum-test@example.invalid",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "commit",
-                    "-q",
-                    "--allow-empty",
-                    "-m",
-                    "init",
-                ],
+    async fn extracted_tree_has_every_tracked_file_and_nothing_else() {
+        let repo = test_repo();
+        let r = repo.path();
+        std::fs::create_dir_all(r.join("src/nested")).unwrap();
+        std::fs::write(r.join("README.md"), "committed readme\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn lib() {}\n").unwrap();
+        std::fs::write(r.join("src/nested/deep.txt"), "deep\n").unwrap();
+        std::fs::write(r.join("left-out.export"), "left out by git archive\n").unwrap();
+        std::fs::write(r.join(".gitattributes"), "*.export export-ignore\n").unwrap();
+        std::fs::write(r.join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(r.join("run.sh"), "#!/bin/sh\necho run\n").unwrap();
+        std::fs::set_permissions(r.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("src/lib.rs", r.join("lib-link")).unwrap();
+        test_git(r, &["add", "-A"]);
+        // A submodule entry (a gitlink), without the submodule's repository.
+        test_git(
+            r,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},vendor/sub", OTHER_HEAD),
+            ],
+        );
+        let commit = commit_staged(r, "tracked files");
+        // After the commit: an uncommitted change, an untracked file and an
+        // ignored one.
+        std::fs::write(r.join("README.md"), "uncommitted change\n").unwrap();
+        std::fs::write(r.join("untracked.txt"), "untracked\n").unwrap();
+        std::fs::write(r.join("build.log"), "ignored\n").unwrap();
+
+        let dest = extract_for_test(r, &commit).await;
+        let d = dest.path();
+        assert_eq!(
+            tree_paths(d),
+            sorted(&[
+                ".gitattributes",
+                ".gitignore",
+                "README.md",
+                "left-out.export",
+                "lib-link",
+                "run.sh",
+                "src/",
+                "src/lib.rs",
+                "src/nested/",
+                "src/nested/deep.txt",
+                "vendor/",
+                "vendor/sub/",
+            ])
+        );
+        for path in [
+            ".gitattributes",
+            ".gitignore",
+            "README.md",
+            "left-out.export",
+            "run.sh",
+            "src/lib.rs",
+            "src/nested/deep.txt",
+        ] {
+            assert_eq!(
+                std::fs::read(d.join(path)).unwrap(),
+                blob(r, &commit, path),
+                "{}",
+                path
             );
         }
-        let link = base.join("link");
-        std::os::unix::fs::symlink(&repo, &link).unwrap();
+        assert_eq!(
+            std::fs::read(d.join("README.md")).unwrap(),
+            b"committed readme\n"
+        );
+        assert_ne!(
+            mode_of(&d.join("run.sh")) & 0o100,
+            0,
+            "run.sh lost its executable bit"
+        );
+        assert_eq!(mode_of(&d.join("README.md")) & 0o111, 0);
+        assert!(
+            std::fs::symlink_metadata(d.join("lib-link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_link(d.join("lib-link")).unwrap(),
+            std::path::PathBuf::from("src/lib.rs")
+        );
+        // The attribute is live: `git archive` leaves the path out.
+        let archive = test_git(r, &["archive", "--format=tar", &commit]);
+        let archive = String::from_utf8_lossy(&archive);
+        assert!(archive.contains("README.md"));
+        assert!(!archive.contains("left-out.export"));
+    }
 
-        let root = GhGitSources.worktree_head(repo.to_str().unwrap()).await;
-        assert!(
-            matches!(root, WorktreeHead::Commit(ref c) if c.len() >= 40),
-            "{:?}",
-            root
+    // K2: extracting a commit (here not HEAD) changes nothing in the
+    // repository: HEAD, `git status`, the index, the refs and the config stay
+    // as they were.
+    #[tokio::test]
+    async fn extraction_leaves_the_repository_unchanged() {
+        let repo = test_repo();
+        let r = repo.path();
+        std::fs::write(r.join("a.txt"), "first\n").unwrap();
+        let first = test_commit(r, "first");
+        std::fs::write(r.join("a.txt"), "second\n").unwrap();
+        test_commit(r, "second");
+        std::fs::write(r.join("a.txt"), "uncommitted\n").unwrap();
+        std::fs::write(r.join("new.txt"), "untracked\n").unwrap();
+        let state = || {
+            (
+                test_git(r, &["rev-parse", "HEAD"]),
+                test_git(
+                    r,
+                    &["--no-optional-locks", "status", "--porcelain", "--ignored"],
+                ),
+                std::fs::read(r.join(".git/index")).unwrap(),
+                test_git(r, &["for-each-ref"]),
+                std::fs::read(r.join(".git/config")).unwrap(),
+            )
+        };
+        let before = state();
+        assert!(!before.1.is_empty(), "the work tree should have changes");
+
+        let dest = extract_for_test(r, &first).await;
+        assert_eq!(
+            std::fs::read(dest.path().join("a.txt")).unwrap(),
+            b"first\n"
         );
-        let via_link = GhGitSources.worktree_head(link.to_str().unwrap()).await;
-        assert_eq!(via_link, root);
-        let sub = GhGitSources
-            .worktree_head(repo.join("sub").to_str().unwrap())
-            .await;
-        assert!(
-            matches!(sub, WorktreeHead::NotWorkTreeRoot { .. }),
-            "{:?}",
-            sub
+        assert_eq!(state(), before);
+    }
+
+    // K1: with line-ending conversion and filters configured (`text
+    // eol=crlf`, `core.autocrlf`, a smudge filter, and Git LFS's), the
+    // extracted files still have the blob's bytes, an LFS file stays its
+    // pointer, and no filter program runs.
+    #[tokio::test]
+    async fn extraction_writes_blobs_without_conversion_or_filters() {
+        let repo = test_repo();
+        let r = repo.path();
+        let outside = tempfile::tempdir().unwrap();
+        let marker = outside.path().join("smudge-ran");
+        std::fs::write(
+            r.join(".gitattributes"),
+            "*.txt text eol=crlf\n*.dat filter=marker\n*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("text.txt"), "line one\nline two\n").unwrap();
+        std::fs::write(r.join("data.dat"), "raw data\n").unwrap();
+        let pointer = "version https://git-lfs.github.com/spec/v1\n\
+                       oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n\
+                       size 12345\n";
+        std::fs::write(r.join("asset.bin"), pointer).unwrap();
+        let commit = test_commit(r, "attributes");
+        // Configured after the commit, so only a checkout-like read could run
+        // them.
+        let smudge = format!("touch '{}'; cat", marker.display());
+        for (key, value) in [
+            ("core.autocrlf", "true"),
+            ("filter.marker.smudge", smudge.as_str()),
+            ("filter.marker.required", "true"),
+            ("filter.lfs.smudge", smudge.as_str()),
+            ("filter.lfs.required", "true"),
+        ] {
+            test_git(r, &["config", key, value]);
+        }
+
+        let dest = extract_for_test(r, &commit).await;
+        for path in [".gitattributes", "text.txt", "data.dat", "asset.bin"] {
+            assert_eq!(
+                std::fs::read(dest.path().join(path)).unwrap(),
+                blob(r, &commit, path),
+                "{}",
+                path
+            );
+        }
+        assert_eq!(
+            std::fs::read(dest.path().join("text.txt")).unwrap(),
+            b"line one\nline two\n"
         );
-        let spaced_root = GhGitSources.worktree_head(spaced.to_str().unwrap()).await;
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join("asset.bin")).unwrap(),
+            pointer
+        );
         assert!(
-            matches!(spaced_root, WorktreeHead::Commit(ref c) if c.len() >= 40),
-            "{:?}",
-            spaced_root
+            !marker.exists(),
+            "a filter program ran during the extraction"
         );
 
-        let _ = std::fs::remove_dir_all(&base);
+        // The setup is live: git's own filtered read converts the line
+        // endings and runs the smudge filter.
+        assert_eq!(
+            test_git(
+                r,
+                &["cat-file", "--filters", &format!("{}:text.txt", commit)]
+            ),
+            b"line one\r\nline two\r\n"
+        );
+        test_git(
+            r,
+            &["cat-file", "--filters", &format!("{}:data.dat", commit)],
+        );
+        assert!(marker.exists());
+    }
+
+    // K2: the tree is extracted from any directory of the repository — a
+    // subdirectory (the whole tree, not only that subdirectory), the `.git`
+    // directory and a bare repository, which have no work tree.
+    #[tokio::test]
+    async fn extraction_reads_the_whole_tree_from_any_directory_of_the_repository() {
+        let repo = test_repo();
+        let r = repo.path();
+        std::fs::create_dir_all(r.join("sub")).unwrap();
+        std::fs::write(r.join("root.txt"), "root\n").unwrap();
+        std::fs::write(r.join("sub/inner.txt"), "inner\n").unwrap();
+        let commit = test_commit(r, "two files");
+        let bare = tempfile::tempdir().unwrap();
+        let bare_repo = bare.path().join("repo.git");
+        test_git(
+            bare.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                r.to_str().unwrap(),
+                bare_repo.to_str().unwrap(),
+            ],
+        );
+        for dir in [r.join("sub"), r.join(".git"), bare_repo] {
+            let dest = extract_for_test(&dir, &commit).await;
+            assert_eq!(
+                tree_paths(dest.path()),
+                sorted(&["root.txt", "sub/", "sub/inner.txt"]),
+                "{}",
+                dir.display()
+            );
+        }
+    }
+
+    // A path git would not check out (outside the tree, or into `.git`)
+    // stops the extraction.
+    #[test]
+    fn tree_paths_git_would_not_check_out_are_refused() {
+        for good in [
+            "src/lib.rs",
+            ".gitignore",
+            ".github/workflows/ci.yml",
+            "a/.gitx",
+        ] {
+            assert_eq!(
+                checked_tree_path(good.as_bytes()),
+                Ok(std::path::PathBuf::from(good))
+            );
+        }
+        for bad in [
+            "",
+            "/abs",
+            "a//b",
+            "a/",
+            ".",
+            "..",
+            "a/../b",
+            "./a",
+            ".git",
+            ".git/config",
+            "a/.GIT/x",
+            "a/.Git",
+        ] {
+            assert!(checked_tree_path(bad.as_bytes()).is_err(), "{:?}", bad);
+        }
+    }
+
+    // K3: the tree goes under the system's temp dir, resolved to an absolute
+    // path, and never inside the working directory — also when TMPDIR is
+    // relative and the current directory is the working directory.
+    #[test]
+    fn snapshot_parent_is_absolute_and_outside_the_working_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().to_str().unwrap();
+        let canonical_temp = std::fs::canonicalize(temp.path()).unwrap();
+        assert_eq!(
+            snapshot_parent(temp.path(), work_dir),
+            Ok(canonical_temp.clone())
+        );
+        // A temp dir inside the working directory (or the directory itself)
+        // is refused.
+        let inner = work.path().join("tmp");
+        std::fs::create_dir(&inner).unwrap();
+        let err = snapshot_parent(&inner, work_dir).unwrap_err();
+        assert!(err.contains("TMPDIR"), "{}", err);
+        assert!(snapshot_parent(work.path(), work_dir).is_err());
+        // A relative temp dir is resolved against the current directory:
+        // with the current directory as the working directory, it is inside.
+        let cwd = std::env::current_dir().unwrap();
+        assert!(snapshot_parent(std::path::Path::new("."), cwd.to_str().unwrap()).is_err());
+        let parent = snapshot_parent(std::path::Path::new("."), work_dir).unwrap();
+        assert!(parent.is_absolute(), "{}", parent.display());
+        // A working directory that does not exist contains nothing.
+        assert_eq!(
+            snapshot_parent(temp.path(), "/nonexistent-400/pr-head"),
+            Ok(canonical_temp)
+        );
+    }
+
+    // K2, K7: `find_commit` finds a commit from any directory of its
+    // repository — the root, a subdirectory, and the `.git` directory, which
+    // has no work tree — and tells a missing commit from a directory that is
+    // not in a repository and from a value that is not a commit ID.
+    #[tokio::test]
+    async fn find_commit_reads_the_repository_of_the_directory() {
+        let repo = test_repo();
+        let r = repo.path();
+        std::fs::create_dir_all(r.join("sub")).unwrap();
+        std::fs::write(r.join("sub/a.txt"), "a\n").unwrap();
+        let commit = test_commit(r, "a");
+        for dir in [r.to_path_buf(), r.join("sub"), r.join(".git")] {
+            let dir = dir.to_str().unwrap();
+            assert_eq!(
+                find_commit(dir, &commit).await,
+                CommitPresence::Present(commit.clone()),
+                "{}",
+                dir
+            );
+        }
+        assert_eq!(
+            find_commit(r.to_str().unwrap(), OTHER_HEAD).await,
+            CommitPresence::Missing
+        );
+        let plain = tempfile::tempdir().unwrap();
+        let not_a_repo = find_commit(plain.path().to_str().unwrap(), &commit).await;
+        assert!(
+            matches!(not_a_repo, CommitPresence::Unavailable(_)),
+            "{:?}",
+            not_a_repo
+        );
+        for not_an_id in ["HEAD", "--output=x", "abc"] {
+            let result = find_commit(r.to_str().unwrap(), not_an_id).await;
+            assert!(
+                matches!(result, CommitPresence::Unavailable(_)),
+                "{}: {:?}",
+                not_an_id,
+                result
+            );
+        }
+    }
+
+    // A symbolic link in the extracted tree that points outside it is not
+    // followed by `read_file`, `glob_search` or `grep_search`, while a file
+    // inside the tree is read.
+    #[tokio::test]
+    async fn read_tools_do_not_follow_links_out_of_the_extracted_tree() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "TOKEN-400-OUTSIDE\n").unwrap();
+        let repo = test_repo();
+        let r = repo.path();
+        std::fs::write(r.join("inside.txt"), "TOKEN-400-INSIDE\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), r.join("outside-dir")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret.txt"), r.join("outside-file"))
+            .unwrap();
+        let commit = test_commit(r, "links out of the tree");
+        let dest = extract_for_test(r, &commit).await;
+        for link in ["outside-dir", "outside-file"] {
+            assert!(
+                std::fs::symlink_metadata(dest.path().join(link))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{}",
+                link
+            );
+        }
+
+        let tools = LocalToolExecutor::new().with_working_dir(dest.path().to_str().unwrap());
+        let read = |path: &str| quorum_domain::ToolCall::new("read_file").with_arg("path", path);
+        let inside = tools.execute(&read("inside.txt")).await;
+        assert!(
+            inside.output().unwrap_or("").contains("TOKEN-400-INSIDE"),
+            "{:?}",
+            inside
+        );
+        for path in ["outside-file", "outside-dir/secret.txt"] {
+            let result = format!("{:?}", tools.execute(&read(path)).await);
+            assert!(
+                !result.contains("TOKEN-400-OUTSIDE"),
+                "read_file {}: {}",
+                path,
+                result
+            );
+        }
+        let glob = format!(
+            "{:?}",
+            tools
+                .execute(&quorum_domain::ToolCall::new("glob_search").with_arg("pattern", "**/*"))
+                .await
+        );
+        assert!(glob.contains("inside.txt"), "{}", glob);
+        assert!(!glob.contains("secret.txt"), "{}", glob);
+        let grep = format!(
+            "{:?}",
+            tools
+                .execute(
+                    &quorum_domain::ToolCall::new("grep_search")
+                        .with_arg("pattern", "TOKEN-400")
+                        .with_arg("path", ".")
+                )
+                .await
+        );
+        assert!(grep.contains("TOKEN-400-INSIDE"), "{}", grep);
+        assert!(!grep.contains("TOKEN-400-OUTSIDE"), "{}", grep);
+    }
+
+    /// A change a test makes to the working directory.
+    type BeforeRead = Arc<dyn Fn() + Send + Sync>;
+
+    /// A vote session that calls `read_file` on `path` once, keeps what the
+    /// tool returned, and then approves. Before the call it runs
+    /// `before_read`, which can change the working directory the way another
+    /// process switching its checkout would (#400).
+    struct ReadingSession {
+        model: Model,
+        path: String,
+        before_read: Option<BeforeRead>,
+        outputs: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl LlmSession for ReadingSession {
+        fn model(&self) -> &Model {
+            &self.model
+        }
+
+        async fn send(&self, _content: &str) -> Result<String, GatewayError> {
+            Ok("Looks safe.\n\nVERDICT: APPROVE".to_string())
+        }
+
+        async fn send_with_tools(
+            &self,
+            _content: &str,
+            _tools: &[serde_json::Value],
+        ) -> Result<quorum_domain::LlmResponse, GatewayError> {
+            if let Some(before_read) = &self.before_read {
+                before_read();
+            }
+            Ok(quorum_domain::LlmResponse {
+                content: vec![quorum_domain::ContentBlock::ToolUse {
+                    id: "read-400".to_string(),
+                    name: "read_file".to_string(),
+                    input: std::collections::HashMap::from([(
+                        "path".to_string(),
+                        serde_json::json!(self.path),
+                    )]),
+                }],
+                stop_reason: Some(quorum_domain::StopReason::ToolUse),
+                model: None,
+            })
+        }
+
+        async fn send_tool_results(
+            &self,
+            results: &[quorum_application::ports::llm_gateway::ToolResultMessage],
+        ) -> Result<quorum_domain::LlmResponse, GatewayError> {
+            self.outputs
+                .lock()
+                .unwrap()
+                .extend(results.iter().map(|r| r.output.clone()));
+            Ok(quorum_domain::LlmResponse {
+                content: vec![quorum_domain::ContentBlock::Text(
+                    "Looks safe.\n\nVERDICT: APPROVE".to_string(),
+                )],
+                stop_reason: Some(quorum_domain::StopReason::EndTurn),
+                model: None,
+            })
+        }
+    }
+
+    /// Every passed-tools-only session is a [`ReadingSession`]; the other
+    /// sessions answer like [`ScriptedGateway`]'s.
+    struct ReadingGateway {
+        path: String,
+        before_read: Option<BeforeRead>,
+        outputs: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl LlmGateway for ReadingGateway {
+        async fn create_session(&self, model: &Model) -> Result<Box<dyn LlmSession>, GatewayError> {
+            ScriptedGateway.create_session(model).await
+        }
+
+        async fn create_session_with_system_prompt(
+            &self,
+            model: &Model,
+            _system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.create_session(model).await
+        }
+
+        async fn create_text_only_session(
+            &self,
+            model: &Model,
+            _system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.create_session(model).await
+        }
+
+        async fn create_passed_tools_only_session(
+            &self,
+            model: &Model,
+            _system_prompt: &str,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            Ok(Box::new(ReadingSession {
+                model: model.clone(),
+                path: self.path.clone(),
+                before_read: self.before_read.clone(),
+                outputs: self.outputs.clone(),
+            }))
+        }
+
+        async fn create_streaming_session(
+            &self,
+            model: &Model,
+            _system_prompt: &str,
+            _observer: StreamObserver,
+        ) -> Result<Box<dyn LlmSession>, GatewayError> {
+            self.create_session(model).await
+        }
+
+        async fn available_models(&self) -> Result<Vec<Model>, GatewayError> {
+            Ok(vec![Model::default()])
+        }
+    }
+
+    /// Run `review --pr 392 --tools read` with `working_dir` as `-w` (the
+    /// tool executor `main` would build for it included), the real git
+    /// lookups on it, the PR's head at `pr_head`, and a vote that reads
+    /// `read_path`. Returns the result, what `read_file` returned, and the
+    /// stub.
+    async fn run_pr_review_reading(
+        working_dir: &std::path::Path,
+        pr_head: &str,
+        read_path: &str,
+        before_read: Option<BeforeRead>,
+    ) -> (Result<i32>, Vec<String>, StubSources) {
+        let sources = StubSources::real_git(pr_head);
+        let outputs = Arc::new(Mutex::new(Vec::new()));
+        let gateway = Arc::new(ReadingGateway {
+            path: read_path.to_string(),
+            before_read,
+            outputs: outputs.clone(),
+        });
+        let working_dir = working_dir.to_str().unwrap().to_string();
+        let mut config = review_config(Some("read"));
+        config.execution_mut().working_dir = Some(working_dir.clone());
+        let result = run_stubbed(
+            pr_args(None),
+            config,
+            gateway,
+            tools_at(&working_dir),
+            &sources,
+        )
+        .await;
+        let outputs = outputs.lock().unwrap().clone();
+        (result, outputs, sources)
+    }
+
+    /// Assert that every temp dir the tree was extracted into is gone.
+    fn assert_trees_removed(sources: &StubSources) {
+        for (dest, _) in sources.extracted_to() {
+            assert!(!dest.exists(), "{} is left", dest.display());
+        }
+    }
+
+    // #400 (the race of the issue): the read tools read the tree extracted
+    // from the PR's head commit, so a change to the working directory during
+    // the review — here, right before the vote's `read_file` — does not reach
+    // them.
+    #[tokio::test]
+    async fn pr_review_tools_read_the_extracted_tree_not_the_working_directory() {
+        let repo = test_repo();
+        let r = repo.path().to_path_buf();
+        std::fs::write(r.join("a.txt"), "COMMITTED-400\n").unwrap();
+        let commit = test_commit(&r, "a");
+        let moved = r.join("a.txt");
+        let before_read: BeforeRead =
+            Arc::new(move || std::fs::write(&moved, "MOVED-400\n").unwrap());
+
+        let (result, outputs, sources) =
+            run_pr_review_reading(&r, &commit, "a.txt", Some(before_read)).await;
+        assert_eq!(result.unwrap(), EXIT_APPROVED);
+        assert_eq!(
+            std::fs::read_to_string(r.join("a.txt")).unwrap(),
+            "MOVED-400\n"
+        );
+        assert_eq!(outputs.len(), 1, "{:?}", outputs);
+        assert!(outputs[0].contains("COMMITTED-400"), "{}", outputs[0]);
+        assert!(!outputs[0].contains("MOVED-400"), "{}", outputs[0]);
+        assert_eq!(sources.extracted_to().len(), 1);
+        assert_trees_removed(&sources);
+    }
+
+    // D2 (#400): the working directory's HEAD no longer has to be the PR's
+    // head commit; the commit only has to be in its repository.
+    #[tokio::test]
+    async fn pr_review_with_read_tools_runs_when_head_differs_from_the_pr_head() {
+        let repo = test_repo();
+        let r = repo.path();
+        std::fs::write(r.join("a.txt"), "PR-HEAD-400\n").unwrap();
+        let pr_head = test_commit(r, "the PR's head");
+        std::fs::write(r.join("a.txt"), "LATER-400\n").unwrap();
+        test_commit(r, "a later commit, checked out");
+
+        let (result, outputs, sources) = run_pr_review_reading(r, &pr_head, "a.txt", None).await;
+        assert_eq!(result.unwrap(), EXIT_APPROVED);
+        assert_eq!(outputs.len(), 1, "{:?}", outputs);
+        assert!(outputs[0].contains("PR-HEAD-400"), "{}", outputs[0]);
+        assert!(!outputs[0].contains("LATER-400"), "{}", outputs[0]);
+        assert_trees_removed(&sources);
+    }
+
+    // #400: `-w` no longer has to be the root of its work tree: the extracted
+    // tree's root is the repository's root, where the diff's paths start.
+    #[tokio::test]
+    async fn pr_review_with_read_tools_runs_from_a_subdirectory_of_the_repository() {
+        let repo = test_repo();
+        let r = repo.path();
+        std::fs::create_dir_all(r.join("sub")).unwrap();
+        std::fs::write(r.join("root.txt"), "ROOT-400\n").unwrap();
+        std::fs::write(r.join("sub/inner.txt"), "inner\n").unwrap();
+        let commit = test_commit(r, "two files");
+
+        let (result, outputs, sources) =
+            run_pr_review_reading(&r.join("sub"), &commit, "root.txt", None).await;
+        assert_eq!(result.unwrap(), EXIT_APPROVED);
+        assert_eq!(outputs.len(), 1, "{:?}", outputs);
+        assert!(outputs[0].contains("ROOT-400"), "{}", outputs[0]);
+        assert_trees_removed(&sources);
+    }
+
+    // K7 (#400): a PR head commit that is not in the repository of `-w`
+    // stops the review before the diff is fetched, with the command that
+    // fetches it; the review does not fetch it itself.
+    #[tokio::test]
+    async fn pr_review_with_read_tools_fails_when_the_pr_head_is_not_in_the_repository() {
+        let repo = test_repo();
+        let r = repo.path();
+        std::fs::write(r.join("a.txt"), "a\n").unwrap();
+        test_commit(r, "a");
+
+        let (result, outputs, sources) = run_pr_review_reading(r, OTHER_HEAD, "a.txt", None).await;
+        let err = result.unwrap_err();
+        assert_pr_tools_error(&err, &[OTHER_HEAD, "git fetch origin pull/392/head"]);
+        assert!(outputs.is_empty(), "{:?}", outputs);
+        assert_eq!(
+            sources.calls(),
+            vec![
+                "pr_head_commit 392".to_string(),
+                format!("find_commit {} {}", r.display(), OTHER_HEAD),
+            ]
+        );
+        assert!(sources.extracted_to().is_empty());
     }
 }

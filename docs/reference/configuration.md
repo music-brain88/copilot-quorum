@@ -197,10 +197,9 @@ quorum.config.set("review.quorum", "all")
 （既定 10）で決まる（`execution.max_tool_turns` は使わない）。上限に達したモデルには、copilot-quorum が
 これ以上道具を呼ばずに判定行を書くよう求める。`review.tools` と `review.max_tool_turns` は、`review` の
 引数 `--tools` と `--max-tool-turns` で、実行ごとに上書きできる（[CLI](./cli.md)）。`review.tools` を
-`"read"` にしたときは、道具が `-w` の木を読む。PR を審査するときは、PR の先頭のコミットを checkout した
-git の作業ツリーを `-w` に渡す。`--pr` の審査では、copilot-quorum がモデルを呼ぶ前に、`-w` の HEAD が
-PR の先頭のコミットと同じことを確かめ、違うときと、`-w` が git の作業ツリーでないときは、終了コード `2`
-で終わる（追跡しているファイルの未コミットの変更は確かめない）。手順は
+`"read"` にしたときは、`--diff` と stdin の審査では、道具が `-w` の木を読む。`--pr` の審査では、
+copilot-quorum がモデルを呼ぶ前に、PR の先頭のコミットが `-w` のリポジトリに在ることを確かめ（無いときは
+終了コード `2`）、その木を一時のディレクトリに取り出して、道具はその木を読む（#400）。`-w` の HEAD は問わない。手順は
 [How to: PR をレビューする](../how-to/review-a-pr.md)、道具のループと
 Copilot CLI 1.0.122 で確かめた結果は [Native Tool Use](./native-tool-use.md) の
 「headless review の道具ありの票」を参照。この設定は `review` サブコマンドだけに効き、Agent の計画審査・
