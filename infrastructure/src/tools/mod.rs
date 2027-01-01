@@ -46,6 +46,8 @@ pub mod cli;
 pub mod command;
 pub mod file;
 mod glob_walk;
+mod ignore_rules;
+mod output;
 pub mod project_root;
 pub mod search;
 #[cfg(feature = "web-tools")]

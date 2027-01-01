@@ -528,7 +528,7 @@ mod tests {
 
         let result =
             executor.execute_sync(&ToolCall::new("read_file").with_arg("path", "inside.txt"));
-        assert_eq!(result.output(), Some("inside"));
+        assert_eq!(result.output(), Some("1\tinside"));
 
         let outside = temp_dir.path().join("outside.txt");
         let result = executor
@@ -559,7 +559,7 @@ mod tests {
         let path = link.join("inside.txt");
         let result = executor
             .execute_sync(&ToolCall::new("read_file").with_arg("path", path.to_str().unwrap()));
-        assert_eq!(result.output(), Some("inside"), "{:?}", result.error());
+        assert_eq!(result.output(), Some("1\tinside"), "{:?}", result.error());
 
         let result = executor.execute_sync(
             &ToolCall::new("glob_search")

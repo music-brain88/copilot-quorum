@@ -29,7 +29,7 @@ use tracing::{debug, info, warn};
 /// Skips common noise lines (thinking prefixes, tool headers, separators)
 /// and returns the first substantive line, truncated to `max_bytes`.
 fn extract_task_brief(output: &str, max_bytes: usize) -> Option<String> {
-    let meaningful_line = output.lines().find(|line| {
+    let meaningful_line = output.lines().map(without_line_number).find(|line| {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return false;
@@ -56,6 +56,16 @@ fn extract_task_brief(output: &str, max_bytes: usize) -> Option<String> {
         let truncated = truncate_str(line.trim(), max_bytes);
         truncated.to_string()
     })
+}
+
+/// A line without the `<n>\t` prefix that read_file puts on each line of
+/// its output (Issue #401), so that the brief is a line of the file itself.
+fn without_line_number(line: &str) -> &str {
+    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    match line[digits..].strip_prefix('\t') {
+        Some(rest) if digits > 0 => rest,
+        _ => line,
+    }
 }
 
 /// Use case for executing tasks from an approved plan (Phase 4).
@@ -1012,6 +1022,23 @@ mod tests {
     fn extract_brief_returns_none_for_empty() {
         assert!(extract_task_brief("", 150).is_none());
         assert!(extract_task_brief("---\n===", 150).is_none());
+    }
+
+    /// #401: read_file numbers its lines (`<n>\t<line>`); the brief is the
+    /// same line as for the content without numbers.
+    #[test]
+    fn extract_brief_skips_line_numbers_of_read_file_output() {
+        let plain = "[read_file]: fn main() {\n}\n---\n    let value = compute();\n}";
+        let numbered =
+            "[read_file]: 1\tfn main() {\n2\t}\n3\t---\n4\t    let value = compute();\n5\t}";
+        assert_eq!(
+            extract_task_brief(plain, 150).as_deref(),
+            Some("let value = compute();")
+        );
+        assert_eq!(
+            extract_task_brief(numbered, 150),
+            extract_task_brief(plain, 150)
+        );
     }
 
     #[test]

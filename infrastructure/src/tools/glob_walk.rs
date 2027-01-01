@@ -23,9 +23,22 @@
 //!   for components that start with `.`, such as `.*`);
 //! - the pattern's fixed part (the components before the first wildcard) is
 //!   resolved lexically with the base path by the caller ([`SearchPattern`]),
-//!   and `..` after the first wildcard is refused.
+//!   and `..` after the first wildcard is refused;
+//! - entries named `.git`, and entries whose real path is inside `.git`, are
+//!   left out and never read; a pattern whose component after the first
+//!   wildcard is the literal name `.git` is refused (Issue #401);
+//! - entries that a wildcard lists are left out when a `.gitignore` inside
+//!   the root leaves them out, and such directories are not read. Names that
+//!   the pattern gives literally are not left out, and below a named
+//!   directory that the rules leave out no rules apply (see
+//!   [`super::ignore_rules`]).
+//!
+//! On a tree without `.git` and `.gitignore`, the results and their order
+//! are exactly those of `glob()`; otherwise they are `glob()`'s without the
+//! entries left out.
 
-use super::project_root::{PathAccessError, ProjectRoot, ResolvedPath};
+use super::ignore_rules::{GITIGNORE, IgnoreRules, is_git_name};
+use super::project_root::{PathAccessError, ProjectRoot, ResolvedPath, git_dir_error};
 use glob::{MatchOptions, Pattern, PatternError};
 use quorum_domain::tool::value_objects::ToolError;
 use std::ffi::OsStr;
@@ -68,6 +81,8 @@ pub(crate) enum PatternIssue {
     Invalid(PatternError),
     /// `..` after the first wildcard.
     ParentAfterWildcard,
+    /// The literal name `.git` after the first wildcard (Issue #401).
+    NamesGitDir,
 }
 
 impl PatternIssue {
@@ -83,6 +98,7 @@ impl PatternIssue {
                 pattern,
                 root.display()
             )),
+            Self::NamesGitDir => git_dir_error(&format!("Pattern '{}'", pattern)),
         }
     }
 }
@@ -111,6 +127,9 @@ impl SearchPattern {
         for component in wild {
             if *component == ".." {
                 return Err(PatternIssue::ParentAfterWildcard);
+            }
+            if is_git_name(OsStr::new(component)) {
+                return Err(PatternIssue::NamesGitDir);
             }
             parts.push(Part {
                 pattern: Pattern::new(component).map_err(PatternIssue::Invalid)?,
@@ -164,6 +183,11 @@ pub(crate) struct Node {
     pub(crate) is_file: bool,
     /// Real paths of the directories above this node in the walk.
     ancestors: Option<Rc<Ancestor>>,
+    /// The walked components below the root (link names included).
+    rel: PathBuf,
+    /// The `.gitignore` rules for this directory's entries, without those
+    /// of its own `.gitignore` (added when it is read).
+    rules: IgnoreRules,
 }
 
 #[derive(Debug)]
@@ -173,13 +197,15 @@ struct Ancestor {
 }
 
 impl Node {
-    fn from_resolved(resolved: ResolvedPath) -> Self {
+    fn from_resolved(resolved: ResolvedPath, rel: PathBuf, rules: IgnoreRules) -> Self {
         Self {
             display: resolved.display,
             is_dir: resolved.metadata.is_dir(),
             is_file: resolved.metadata.is_file(),
             real: Some(resolved.real),
             ancestors: None,
+            rel,
+            rules,
         }
     }
 
@@ -238,6 +264,8 @@ enum Entry {
     Missing,
     /// Leads outside the root: left out.
     Outside,
+    /// Its real path is inside `.git`: left out.
+    InsideGit,
 }
 
 type TodoItem = Result<(Node, usize), WalkError>;
@@ -267,16 +295,22 @@ impl<'r> ConfinedGlob<'r> {
         scope: Option<ResolvedPath>,
         pattern: SearchPattern,
     ) -> Self {
+        let mut walker = Walker {
+            root,
+            todo: Vec::new(),
+            #[cfg(test)]
+            read_dirs: Vec::new(),
+        };
+        let scope = scope.map(|resolved| {
+            let rel = root.below_root(&resolved.display);
+            let rules = walker.scope_rules(&rel, resolved.metadata.is_dir());
+            Node::from_resolved(resolved, rel, rules)
+        });
         Self {
             parts: pattern.parts,
             require_dir: pattern.require_dir,
-            scope: scope.map(Node::from_resolved),
-            walker: Walker {
-                root,
-                todo: Vec::new(),
-                #[cfg(test)]
-                read_dirs: Vec::new(),
-            },
+            scope,
+            walker,
         }
     }
 
@@ -382,12 +416,22 @@ impl Walker<'_> {
                             return;
                         };
                         let name = OsStr::new(name);
+                        if is_git_name(name) {
+                            return;
+                        }
                         let found = match self.classify(dir, name) {
                             Entry::Found { real, metadata } => Some((real, metadata)),
                             Entry::Dangling => None,
-                            Entry::Missing | Entry::Outside => return,
+                            Entry::Missing | Entry::Outside | Entry::InsideGit => return,
                         };
-                        let child = child_node(node, name, found, node.child_ancestors());
+                        let rules = self.dir_rules(node);
+                        let mut child =
+                            child_node(node, name, found, node.child_ancestors(), rules);
+                        // A literal name is named: not left out, and below
+                        // it, when the rules leave it out, no rules apply.
+                        if child.rules.is_ignored(&child.rel, child.is_dir) {
+                            child.rules = IgnoreRules::Off;
+                        }
                         self.add(parts, idx, child);
                     }
                 }
@@ -432,16 +476,21 @@ impl Walker<'_> {
             }
         };
 
+        let rules = self.dir_rules(node);
         let ancestors = node.child_ancestors();
         let mut children: Vec<Node> = names
             .iter()
             .filter_map(|name| {
+                if is_git_name(name) {
+                    return None;
+                }
                 let found = match self.classify(dir, name) {
                     Entry::Found { real, metadata } => Some((real, metadata)),
                     Entry::Dangling => None,
-                    Entry::Missing | Entry::Outside => return None,
+                    Entry::Missing | Entry::Outside | Entry::InsideGit => return None,
                 };
-                Some(child_node(node, name, found, ancestors.clone()))
+                let child = child_node(node, name, found, ancestors.clone(), rules.clone());
+                (!rules.is_ignored(&child.rel, child.is_dir)).then_some(child)
             })
             .collect();
         children.sort_by(|a, b| b.display.file_name().cmp(&a.display.file_name()));
@@ -452,6 +501,7 @@ impl Walker<'_> {
     /// What the name `name` in the real directory `dir` leads to.
     fn classify(&self, dir: &Path, name: &OsStr) -> Entry {
         match self.root.locate(dir, Path::new(name)) {
+            Ok(located) if self.root.is_in_git_dir(&located.real) => Entry::InsideGit,
             Ok(located) => Entry::Found {
                 real: located.real,
                 metadata: located.metadata,
@@ -463,7 +513,63 @@ impl Walker<'_> {
                 Err(_) => Entry::Missing,
             },
             Err(PathAccessError::TooManyLinks | PathAccessError::Io(_)) => Entry::Dangling,
+            // `locate` does not refuse `.git`; only `resolve` does.
+            Err(PathAccessError::GitDir) => Entry::InsideGit,
         }
+    }
+
+    /// The rules for the entries of the directory `node`: its own rules and
+    /// those of its `.gitignore`, if it has one.
+    fn dir_rules(&mut self, node: &Node) -> IgnoreRules {
+        match (&node.rules, node.real.as_deref()) {
+            (IgnoreRules::Apply(_), Some(dir)) => {
+                let depth = node.rel.iter().count();
+                self.with_gitignore(&node.rules, dir, depth)
+            }
+            _ => node.rules.clone(),
+        }
+    }
+
+    /// `rules` followed by those of the `.gitignore` in the real directory
+    /// `dir`, if it has one. A file that cannot be read is reported as a
+    /// walk error.
+    fn with_gitignore(&mut self, rules: &IgnoreRules, dir: &Path, depth: usize) -> IgnoreRules {
+        let Ok(located) = self.root.locate(dir, Path::new(GITIGNORE)) else {
+            return rules.clone();
+        };
+        if !located.metadata.is_file() || self.root.is_in_git_dir(&located.real) {
+            return rules.clone();
+        }
+        let (rules, error) = rules.with_file(dir, depth, &located.real);
+        if let Some(error) = error {
+            self.todo.push(Err(WalkError {
+                path: dir.join(GITIGNORE),
+                error,
+            }));
+        }
+        rules
+    }
+
+    /// The rules for the entries of the walk's starting directory, which is
+    /// `rel` below the root: those of the `.gitignore` files from the root
+    /// down to its parent. When the rules leave out the starting path or a
+    /// directory above it, it was named, and no rules apply below it.
+    fn scope_rules(&mut self, rel: &Path, is_dir: bool) -> IgnoreRules {
+        let names: Vec<&OsStr> = rel.iter().collect();
+        let mut rules = IgnoreRules::none();
+        let mut dir = self.root.canonical().to_path_buf();
+        for (i, name) in names.iter().enumerate() {
+            rules = self.with_gitignore(&rules, &dir, i);
+            let here: PathBuf = names[..=i].iter().collect();
+            if rules.is_ignored(&here, i + 1 < names.len() || is_dir) {
+                return IgnoreRules::Off;
+            }
+            match self.root.locate(&dir, Path::new(name)) {
+                Ok(located) => dir = located.real,
+                Err(_) => break,
+            }
+        }
+        rules
     }
 }
 
@@ -472,6 +578,7 @@ fn child_node(
     name: &OsStr,
     found: Option<(PathBuf, fs::Metadata)>,
     ancestors: Option<Rc<Ancestor>>,
+    rules: IgnoreRules,
 ) -> Node {
     let (real, is_dir, is_file) = match found {
         Some((real, metadata)) => (Some(real), metadata.is_dir(), metadata.is_file()),
@@ -483,6 +590,8 @@ fn child_node(
         is_dir,
         is_file,
         ancestors,
+        rel: parent.rel.join(name),
+        rules,
     }
 }
 
@@ -777,5 +886,87 @@ mod tests {
                 .unwrap()
                 .is_file
         );
+    }
+
+    // ---- #401: `.git` and paths left out by `.gitignore` ----
+
+    fn has_name(path: &Path, name: &str) -> bool {
+        path.components().any(|c| c.as_os_str() == name)
+    }
+
+    /// `.git` (a directory, or a worktree's file) and directories that
+    /// `.gitignore` leaves out are not read.
+    #[test]
+    fn test_walk_does_not_read_git_or_ignored_dirs() {
+        for git_is_dir in [true, false] {
+            let tmp = sample_tree();
+            let p = tmp.path();
+            fs::write(p.join(".gitignore"), "b_dir/\n*.txt\n").unwrap();
+            if git_is_dir {
+                fs::create_dir_all(p.join(".git/objects")).unwrap();
+                fs::write(p.join(".git/config"), "").unwrap();
+            } else {
+                fs::write(p.join(".git"), "gitdir: elsewhere\n").unwrap();
+            }
+            // A nested repository
+            fs::create_dir_all(p.join("src/sub/.git/refs")).unwrap();
+            let root = ProjectRoot::new(p).unwrap();
+            let mut walk = walk(&root, p, "**/*");
+            let found: Vec<PathBuf> = walk.by_ref().map(|f| f.unwrap().display).collect();
+            assert!(!walk.read_dirs().is_empty());
+            for dir in walk.read_dirs() {
+                let rel = dir.strip_prefix(root.canonical()).unwrap();
+                assert!(
+                    !has_name(rel, ".git") && !has_name(rel, "b_dir"),
+                    "read {dir:?}"
+                );
+            }
+            for path in &found {
+                let rel = path.strip_prefix(p).unwrap();
+                assert!(
+                    !has_name(rel, ".git")
+                        && !has_name(rel, "b_dir")
+                        && rel.extension().is_none_or(|ext| ext != "txt"),
+                    "found {path:?}"
+                );
+            }
+            assert!(found.iter().any(|path| path.ends_with("src/sub/deep/c.rs")));
+            assert!(found.iter().any(|path| path.ends_with(".gitignore")));
+        }
+    }
+
+    /// With `.git` and `.gitignore` in the tree, the results are `glob()`'s,
+    /// in the same order, without the paths that are left out.
+    #[test]
+    fn test_matches_glob_crate_results_without_left_out_paths() {
+        let tmp = sample_tree();
+        let base = tmp.path();
+        fs::write(base.join(".gitignore"), "*.txt\n/tests/\n").unwrap();
+        fs::write(base.join("src/.gitignore"), "deep/\n!b.txt\n").unwrap();
+        fs::create_dir_all(base.join(".git/refs")).unwrap();
+        fs::write(base.join(".git/HEAD"), "ref: x\n").unwrap();
+        fs::write(base.join("b_dir/.git"), "gitdir: x\n").unwrap();
+        let root = ProjectRoot::new(base).unwrap();
+        let left_out = |path: &str| {
+            let rel = Path::new(path).strip_prefix(base).unwrap();
+            has_name(rel, ".git")
+                || rel.starts_with("tests")
+                || rel.starts_with("src/sub/deep")
+                || (rel.extension().is_some_and(|ext| ext == "txt")
+                    && rel != Path::new("src/sub/b.txt"))
+        };
+        for pattern in [
+            "**/*", "**", "*", "**/*.rs", "**/*.txt", "src/**", "**/.*", "*/*", "src/*/",
+        ] {
+            let expected: Vec<String> = glob_strings(base, pattern)
+                .into_iter()
+                .filter(|path| !left_out(path))
+                .collect();
+            assert_eq!(
+                walk_strings(&root, base, pattern),
+                expected,
+                "pattern {pattern}"
+            );
+        }
     }
 }
