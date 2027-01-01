@@ -29,6 +29,31 @@
 //! `review.quorum`). Below the floor the review is reported as
 //! `quorum_met = false` — neither approved nor rejected — and the moderator
 //! is not queried.
+//!
+//! Timeouts (#405): the votes and the moderator each have a time limit, so a
+//! review always returns within `vote_timeout + VOTE_TIMEOUT_GRACE +
+//! synthesis_timeout` ([`RunReviewInput::vote_timeout`],
+//! [`VOTE_TIMEOUT_GRACE`], [`RunReviewInput::synthesis_timeout`]; config keys
+//! `review.vote_timeout_secs` and `review.synthesis_timeout_secs`).
+//!
+//! - Every vote task gets the same deadline, set once before the tasks are
+//!   spawned, and stops itself at it (`tokio::time::timeout_at` inside the
+//!   task; for a vote with read tools, around its tool loop, so the calls
+//!   made before the deadline stay in its tool report). A vote that stops at
+//!   the deadline is a `timed_out` vote: recorded, not cast, so it counts
+//!   against the quorum floor like a model error. The deadline covers the
+//!   whole vote: session creation, every tool turn and every tool run.
+//! - As a safety net, the loop that collects the votes stops waiting
+//!   [`VOTE_TIMEOUT_GRACE`] after the deadline, aborts the tasks still
+//!   running (a task that never yields to its timer, e.g. stuck in a
+//!   blocking call) and records their models as `timed_out`.
+//! - Once the votes meet the quorum floor, the review returns the votes and
+//!   the tally whatever becomes of the moderator: when the moderator's
+//!   session cannot be created, its answer fails, or it does not answer
+//!   within the synthesis timeout, the output has no synthesis and
+//!   [`RunReviewOutput::synthesis_error`] says why.
+//! - A timed-out session is dropped, nothing more: no request to stop it is
+//!   sent to the provider.
 
 mod read_tools;
 
@@ -51,10 +76,52 @@ use quorum_domain::{Model, ModelConfig, ReviewPromptTemplate, SynthesisResult};
 use read_tools::{not_final_reasoning, query_model_for_review_with_read_tools, read_tools_schema};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
+
+/// Default of `review.vote_timeout_secs` (#405): how long the review waits
+/// for the votes, counted from when the vote tasks are spawned.
+pub const DEFAULT_REVIEW_VOTE_TIMEOUT_SECS: u64 = 300;
+
+/// Default of `review.synthesis_timeout_secs` (#405): how long the review
+/// waits for the moderator (session creation and answer).
+pub const DEFAULT_REVIEW_SYNTHESIS_TIMEOUT_SECS: u64 = 90;
+
+/// How long after the vote deadline the review still waits for a vote task
+/// that has not stopped by itself before it aborts the task (#405). A
+/// constant, not a setting: a task normally stops at the deadline.
+pub const VOTE_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
+
+/// `timeout` as written in a vote's reasoning and in the moderator's error:
+/// whole seconds as `N seconds`, anything finer as a `Duration`.
+fn describe_timeout(timeout: Duration) -> String {
+    if timeout.subsec_nanos() == 0 {
+        format!("{} seconds", timeout.as_secs())
+    } else {
+        format!("{:?}", timeout)
+    }
+}
+
+/// `now + timeout`; about 30 years ahead when that overflows (a huge
+/// `review.vote_timeout_secs`), so a large value waits long instead of
+/// panicking.
+fn deadline_after(now: Instant, timeout: Duration) -> Instant {
+    now.checked_add(timeout)
+        .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365 * 30))
+}
+
+/// The reasoning of a vote that did not answer within `vote_timeout` (#405).
+fn timed_out_reasoning(vote_timeout: Duration) -> String {
+    format!(
+        "[copilot-quorum] This vote timed out: the model did not answer within {} \
+         (review.vote_timeout_secs). It is not counted as a vote.",
+        describe_timeout(vote_timeout)
+    )
+}
 
 /// Errors that can occur during a headless review
 #[derive(Error, Debug)]
@@ -91,6 +158,13 @@ pub struct RunReviewInput {
     /// Tool turn limit of a vote with read tools (#388): `review.max_tool_turns`
     /// (passed by `execute_review`); not read from `ExecutionParams`
     pub max_tool_turns: usize,
+    /// How long the review waits for the votes (#405):
+    /// `review.vote_timeout_secs`. Every vote shares one deadline, this long
+    /// after the vote tasks are spawned.
+    pub vote_timeout: Duration,
+    /// How long the review waits for the moderator, session creation
+    /// included (#405): `review.synthesis_timeout_secs`
+    pub synthesis_timeout: Duration,
 }
 
 impl RunReviewInput {
@@ -101,6 +175,8 @@ impl RunReviewInput {
             quorum: ReviewQuorum::default(),
             tools: ReviewTools::default(),
             max_tool_turns: DEFAULT_REVIEW_MAX_TOOL_TURNS,
+            vote_timeout: Duration::from_secs(DEFAULT_REVIEW_VOTE_TIMEOUT_SECS),
+            synthesis_timeout: Duration::from_secs(DEFAULT_REVIEW_SYNTHESIS_TIMEOUT_SECS),
         }
     }
 
@@ -116,6 +192,16 @@ impl RunReviewInput {
 
     pub fn with_max_tool_turns(mut self, max_tool_turns: usize) -> Self {
         self.max_tool_turns = max_tool_turns;
+        self
+    }
+
+    pub fn with_vote_timeout(mut self, vote_timeout: Duration) -> Self {
+        self.vote_timeout = vote_timeout;
+        self
+    }
+
+    pub fn with_synthesis_timeout(mut self, synthesis_timeout: Duration) -> Self {
+        self.synthesis_timeout = synthesis_timeout;
         self
     }
 }
@@ -164,22 +250,33 @@ pub(crate) enum VoteAnswer {
     /// [`Self::CutOff`] it came with a tool call, so the vote is `no_verdict`
     /// whatever the text says.
     NoFinalAnswer(String),
+    /// The vote did not finish by the vote deadline (#405); the vote is
+    /// `timed_out`. Any text the model wrote before is not kept.
+    TimedOut,
 }
 
 /// Output of a completed review
 ///
-/// `approved` is only ever `true` when `quorum_met` is `true`, and
-/// `synthesis` is present exactly when `quorum_met` is `true`.
+/// `approved` is only ever `true` when `quorum_met` is `true`. Once the
+/// votes meet the quorum floor, the output carries the votes and the tally
+/// whatever becomes of the moderator (#405): `synthesis` is present only
+/// when `quorum_met` is `true` and the moderator answered within the
+/// synthesis timeout; when `quorum_met` is `true` and there is no
+/// synthesis, `synthesis_error` says why.
 #[derive(Debug, Clone)]
 pub struct RunReviewOutput {
     /// Whether the quorum approved (quorum met and majority of cast votes approve)
     pub approved: bool,
     /// Whether enough configured review models cast a vote (#339)
     pub quorum_met: bool,
-    /// All individual votes (including model_error / no_verdict)
+    /// All individual votes (including model_error / no_verdict / timed_out)
     pub votes: Vec<Vote>,
-    /// The moderator's synthesized review (`None` when the quorum was not met)
+    /// The moderator's synthesized review (`None` when the quorum was not
+    /// met, or when the moderator gave no synthesis — see `synthesis_error`)
     pub synthesis: Option<SynthesisResult>,
+    /// Why there is no synthesis although the quorum was met (#405): the
+    /// moderator timed out, or its session or answer failed. `None` otherwise.
+    pub synthesis_error: Option<String>,
     /// The tools the voting models were given (`RunReviewInput::tools`, #388)
     pub review_tools: ReviewTools,
 }
@@ -192,6 +289,8 @@ pub struct RunReviewUseCase {
     cancellation_token: Option<CancellationToken>,
     tool_executor: Option<Arc<dyn ToolExecutorPort>>,
     tool_schema: Option<Arc<dyn ToolSchemaPort>>,
+    /// [`VOTE_TIMEOUT_GRACE`]; shorter only in tests of the safety net.
+    vote_timeout_grace: Duration,
 }
 
 impl RunReviewUseCase {
@@ -202,7 +301,16 @@ impl RunReviewUseCase {
             cancellation_token: None,
             tool_executor: None,
             tool_schema: None,
+            vote_timeout_grace: VOTE_TIMEOUT_GRACE,
         }
+    }
+
+    /// Replace [`VOTE_TIMEOUT_GRACE`], so a test of the safety net that
+    /// runs on the real clock does not wait 5 seconds.
+    #[cfg(test)]
+    pub(crate) fn with_vote_timeout_grace(mut self, grace: Duration) -> Self {
+        self.vote_timeout_grace = grace;
+        self
     }
 
     /// Give the review the ports a vote with read tools needs
@@ -283,10 +391,15 @@ impl RunReviewUseCase {
         let system_prompt = ReviewPromptTemplate::review_system();
         let prompt = ReviewPromptTemplate::review_prompt(&input.material);
 
+        // One deadline for every vote (#405): each task stops itself at it.
+        let vote_deadline = deadline_after(Instant::now(), input.vote_timeout);
+
         let mut join_set = JoinSet::new();
-        // Task id -> model, so a task that dies (panic) still leaves a
-        // `model_error` vote for its model: `votes` then always holds exactly
-        // one vote per distinct configured model (#339).
+        // Task id -> model of the tasks that have not ended yet, so a task
+        // that dies (panic) still leaves a `model_error` vote for its model,
+        // and a task still running at the safety net a `timed_out` vote:
+        // `votes` then always holds exactly one vote per distinct configured
+        // model (#339, #405).
         let mut task_models: HashMap<tokio::task::Id, Model> = HashMap::new();
         for model in &models {
             let gateway = Arc::clone(&self.gateway);
@@ -298,17 +411,24 @@ impl RunReviewUseCase {
                 // A vote with read tools also returns its tool report (#396),
                 // a text-only vote has none.
                 let (result, tool_report) = match vote_path {
-                    VotePath::TextOnly => (
-                        query_model_for_review(
-                            gateway.as_ref(),
-                            &task_model,
-                            system_prompt,
-                            &prompt,
+                    VotePath::TextOnly => {
+                        let answer = tokio::time::timeout_at(
+                            vote_deadline,
+                            query_model_for_review(
+                                gateway.as_ref(),
+                                &task_model,
+                                system_prompt,
+                                &prompt,
+                            ),
                         )
-                        .await
-                        .map(VoteAnswer::Final),
-                        None,
-                    ),
+                        .await;
+                        let result = match answer {
+                            Ok(answer) => answer.map(VoteAnswer::Final),
+                            // Dropping the query drops its session (#405).
+                            Err(_) => Ok(VoteAnswer::TimedOut),
+                        };
+                        (result, None)
+                    }
                     VotePath::ReadTools(read) => {
                         let (answer, report) = query_model_for_review_with_read_tools(
                             gateway.as_ref(),
@@ -318,6 +438,7 @@ impl RunReviewUseCase {
                             &prompt,
                             &read.tools,
                             read.max_tool_turns,
+                            vote_deadline,
                         )
                         .await;
                         (answer, Some(report))
@@ -329,27 +450,57 @@ impl RunReviewUseCase {
         }
 
         let mut votes = Vec::new();
+        // Safety net (#405): a task still running this long after the vote
+        // deadline did not stop at it by itself.
+        let collect_deadline = deadline_after(vote_deadline, self.vote_timeout_grace);
 
         loop {
-            let result = if let Some(ref token) = self.cancellation_token {
+            let next = if let Some(ref token) = self.cancellation_token {
                 tokio::select! {
                     biased;
                     _ = token.cancelled() => {
                         join_set.abort_all();
                         return Err(RunReviewError::Cancelled);
                     }
-                    result = join_set.join_next() => result,
+                    next = tokio::time::timeout_at(
+                        collect_deadline,
+                        join_set.join_next_with_id(),
+                    ) => next,
                 }
             } else {
-                join_set.join_next().await
+                tokio::time::timeout_at(collect_deadline, join_set.join_next_with_id()).await
             };
 
-            let Some(result) = result else {
-                break;
+            let result = match next {
+                Ok(Some(result)) => result,
+                Ok(None) => break,
+                Err(_) => {
+                    // Abort the tasks still running, without waiting for
+                    // them, and record their models as timed out, in the
+                    // configured order.
+                    join_set.abort_all();
+                    let remaining = std::mem::take(&mut task_models);
+                    for model in models
+                        .iter()
+                        .filter(|m| remaining.values().any(|r| r == *m))
+                    {
+                        warn!(
+                            "Review vote task of {} was still running {:?} after the vote deadline; aborted, and its vote is not counted",
+                            model, self.vote_timeout_grace
+                        );
+                        progress.on_quorum_model_complete(model, false);
+                        votes.push(Vote::timed_out(
+                            model.to_string(),
+                            timed_out_reasoning(input.vote_timeout),
+                        ));
+                    }
+                    break;
+                }
             };
 
             match result {
-                Ok((model, Ok(answer), tool_report)) => {
+                Ok((id, (model, Ok(answer), tool_report))) => {
+                    task_models.remove(&id);
                     // A no-verdict response reports `approved = false` to the
                     // progress notifier, like a model error: the notifier
                     // only knows approved / not approved, and the final
@@ -398,11 +549,27 @@ impl RunReviewUseCase {
                                 false,
                             )
                         }
+                        // #405: reported like a model error (not approved).
+                        VoteAnswer::TimedOut => {
+                            warn!(
+                                "Model {} did not answer within the vote timeout ({}); its vote is not counted",
+                                model,
+                                describe_timeout(input.vote_timeout)
+                            );
+                            (
+                                Vote::timed_out(
+                                    model.to_string(),
+                                    timed_out_reasoning(input.vote_timeout),
+                                ),
+                                false,
+                            )
+                        }
                     };
                     progress.on_quorum_model_complete(&model, approved);
                     votes.push(with_tool_report(vote, tool_report));
                 }
-                Ok((model, Err(e), tool_report)) => {
+                Ok((id, (model, Err(e), tool_report))) => {
+                    task_models.remove(&id);
                     warn!("Model {} failed to review: {}", model, e);
                     progress.on_quorum_model_complete(&model, false);
                     // A vote with read tools keeps the calls it made before
@@ -414,8 +581,8 @@ impl RunReviewUseCase {
                 }
                 Err(e) => {
                     warn!("Task join error: {}", e);
-                    if let Some(model) = task_models.get(&e.id()) {
-                        progress.on_quorum_model_complete(model, false);
+                    if let Some(model) = task_models.remove(&e.id()) {
+                        progress.on_quorum_model_complete(&model, false);
                         votes.push(Vote::model_error(
                             model.to_string(),
                             format!("review task failed: {}", e),
@@ -427,8 +594,9 @@ impl RunReviewUseCase {
 
         // Quorum floor (#339): count cast votes against the *configured*
         // (distinct) model count, not against the votes that came back — a
-        // model that errored out (or whose task died), or that answered
-        // without a verdict line (#340), must not shrink the denominator.
+        // model that errored out (or whose task died), that answered
+        // without a verdict line (#340), or that timed out (#405), must not
+        // shrink the denominator.
         let cast = votes.iter().filter(|v| v.is_cast()).count();
         let quorum_met = input.quorum.is_met(cast, models.len());
 
@@ -461,36 +629,79 @@ impl RunReviewUseCase {
                 quorum_met: false,
                 votes: vote_result.votes,
                 synthesis: None,
+                synthesis_error: None,
                 review_tools: input.tools,
             });
         }
 
         // Synthesis phase: moderator combines material + votes into one review.
+        // The votes met the quorum, so whatever becomes of the moderator the
+        // review returns the votes and the tally (#405).
         let moderator = input.models.moderator.clone();
         let synthesis_prompt =
             ReviewPromptTemplate::synthesis_prompt(&input.material, &vote_result.votes);
-        let session = self
-            .gateway
-            .create_text_only_session(&moderator, ReviewPromptTemplate::synthesis_system())
-            .await?;
-        let synthesis_content = session.send(&synthesis_prompt).await?;
-        let synthesis = SynthesisResult::new(moderator.to_string(), synthesis_content);
+        let (synthesis, synthesis_error) = match tokio::time::timeout(
+            input.synthesis_timeout,
+            self.synthesize(&moderator, &synthesis_prompt),
+        )
+        .await
+        {
+            Ok(Ok(content)) => (
+                Some(SynthesisResult::new(moderator.to_string(), content)),
+                None,
+            ),
+            Ok(Err(e)) => (
+                None,
+                Some(format!("the moderator {} failed: {}", moderator, e)),
+            ),
+            // Dropping the synthesis drops the moderator's session.
+            Err(_) => (
+                None,
+                Some(format!(
+                    "the moderator {} did not answer within {} (review.synthesis_timeout_secs)",
+                    moderator,
+                    describe_timeout(input.synthesis_timeout)
+                )),
+            ),
+        };
+        if let Some(reason) = &synthesis_error {
+            warn!(
+                "Review has no synthesis: {}; the result has the votes and the tally only",
+                reason
+            );
+        }
 
+        let mut payload = QuorumResultPayload::new(QuorumTopic::PrReview, None, &vote_result)
+            .with_quorum_met(true)
+            .with_review_tools(input.tools);
+        if let Some(synthesis) = &synthesis {
+            payload = payload.with_synthesis(synthesis.clone());
+        }
         self.event_publisher
-            .publish(AppEvent::QuorumResult(Box::new(
-                QuorumResultPayload::new(QuorumTopic::PrReview, None, &vote_result)
-                    .with_synthesis(synthesis.clone())
-                    .with_quorum_met(true)
-                    .with_review_tools(input.tools),
-            )));
+            .publish(AppEvent::QuorumResult(Box::new(payload)));
 
         Ok(RunReviewOutput {
             approved,
             quorum_met: true,
             votes: vote_result.votes,
-            synthesis: Some(synthesis),
+            synthesis,
+            synthesis_error,
             review_tools: input.tools,
         })
+    }
+
+    /// Ask `moderator` for the synthesis of `synthesis_prompt` in a text-only
+    /// session; session creation and answer, so that one timeout covers both.
+    async fn synthesize(
+        &self,
+        moderator: &Model,
+        synthesis_prompt: &str,
+    ) -> Result<String, GatewayError> {
+        let session = self
+            .gateway
+            .create_text_only_session(moderator, ReviewPromptTemplate::synthesis_system())
+            .await?;
+        session.send(synthesis_prompt).await
     }
 }
 
@@ -2514,4 +2725,7 @@ mod tests {
         );
         assert!(gateway.kinds().is_empty());
     }
+
+    // Vote and synthesis timeouts (#405).
+    mod timeout;
 }

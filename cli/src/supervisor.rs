@@ -53,6 +53,8 @@ mod tests {
             output: ReviewOutputFormat::Synthesis,
             tools: None,
             max_tool_turns: None,
+            vote_timeout: None,
+            synthesis_timeout: None,
         })
     }
 

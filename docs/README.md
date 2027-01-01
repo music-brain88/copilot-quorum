@@ -47,7 +47,7 @@
 |----------|-------------|
 | [Architecture](./reference/architecture.md) | レイヤー構造・データフロー・プロトコル・テスト戦略 |
 | [CLI](./reference/cli.md) | CLI フラグ・REPL コマンド・TUI コマンドモード |
-| [Configuration](./reference/configuration.md) | 全 39 設定キーと Lua API（init.lua） |
+| [Configuration](./reference/configuration.md) | 全 41 設定キーと Lua API（init.lua） |
 | [Agent System](./reference/agent-system.md) | 設定 4 型・ポート・run_agent/ モジュール構成 |
 | [Tool System](./reference/tool-system.md) | 組み込みツール・プロバイダー優先度・trait |
 | [Native Tool Use](./reference/native-tool-use.md) | 構造化ツール呼び出し API・ワイヤーフォーマット |

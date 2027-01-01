@@ -33,7 +33,7 @@ Lua からの変更は runtime でエージェントに伝播します。
 
 ## Configuration Keys / 設定キー一覧
 
-`quorum.config.set(key, value)` / `quorum.config.get(key)` で読み書きできる全 39 キー。
+`quorum.config.set(key, value)` / `quorum.config.get(key)` で読み書きできる全 41 キー。
 すべて runtime で変更可能です。
 
 ### `agent.*` — エージェント動作
@@ -163,18 +163,21 @@ working/blocked/idle を上位コックピット（herdr 等）へ自己申告�
 `pane.report_agent` も終了時の `pane.release_agent` も送らない。`supervisor.reporter`
 が効くのは、サブコマンドなしの経路（TUI・`--headless`・1 回の質問）だけである。
 
-### `review.*` — headless `review` の定足数と道具（#339・#388）
+### `review.*` — headless `review` の定足数と道具と時間の上限（#339・#388・#405）
 
 | キー | 型 | 説明 | デフォルト |
 |------|-----|------|-----------|
 | `review.quorum` | String | `"majority"`（`models.review` の過半数が票を投じる）, `"all"`（`models.review` の全モデルが票を投じる） | `"majority"` |
 | `review.tools` | String | `"none"`（投票するモデルは道具を持たない）, `"read"`（投票するモデルは `read_file`・`glob_search`・`grep_search` で作業ディレクトリを読んでから票を投じる） | `"none"` |
 | `review.max_tool_turns` | Integer | `review.tools` が `"read"` のときの、票ごとの道具のターンの上限。1 以上の整数で、0・負の数・数でない値（文字列など）は拒否する。Lua の小数は、ほかの整数のキーと同じく切り捨てられてから検査される（`2.5` は `2` として通り、`0.5` は `0` として拒否される） | `10` |
+| `review.vote_timeout_secs` | Integer | 票を待つ時間の上限（秒）。全部の票に共通の締切で、締切までに応答を返さなかった票は `timed_out` の票になり、承認にも否認にも数えない。1 以上の整数で、0（上限なし）・負の数・数でない値は拒否する。Lua の小数の扱いは `review.max_tool_turns` と同じ | `300` |
+| `review.synthesis_timeout_secs` | Integer | 統合役を待つ時間の上限（秒）。統合役のセッションの作成と応答を合わせた時間に掛かる。1 以上の整数で、0（上限なし）・負の数・数でない値は拒否する | `90` |
 
 定足数は、`copilot-quorum review` の合議が成立するのに要る、投じられた票（`approve` か
 `reject`）の数である。分母は設定した `models.review` のモデル数（同じモデルを重複して書いた場合は
 1 モデルとして数える）で、`model_error`・`no_verdict`（応答に判定行 `VERDICT: APPROVE` /
-`VERDICT: REJECT` が無い票、#340）・`abstain` の票は投じられた票に数えない。`"majority"` の必要票数は、3 モデルなら 2 票、
+`VERDICT: REJECT` が無い票、#340）・`timed_out`（票を待つ時間の上限を超えた票、#405）・`abstain` の票は
+投じられた票に数えない。`"majority"` の必要票数は、3 モデルなら 2 票、
 2 モデルなら 2 票、1 モデルなら 1 票である。定足数に満たない合議は承認とも否認とも扱わず、
 `review` は終了コード `2` を返す（[How to: PR をレビューする](../how-to/review-a-pr.md)）。
 この設定は `review` サブコマンドだけに効き、Agent の計画審査と行動審査の合否の決め方は変えない。
@@ -207,6 +210,35 @@ Copilot CLI 1.0.122 で確かめた結果は [Native Tool Use](./native-tool-use
 -- 投票するモデルに、作業ディレクトリを読む道具を渡し、道具のターンの上限を 25 にする
 quorum.config.set("review.tools", "read")
 quorum.config.set("review.max_tool_turns", 25)
+```
+
+`review.vote_timeout_secs` と `review.synthesis_timeout_secs` は、`copilot-quorum review` が票と統合役を
+待つ時間の上限を、秒で決める（#405）。どちらも 1 以上の整数だけを受け付け、0（上限なし）は受け付けない。
+長く待ちたいときは、大きい値を設定する。
+
+- 票の上限（既定 300 秒）は、全部の票に共通の締切である。copilot-quorum は、票の呼び出しを始める前に締切の
+  時刻を 1 つ決め、締切までに応答を返さなかった票を `timed_out` の票として結果に残す。`timed_out` の票は、
+  承認にも否認にも数えず、投じられた票にも数えない。残りの票が定足数を満たせば、合議は成立する。全部の票が
+  上限を超えた回は、定足数を満たさないので、`review` は終了コード `2` を返す。道具ありの票では、上限は
+  セッションの作成・全部の道具のターン・道具の実行を含む票の全体に掛かる（ターンごとには数えない）。
+- 締切から 5 秒（設定にしない定数）たっても終わらない票の処理（同期的に止まった道具の実行など）は、
+  copilot-quorum が止めて、同じく `timed_out` の票にする。
+- 統合役の上限（既定 90 秒）は、統合役のセッションの作成と応答を合わせた時間に掛かる。票が定足数を満たした
+  回は、統合役が上限の内に返さなくても、統合役のセッションの作成や応答がエラーになっても、`review` は票と
+  集計を持つ結果を返す。その結果は `quorum_met: true` で `synthesis` を持たず、終了コードは票のとおり `0` か
+  `1` である。`review` は、統合役の結果が無い理由を stderr に 1 行で書く。
+- 審査の全体にかかる時間は、最長で「票の上限 + 5 秒 + 統合役の上限」（既定で 395 秒）に、起動と差分の取得の
+  時間を足したものである。`review` を時間の上限つきで呼ぶスクリプトは、呼び出し側の上限を「票の上限 +
+  統合役の上限 + 30 秒」以上にする。
+- 上限を超えた票と統合役のセッションは、copilot-quorum の側で捨てるだけで、提供元に止める要求は送らない。
+  Copilot CLI の側では、その呼び出しが続くことがある。
+- 2 つのキーは、`review` の引数 `--vote-timeout` と `--synthesis-timeout` で、実行ごとに上書きできる
+  （[CLI](./cli.md)）。
+
+```lua
+-- 票を 10 分、統合役を 3 分まで待つ
+quorum.config.set("review.vote_timeout_secs", 600)
+quorum.config.set("review.synthesis_timeout_secs", 180)
 ```
 
 ### `response.*` — モデルの応答の書き方（#353）
@@ -452,4 +484,4 @@ quorum.tui.content.slots()
 - [How to Write Lua Plugins](../how-to/write-lua-plugins.md) - プラグイン作成手順
 - [Tutorial: Customizing with Lua](../tutorials/customizing-with-lua.md) - 入門チュートリアル
 
-<!-- LLM Context: 設定は Lua (init.lua + plugins/*.lua) のみ。TOML (quorum.toml) 基盤は撤去済み。Boot: Rust defaults → init.lua → plugins → CLI flags。全39キー runtime 変更可能: agent.*(5), debate.*(4), models.*(6), execution.*(2), output.*(2), repl.*(2), context_budget.*(3), tui.input.*(7), tui.layout.*(2), supervisor.*(1), review.*(3), response.*(1), context.*(1)。QuorumConfig(application/src/config/quorum_config.rs) が SessionMode/ModelConfig/AgentPolicy/ExecutionParams に加え DebateConfig を保持(agent.strategy の quorum⇔debate 往復でも debate.* を保持するため、#325)。AgentController と LuaScriptingEngine が Arc<Mutex<QuorumConfig>> を共有し runtime 伝播。Lua API: quorum.config/{get,set,keys}+metatable proxy, quorum.providers.{set_default,route,bedrock,anthropic,openai}, quorum.tools.register, quorum.keymap.set, quorum.command.register, quorum.on, quorum.tui.{routes,layout,content}。 -->
+<!-- LLM Context: 設定は Lua (init.lua + plugins/*.lua) のみ。TOML (quorum.toml) 基盤は撤去済み。Boot: Rust defaults → init.lua → plugins → CLI flags。全41キー runtime 変更可能: agent.*(5), debate.*(4), models.*(6), execution.*(2), output.*(2), repl.*(2), context_budget.*(3), tui.input.*(7), tui.layout.*(2), supervisor.*(1), review.*(5), response.*(1), context.*(1)。QuorumConfig(application/src/config/quorum_config.rs) が SessionMode/ModelConfig/AgentPolicy/ExecutionParams に加え DebateConfig を保持(agent.strategy の quorum⇔debate 往復でも debate.* を保持するため、#325)。AgentController と LuaScriptingEngine が Arc<Mutex<QuorumConfig>> を共有し runtime 伝播。Lua API: quorum.config/{get,set,keys}+metatable proxy, quorum.providers.{set_default,route,bedrock,anthropic,openai}, quorum.tools.register, quorum.keymap.set, quorum.command.register, quorum.on, quorum.tui.{routes,layout,content}。 -->

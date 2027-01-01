@@ -47,6 +47,13 @@
 //! the loop ended with an answer or with a gateway error. The calls of the
 //! response that makes the loop cut the vote off are not recorded: the loop
 //! neither runs nor answers them.
+//!
+//! The vote deadline (#405) covers the whole loop: session creation, every
+//! turn and every tool run. At the deadline the loop is dropped (and its
+//! session with it), the vote is [`VoteAnswer::TimedOut`], and its report
+//! keeps the calls recorded so far with [`VoteEnding::TimedOut`]. A call is
+//! recorded once its tool returns, so a call whose tool was still running at
+//! the deadline is not in the report.
 
 use super::VoteAnswer;
 use crate::ports::llm_gateway::{GatewayError, LlmGateway, ToolResultMessage};
@@ -159,6 +166,11 @@ pub(crate) fn read_tools_schema(
 /// Returns the vote's tool report with the answer, also when the answer is a
 /// gateway error: the report then holds the calls made before the error, and
 /// its ending is [`VoteEnding::Error`].
+///
+/// Stops at `deadline` (#405): the answer is then [`VoteAnswer::TimedOut`],
+/// and the report holds the calls recorded before the deadline, with the
+/// ending [`VoteEnding::TimedOut`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn query_model_for_review_with_read_tools(
     gateway: &dyn LlmGateway,
     tool_executor: &dyn ToolExecutorPort,
@@ -167,23 +179,34 @@ pub(crate) async fn query_model_for_review_with_read_tools(
     prompt: &str,
     tools: &[serde_json::Value],
     max_tool_turns: usize,
+    deadline: tokio::time::Instant,
 ) -> (Result<VoteAnswer, GatewayError>, VoteToolReport) {
+    // `calls` lives out here, so dropping the loop at the deadline keeps the
+    // calls it recorded.
     let mut calls = Vec::new();
-    let answer = run_tool_loop(
-        gateway,
-        tool_executor,
-        model,
-        system_prompt,
-        prompt,
-        tools,
-        max_tool_turns,
-        &mut calls,
+    let answer = match tokio::time::timeout_at(
+        deadline,
+        run_tool_loop(
+            gateway,
+            tool_executor,
+            model,
+            system_prompt,
+            prompt,
+            tools,
+            max_tool_turns,
+            &mut calls,
+        ),
     )
-    .await;
+    .await
+    {
+        Ok(answer) => answer,
+        Err(_) => Ok(VoteAnswer::TimedOut),
+    };
     let ending = match &answer {
         Ok(VoteAnswer::Final(_)) => VoteEnding::Final,
         Ok(VoteAnswer::CutOff(_)) => VoteEnding::CutOff,
         Ok(VoteAnswer::NoFinalAnswer(_)) => VoteEnding::NoFinalAnswer,
+        Ok(VoteAnswer::TimedOut) => VoteEnding::TimedOut,
         Err(_) => VoteEnding::Error,
     };
     (answer, VoteToolReport::new(ending, calls))

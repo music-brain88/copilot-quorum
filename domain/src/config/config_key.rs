@@ -36,7 +36,7 @@ pub fn lookup_key(key: &str) -> Option<&'static ConfigKeyInfo> {
     KNOWN_KEYS.iter().find(|k| k.key == key)
 }
 
-static KNOWN_KEYS: [ConfigKeyInfo; 39] = [
+static KNOWN_KEYS: [ConfigKeyInfo; 41] = [
     // ==================== agent.* (SessionMode + AgentPolicy) ====================
     ConfigKeyInfo {
         key: "agent.consensus_level",
@@ -270,6 +270,18 @@ static KNOWN_KEYS: [ConfigKeyInfo; 39] = [
         mutability: Mutability::Mutable,
         valid_values: &[],
     },
+    ConfigKeyInfo {
+        key: "review.vote_timeout_secs",
+        description: "Seconds the headless review waits for the votes; a vote that has not answered by then is recorded as timed_out and not counted (an integer of at least 1; default 300)",
+        mutability: Mutability::Mutable,
+        valid_values: &[],
+    },
+    ConfigKeyInfo {
+        key: "review.synthesis_timeout_secs",
+        description: "Seconds the headless review waits for the moderator; without a synthesis by then, the review returns the votes and the tally only (an integer of at least 1; default 90)",
+        mutability: Mutability::Mutable,
+        valid_values: &[],
+    },
     // ==================== response.* ====================
     ConfigKeyInfo {
         key: "response.style",
@@ -317,7 +329,7 @@ mod tests {
             .iter()
             .filter(|k| k.mutability == Mutability::Mutable)
             .collect();
-        assert_eq!(mutable.len(), 39);
+        assert_eq!(mutable.len(), 41);
     }
 
     #[test]
@@ -403,6 +415,16 @@ mod tests {
         assert_eq!(key.mutability, Mutability::Mutable);
         // An integer, like the other limits
         assert!(key.valid_values.is_empty());
+    }
+
+    // #405
+    #[test]
+    fn test_review_timeout_keys() {
+        for name in ["review.vote_timeout_secs", "review.synthesis_timeout_secs"] {
+            let key = lookup_key(name).unwrap();
+            assert_eq!(key.mutability, Mutability::Mutable);
+            assert!(key.valid_values.is_empty());
+        }
     }
 
     #[test]

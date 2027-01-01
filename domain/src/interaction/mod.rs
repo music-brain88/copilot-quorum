@@ -381,17 +381,24 @@ pub enum InteractionResult {
     },
     /// Result from a Review interaction — quorum vote + synthesized review.
     ///
-    /// `approved` is only `true` when `quorum_met` is `true`, and `synthesis`
-    /// is present exactly when `quorum_met` is `true` (#339).
+    /// `approved` is only `true` when `quorum_met` is `true` (#339). Once the
+    /// votes meet the quorum, the result carries the votes and the tally
+    /// whatever becomes of the moderator (#405): `synthesis` is present only
+    /// when `quorum_met` is `true` and the moderator answered in time, and
+    /// `synthesis_error` says why there is none when `quorum_met` is `true`.
     ReviewResult {
         /// Whether the quorum approved (quorum met and majority of cast votes approve).
         approved: bool,
         /// Whether enough configured review models cast a vote (`review.quorum`, #339).
         quorum_met: bool,
-        /// All individual votes (including model_error / no_verdict).
+        /// All individual votes (including model_error / no_verdict / timed_out).
         votes: Vec<Vote>,
-        /// The moderator's synthesized review (`None` when the quorum was not met).
+        /// The moderator's synthesized review (`None` when the quorum was not
+        /// met, or when the moderator gave no synthesis).
         synthesis: Option<SynthesisResult>,
+        /// Why there is no synthesis although the quorum was met: the
+        /// moderator timed out, or its session or answer failed (#405).
+        synthesis_error: Option<String>,
         /// The tools the voting models were given (`review.tools`, #388).
         review_tools: ReviewTools,
     },
@@ -889,6 +896,7 @@ mod tests {
                 "claude-opus-4.5",
                 "Overall the change is sound.",
             )),
+            synthesis_error: None,
             review_tools: ReviewTools::None,
         };
         assert_eq!(
@@ -907,6 +915,7 @@ mod tests {
                 "claude-opus-4.5",
                 "Needs more test coverage.",
             )),
+            synthesis_error: None,
             review_tools: ReviewTools::None,
         };
         assert_eq!(
@@ -925,6 +934,7 @@ mod tests {
                 Vote::model_error("unknown-model", "unavailable"),
             ],
             synthesis: None,
+            synthesis_error: None,
             review_tools: ReviewTools::None,
         };
         assert_eq!(

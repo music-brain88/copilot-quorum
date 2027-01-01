@@ -342,14 +342,14 @@ impl AgentProgressNotifier for AgentProgressReporter {
         feedback: Option<&str>,
     ) {
         if let Some(pb) = self.quorum_bar.lock().unwrap().take() {
-            // Build vote summary like [●●○] (! = abstain / model error,
+            // Build vote summary like [●●○] (! = abstain / model error / timed out,
             // ? = no verdict)
             let vote_summary: String = votes
                 .iter()
                 .map(|v| match v.verdict {
                     VoteVerdict::Approve => '●',
                     VoteVerdict::Reject => '○',
-                    VoteVerdict::Abstain | VoteVerdict::ModelError => '!',
+                    VoteVerdict::Abstain | VoteVerdict::ModelError | VoteVerdict::TimedOut => '!',
                     VoteVerdict::NoVerdict => '?',
                 })
                 .collect();
@@ -382,13 +382,16 @@ impl AgentProgressNotifier for AgentProgressReporter {
                 let vote_icon = match vote.verdict {
                     VoteVerdict::Approve => "✓".green(),
                     VoteVerdict::Reject => "✗".red(),
-                    VoteVerdict::Abstain | VoteVerdict::ModelError => "!".yellow(),
+                    VoteVerdict::Abstain | VoteVerdict::ModelError | VoteVerdict::TimedOut => {
+                        "!".yellow()
+                    }
                     VoteVerdict::NoVerdict => "?".yellow(),
                 };
                 let suffix = match vote.verdict {
                     VoteVerdict::ModelError => " (error)".dimmed().to_string(),
                     VoteVerdict::Abstain => " (abstain)".dimmed().to_string(),
                     VoteVerdict::NoVerdict => " (no verdict)".dimmed().to_string(),
+                    VoteVerdict::TimedOut => " (timed out)".dimmed().to_string(),
                     VoteVerdict::Approve | VoteVerdict::Reject => String::new(),
                 };
                 println!("      {} {}{}", vote_icon, vote.model, suffix);
@@ -685,7 +688,7 @@ impl AgentProgressNotifier for SimpleAgentProgress {
             .map(|v| match v.verdict {
                 VoteVerdict::Approve => '●',
                 VoteVerdict::Reject => '○',
-                VoteVerdict::Abstain | VoteVerdict::ModelError => '!',
+                VoteVerdict::Abstain | VoteVerdict::ModelError | VoteVerdict::TimedOut => '!',
                 VoteVerdict::NoVerdict => '?',
             })
             .collect();

@@ -141,6 +141,7 @@ Be balanced and specific. Give weight to well-reasoned, concrete findings over v
                 VoteVerdict::Abstain => "ABSTAIN",
                 VoteVerdict::ModelError => "ERROR (no vote)",
                 VoteVerdict::NoVerdict => "NO VERDICT (not counted)",
+                VoteVerdict::TimedOut => "TIMED OUT (no vote)",
             };
             prompt.push_str(&format!(
                 "\n--- {} ({}) ---\n{}\n",

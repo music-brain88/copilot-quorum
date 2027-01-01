@@ -241,12 +241,12 @@ moderator が投票を統合した `synthesis` と、定足数を満たしたか
 | `target` | object? | topic 依存の対象識別（action_review: `task_id`, `tool`。pr_review: `pr`, `title`。debate では省略）。なければ省略 |
 | `approved` | bool | 投票の集計結果。`quorum_met` が `false` のときは常に `false` |
 | `rule` | string | 集計ルール（現在は `majority` 固定） |
-| `votes[].verdict` | string | `approve` / `reject` / `abstain` / `model_error` / `no_verdict`（pr_review のみ、additive、#340） |
+| `votes[].verdict` | string | `approve` / `reject` / `abstain` / `model_error` / `no_verdict`（pr_review のみ、additive、#340） / `timed_out`（pr_review のみ、additive、#405） |
 | `feedback` | string? | 否決時の rejection feedback 集約。承認時は省略 |
-| `synthesis` | object? | moderator による統合レビュー（pr_review / debate のみ。`moderator`, `conclusion`, `key_points`, `consensus`, `disagreements`）。`quorum_met` が `false` の pr_review では省略 |
+| `synthesis` | object? | moderator による統合レビュー（pr_review / debate のみ。`moderator`, `conclusion`, `key_points`, `consensus`, `disagreements`）。`quorum_met` が `false` の pr_review と、`quorum_met` が `true` でも統合役が上限の時間の内に返さなかった・統合役のセッションの作成や応答がエラーになった pr_review（#405）では省略 |
 | `quorum_met` | bool? | 設定した `models.review` から定足数（`review.quorum`）以上の cast 票が投じられたか（pr_review のみ、#339）。他の topic では省略 |
 | `review_tools` | string? | 投票するモデルに渡した道具。`"none"`（道具なし）か `"read"`（`read_file`・`glob_search`・`grep_search`）で、審査に使った `review.tools` の値（pr_review のみ、#388。headless `review` は道具なしでも `"none"` を出す）。他の topic と、#388 より前の記録では省略 |
-| `votes[].tool_report` | object? | 道具ありの票の、道具の呼び出しの記録（pr_review のみ、additive、#396）。形は下の「`votes[].tool_report` の形」を参照。道具なしの票、タスクが panic した票、他の topic と、#396 より前の記録では省略 |
+| `votes[].tool_report` | object? | 道具ありの票の、道具の呼び出しの記録（pr_review のみ、additive、#396）。形は下の「`votes[].tool_report` の形」を参照。道具なしの票、タスクが panic した票、締切の後の安全網で止めた `timed_out` の票（#405）、他の topic と、#396 より前の記録では省略 |
 
 **注**: `pr_review` を JSONL に発行する `RunReviewUseCase` は `target` を持たずに publish する
 （review 対象の PR 番号/タイトルは呼び出し元の CLI 層のみが知っている一時情報のため）。
@@ -254,8 +254,12 @@ moderator が投票を統合した `synthesis` と、定足数を満たしたか
 JSONL の監査ログと stdout の最終契約とで `target` の有無が異なるのは意図的な実装判断。
 
 **verdict のセマンティクス**: 分母に入るのは cast された票（`approve` + `reject`）のみ。
-`abstain` / `model_error` / `no_verdict` は可視化のために記録されるが集計には影響しない
-（モデル不達や判定行の無い応答が否決に化けない）。`no_verdict` は pr_review だけが出す。
+`abstain` / `model_error` / `no_verdict` / `timed_out` は可視化のために記録されるが集計には影響しない
+（モデル不達や判定行の無い応答や時間切れが否決に化けない）。`no_verdict` と `timed_out` は pr_review だけが出す。
+`timed_out` は、票を待つ時間の上限（`review.vote_timeout_secs`、既定 300 秒）までに応答を返さなかった票で、
+`reasoning` には決まった文（`[copilot-quorum] This vote timed out: ...`）だけが入り、モデルが途中で書いた文は
+残らない（#405）。提供元が返す時間切れ（Copilot のセッションの作成の 30 秒など）は、今までどおり
+`model_error` になる。pr_review の定足数（`quorum_met`）も、`timed_out` の票を投じられた票に数えない。
 pr_review の票は応答の判定行（`VERDICT: APPROVE` / `VERDICT: REJECT`）だけから読み、
 判定行が無い応答と判定行が食い違う応答は `no_verdict` になり、`reasoning` に応答の全文が残る。
 plan / action review の票も、応答の判定行（`VERDICT: APPROVE` / `VERDICT: REJECT`）だけから読む（#358）。
@@ -289,7 +293,7 @@ cast 票を数える利用者は `approve` と `reject` だけを数える（除
 
 | フィールド | 型 | 説明 |
 |-----------|------|------|
-| `ending` | string | 票のループの終わり方。`final`（道具を呼ばない応答で終わり、その応答から判定行を読んだ）/ `cut_off`（上限の後も道具を呼び続けたので打ち切った。票は `no_verdict`）/ `no_final_answer`（道具を呼んだ後の最後の応答に文が無い。票は `no_verdict`）/ `error`（ゲートウェイのエラーでループが止まった。票は `model_error`） |
+| `ending` | string | 票のループの終わり方。`final`（道具を呼ばない応答で終わり、その応答から判定行を読んだ）/ `cut_off`（上限の後も道具を呼び続けたので打ち切った。票は `no_verdict`）/ `no_final_answer`（道具を呼んだ後の最後の応答に文が無い。票は `no_verdict`）/ `error`（ゲートウェイのエラーでループが止まった。票は `model_error`）/ `timed_out`（票を待つ時間の上限までにループが終わらなかった。票は `timed_out`、#405） |
 | `executed` | int | 道具を実行した呼び出しの数（`status` が `ok` か `error`） |
 | `after_limit` | int | 道具のターンの上限の後なので、実行せずに答えた呼び出しの数（`status` が `after_limit`） |
 | `not_available` | int | 渡していない名前なので、実行せずに答えた呼び出しの数（`status` が `not_available`） |
@@ -316,7 +320,10 @@ copilot-quorum は、`reasoning` と同じく、これらを変換せずに出�
 打ち切り（`ending: "cut_off"`）を起こした最後の応答の呼び出しは、`calls` に載らない。copilot-quorum は、
 その呼び出しを実行も返答もしないからである。タスクが panic した `model_error` の票は、記録がタスクの中で
 失われるので、`tool_report` を持たない。ゲートウェイのエラーで止まった票（`ending: "error"`）は、
-エラーより前の呼び出しを `calls` に持つ。
+エラーより前の呼び出しを `calls` に持つ。上限の時間を超えた票（`ending: "timed_out"`、#405）は、上限までに
+道具が返った呼び出しを `calls` に持つ。呼び出しは道具が返った後に記録するので、上限の時刻に道具が実行中だった
+呼び出しは `calls` に載らない。締切から 5 秒たっても終わらないので安全網で止めた票は、panic の票と同じく、
+記録がタスクの中で失われるので `tool_report` を持たない。
 
 25 件の呼び出しを持つ票の記録は、stdout の JSON（`--output json` の pretty な出力）を約 5.1KB、
 JSONL の 1 行を約 2.8KB 増やす（引数の長さによる。`cli/src/review.rs` の

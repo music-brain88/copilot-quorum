@@ -51,3 +51,5 @@ bedrock = ["quorum-infrastructure/bedrock"]
 [dev-dependencies]
 # Scripted LlmGateway double for `review::run` end-to-end exit-code tests (#339)
 async-trait = { workspace = true }
+# Paused clock for the end-to-end tests of the review timeouts (#405)
+tokio = { workspace = true, features = ["test-util"] }

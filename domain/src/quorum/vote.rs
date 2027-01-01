@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 
 /// The verdict a model returned for a Quorum decision
 ///
-/// `Abstain`, `ModelError` and `NoVerdict` are recorded for visibility but
-/// are **not counted in the voting denominator** — only cast votes
-/// (`Approve` / `Reject`) decide the outcome.
+/// `Abstain`, `ModelError`, `NoVerdict` and `TimedOut` are recorded for
+/// visibility but are **not counted in the voting denominator** — only cast
+/// votes (`Approve` / `Reject`) decide the outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoteVerdict {
@@ -20,12 +20,17 @@ pub enum VoteVerdict {
     /// The model explicitly declined to judge (debate: an objection left
     /// unresolved)
     Abstain,
-    /// The model could not be queried (gateway failure, timeout, etc.)
+    /// The model could not be queried (gateway failure, a timeout the
+    /// provider reports, etc.)
     ModelError,
     /// The model answered, but its response declared no readable verdict
     /// (headless `review`: no `VERDICT:` line, or verdict lines that
     /// disagree — #340). The full response is kept as the reasoning.
     NoVerdict,
+    /// The model did not answer within the review's vote timeout (headless
+    /// `review`: `review.vote_timeout_secs` — #405). A timeout the provider
+    /// itself reports is a [`Self::ModelError`] instead.
+    TimedOut,
 }
 
 /// A single vote from a model in a Quorum decision
@@ -100,6 +105,12 @@ impl Vote {
         Self::new(model, VoteVerdict::NoVerdict, response)
     }
 
+    /// Create a vote recording a model that did not answer within the
+    /// review's vote timeout (not counted in the tally, #405)
+    pub fn timed_out(model: impl Into<String>, reasoning: impl Into<String>) -> Self {
+        Self::new(model, VoteVerdict::TimedOut, reasoning)
+    }
+
     /// Whether this vote is an approval
     pub fn is_approve(&self) -> bool {
         self.verdict == VoteVerdict::Approve
@@ -114,7 +125,10 @@ impl Vote {
     pub fn is_cast(&self) -> bool {
         match self.verdict {
             VoteVerdict::Approve | VoteVerdict::Reject => true,
-            VoteVerdict::Abstain | VoteVerdict::ModelError | VoteVerdict::NoVerdict => false,
+            VoteVerdict::Abstain
+            | VoteVerdict::ModelError
+            | VoteVerdict::NoVerdict
+            | VoteVerdict::TimedOut => false,
         }
     }
 
@@ -258,7 +272,7 @@ impl VoteResult {
         }
     }
 
-    /// Generate a visual vote summary (e.g., "[●●○]"; `!` = abstain / error,
+    /// Generate a visual vote summary (e.g., "[●●○]"; `!` = abstain / error / timed out,
     /// `?` = no verdict)
     pub fn vote_summary(&self) -> String {
         let mut summary = String::from("[");
@@ -266,7 +280,7 @@ impl VoteResult {
             summary.push(match vote.verdict {
                 VoteVerdict::Approve => '●',
                 VoteVerdict::Reject => '○',
-                VoteVerdict::Abstain | VoteVerdict::ModelError => '!',
+                VoteVerdict::Abstain | VoteVerdict::ModelError | VoteVerdict::TimedOut => '!',
                 VoteVerdict::NoVerdict => '?',
             });
         }
@@ -325,6 +339,33 @@ mod tests {
         );
         let parsed: VoteVerdict = serde_json::from_str("\"no_verdict\"").unwrap();
         assert_eq!(parsed, VoteVerdict::NoVerdict);
+        // #405
+        assert_eq!(
+            serde_json::to_value(Vote::timed_out("m", "").verdict).unwrap(),
+            "timed_out"
+        );
+        let parsed: VoteVerdict = serde_json::from_str("\"timed_out\"").unwrap();
+        assert_eq!(parsed, VoteVerdict::TimedOut);
+    }
+
+    // #405: a vote that timed out is recorded but never counted — neither
+    // approve nor reject, and not in the denominator.
+    #[test]
+    fn test_timed_out_excluded_from_tally() {
+        let vote = Vote::timed_out("slow", "did not answer in time");
+        assert!(!vote.is_cast());
+        assert!(!vote.is_approve());
+        assert!(!vote.is_reject());
+
+        let result = VoteResult::from_votes(vec![
+            Vote::approve("a", "ok"),
+            Vote::reject("b", "no"),
+            Vote::approve("c", "ok"),
+            vote,
+        ]);
+        assert_eq!(result.cast_votes(), 3);
+        assert!(result.passed);
+        assert_eq!(result.vote_summary(), "[●○●!]");
     }
 
     // #340: a response without a readable verdict is recorded but never

@@ -33,3 +33,8 @@ serde_json = { workspace = true }
 
 # DateTime (for ConversationLogger port)
 chrono = { workspace = true }
+
+[dev-dependencies]
+# Paused clock (`#[tokio::test(start_paused = true)]`) for the review vote
+# and synthesis timeouts (#405), so the tests never wait in real time.
+tokio = { workspace = true, features = ["test-util"] }

@@ -54,6 +54,7 @@ git diff main...feature | copilot-quorum review          # stdin から diff を
 copilot-quorum review --diff changes.patch --focus "並行処理の安全性"
 copilot-quorum review --pr 123 --output json              # quorum_result v1 JSON を stdout に
 copilot-quorum -w /tmp/pr-123 review --pr 123 --tools read --max-tool-turns 25  # 道具ありで審査する
+copilot-quorum review --pr 123 --vote-timeout 600 --synthesis-timeout 180  # 票を 10 分、統合役を 3 分まで待つ
 ```
 
 | Option | Description |
@@ -64,8 +65,10 @@ copilot-quorum -w /tmp/pr-123 review --pr 123 --tools read --max-tool-turns 25  
 | `--output <FORMAT>` | `synthesis`（デフォルト。moderator の統合レビュー Markdown をそのまま出力）または `json`（`quorum_result` v1 の構造化 JSON。`votes` / `synthesis` / `quorum_met` / `review_tools` / `target: {pr, title}` を含む。道具ありの審査では、票ごとに道具の呼び出しの記録 `votes[].tool_report` も含む — #396） |
 | `--tools <TOOLS>` | 投票するモデルに渡す道具。`none` か `read` で、渡したときだけ設定キー `review.tools` を上書きする（#388）。`--pr` と `read` を組み合わせると、モデルを呼ぶ前に、`-w` の作業ツリーの HEAD が PR の先頭のコミットと同じことを確かめる |
 | `--max-tool-turns <N>` | 道具ありの票ごとの、道具のターンの上限。1 以上の整数で、渡したときだけ設定キー `review.max_tool_turns`（既定 10）を上書きする（#388）。`review.tools` が `none` のときは使われない |
+| `--vote-timeout <SECS>` | 票を待つ時間の上限（秒）。1 以上の整数で、渡したときだけ設定キー `review.vote_timeout_secs`（既定 300）を上書きする（#405）。全部の票に共通の締切で、締切までに応答を返さなかった票は `timed_out` の票として結果に残り、承認にも否認にも数えない。道具ありの票では、道具のターンと道具の実行を含む票の全体に掛かる。0（上限なし）は受け付けない |
+| `--synthesis-timeout <SECS>` | 統合役を待つ時間の上限（秒）。1 以上の整数で、渡したときだけ設定キー `review.synthesis_timeout_secs`（既定 90）を上書きする（#405）。統合役のセッションの作成と応答を合わせた時間に掛かる。0（上限なし）は受け付けない |
 
-**終了コード**: `0` = 合議承認 / `1` = 合議否認 / `2` = 実行エラー（diff 取得失敗、定足数に満たない合議、道具ありの `--pr` の審査で `-w` の HEAD が PR の先頭と違うときなど）。CI ゲートとして使えます。定足数は、設定した `models.review` のうち票（`approve` か `reject`）を投じる必要があるモデルの数で、既定は過半数です（設定キー `review.quorum`、#339）。定足数に満たないとき、`--output json` は `"quorum_met": false` と全モデルの `votes` を含む JSON を出力し、`synthesis` を省きます。合否は票だけで決まり、統合役の結論（`synthesis.conclusion`）とは食い違うことがあります（[How to: PR をレビューする](../how-to/review-a-pr.md)）。
+**終了コード**: `0` = 合議承認 / `1` = 合議否認 / `2` = 実行エラー（diff 取得失敗、定足数に満たない合議、道具ありの `--pr` の審査で `-w` の HEAD が PR の先頭と違うときなど）。CI ゲートとして使えます。定足数は、設定した `models.review` のうち票（`approve` か `reject`）を投じる必要があるモデルの数で、既定は過半数です（設定キー `review.quorum`、#339）。定足数に満たないとき、`--output json` は `"quorum_met": false` と全モデルの `votes` を含む JSON を出力し、`synthesis` を省きます。全部の票が上限の時間を超えた回も、定足数に満たない回と同じく終了コード `2` です。票が定足数を満たせば、統合役が上限の時間の内に返さなかった回と、統合役のセッションの作成や応答がエラーになった回も、終了コードは票のとおり `0` か `1` で、`--output json` は `"quorum_met": true` で `synthesis` の無い JSON を出力し、理由を stderr に 1 行で書きます（#405）。合否は票だけで決まり、統合役の結論（`synthesis.conclusion`）とは食い違うことがあります（[How to: PR をレビューする](../how-to/review-a-pr.md)）。
 
 **道具ありの `--pr` の審査のコミットの確かめ**（#388）: 上書きの後の `review.tools` が `read` で `--pr` を渡したとき、`review` はモデルを呼ぶ前に、PR の先頭のコミット（`gh pr view <N> --json headRefOid`、プロセスのカレントディレクトリで走る）と、`-w` の HEAD（`git -C <-w> rev-parse HEAD`）を比べます。このとき `review` は、`-w` が git の作業ツリーのルートであることを求めます（`git -C <-w> rev-parse --show-toplevel` と `-w` を、どちらも実パスに直してから比べます）。checkout のサブディレクトリを `-w` にした審査は、`-w` を渡さずにサブディレクトリで呼んだ審査も含めて、エラーになります。差分のパスはリポジトリのルートからの相対なので、サブディレクトリを根にした道具は、差分のパスをそのまま読めないためです。2 つが違うとき、`-w` が git の作業ツリーでないとき、`-w` が作業ツリーのルートでないとき、`git` か `gh` が失敗してどちらかを取れないときは、エラーの文に作業ディレクトリ・その HEAD・PR の先頭のコミットと直し方を出して、終了コード `2` で終わります。確かめが通った後、`review` は差分（`gh pr diff`）を取り、PR の先頭のコミットをもう 1 回読みます。差分を取るあいだに PR の先頭が動いていたとき（もう 1 回を読めなかったときを含む）も、差分の前と後の先頭のコミットをエラーの文に出し、モデルを呼ばずに終了コード `2` で終わります。黙って道具なしの審査に切り替えることはしません。直し方は、PR の先頭を checkout した作業ツリーのルートを `-w` に渡すことと、`--tools none` を明示することの 2 つです。確かめが呼ぶ `git` からは、`GIT_DIR`・`GIT_WORK_TREE`・`GIT_COMMON_DIR`・`GIT_INDEX_FILE` など、リポジトリの場所を決める環境変数（`git rev-parse --local-env-vars` が挙げる 15 個）を外します。そのため、git の hook や `git rebase --exec` の中から `review` を呼んでも、確かめは `-w` の作業ツリーを読みます。`gh` の呼び出しには、環境変数をそのまま渡します。追跡しているファイルに未コミットの変更が在る作業ツリーでも、HEAD が同じなら通します。`review.tools` が `none` のときと、`--diff` と stdin の審査では、確かめません。
 
