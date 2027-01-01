@@ -38,8 +38,10 @@ pub enum VoteEnding {
     Error,
     /// The loop did not finish within the review's vote timeout
     /// (`review.vote_timeout_secs`, #405). The vote is `timed_out`, and the
-    /// report holds the calls answered before the timeout: a call whose tool
-    /// was still running at the timeout is not in it.
+    /// report holds the calls whose tools returned before the vote stopped.
+    /// The vote stops at the loop's first wait after the timeout, so a call
+    /// whose synchronous tool was still running at the timeout is in it too,
+    /// once that tool returns.
     TimedOut,
 }
 
@@ -143,9 +145,10 @@ impl ToolCallRecord {
 ///
 /// The calls of the response that made the loop cut the vote off are not in
 /// `calls`: the loop neither ran nor answered them, and `ending` is
-/// [`VoteEnding::CutOff`]. Nor is a call whose tool was still running when
-/// the vote timed out ([`VoteEnding::TimedOut`], #405): a call is recorded
-/// once its tool returns.
+/// [`VoteEnding::CutOff`]. A call whose tool was still running at the vote
+/// timeout ([`VoteEnding::TimedOut`], #405) is in `calls` once its tool
+/// returns: a synchronous tool cannot be stopped while it runs, and the
+/// vote stops only at the loop's next wait, after the call is recorded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoteToolReport {
     ending: VoteEnding,

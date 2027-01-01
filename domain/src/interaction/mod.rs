@@ -35,7 +35,7 @@
 use crate::context::ContextMode;
 use crate::core::string::truncate;
 use crate::orchestration::value_objects::SynthesisResult;
-use crate::quorum::{ReviewTools, Vote};
+use crate::quorum::{ReviewTools, Vote, VoteVerdict};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -433,13 +433,19 @@ impl InteractionResult {
                 quorum_met,
                 votes,
                 synthesis,
+                synthesis_error,
                 ..
             } => {
                 let status = review_status(*approved, *quorum_met);
                 format!(
                     "[Review Result ({})]: {}",
                     status,
-                    review_summary(votes, synthesis.as_ref())
+                    review_summary(
+                        *quorum_met,
+                        votes,
+                        synthesis.as_ref(),
+                        synthesis_error.as_deref()
+                    )
                 )
             }
         }
@@ -475,6 +481,7 @@ impl InteractionResult {
                 quorum_met,
                 votes,
                 synthesis,
+                synthesis_error,
                 ..
             } => {
                 let status = review_status(*approved, *quorum_met);
@@ -482,7 +489,12 @@ impl InteractionResult {
                     "[Review ({})] \"{}\" → {}",
                     status,
                     query_summary,
-                    review_summary(votes, synthesis.as_ref())
+                    review_summary(
+                        *quorum_met,
+                        votes,
+                        synthesis.as_ref(),
+                        synthesis_error.as_deref()
+                    )
                 )
             }
         }
@@ -499,21 +511,58 @@ fn review_status(approved: bool, quorum_met: bool) -> &'static str {
     }
 }
 
-/// One-line body of a Review result: the moderator's conclusion, or — when
-/// the quorum was not met and no synthesis exists — how many votes were cast.
+/// Body of a Review result: the moderator's conclusion; when the quorum was
+/// not met, the one line of how many votes were cast; and when the quorum
+/// was met but the moderator gave no synthesis (#405), why there is none,
+/// that line, and the votes themselves: each vote's model and verdict, and
+/// the full reasoning of the votes cast (`approve` / `reject`).
 ///
 /// `votes` holds one vote per distinct configured review model (models that
 /// failed or crashed are recorded as `model_error`, models that answered
 /// without a verdict line as `no_verdict`), so `votes.len()` is the
 /// configured model count.
-fn review_summary(votes: &[Vote], synthesis: Option<&SynthesisResult>) -> String {
+fn review_summary(
+    quorum_met: bool,
+    votes: &[Vote],
+    synthesis: Option<&SynthesisResult>,
+    synthesis_error: Option<&str>,
+) -> String {
+    let cast_count = format!(
+        "{} of {} review models cast a vote",
+        votes.iter().filter(|v| v.is_cast()).count(),
+        votes.len()
+    );
     match synthesis {
         Some(s) => s.conclusion.clone(),
-        None => format!(
-            "{} of {} review models cast a vote",
-            votes.iter().filter(|v| v.is_cast()).count(),
-            votes.len()
-        ),
+        None if !quorum_met => cast_count,
+        None => {
+            let reason = synthesis_error.unwrap_or("the moderator gave no synthesis");
+            let mut summary = format!("No synthesis: {}\n{}:", reason, cast_count);
+            for vote in votes {
+                summary.push_str(&format!(
+                    "\n[{}: {}]",
+                    vote.model,
+                    verdict_name(vote.verdict)
+                ));
+                if vote.is_cast() {
+                    summary.push('\n');
+                    summary.push_str(&vote.reasoning);
+                }
+            }
+            summary
+        }
+    }
+}
+
+/// `verdict` as the review's JSON writes it.
+fn verdict_name(verdict: VoteVerdict) -> &'static str {
+    match verdict {
+        VoteVerdict::Approve => "approve",
+        VoteVerdict::Reject => "reject",
+        VoteVerdict::Abstain => "abstain",
+        VoteVerdict::ModelError => "model_error",
+        VoteVerdict::NoVerdict => "no_verdict",
+        VoteVerdict::TimedOut => "timed_out",
     }
 }
 
@@ -944,6 +993,67 @@ mod tests {
         assert_eq!(
             result.to_parent_notification("Review PR #123"),
             "[Review (quorum not met)] \"Review PR #123\" → 1 of 2 review models cast a vote"
+        );
+    }
+
+    // #405: the votes met the quorum but the moderator gave no synthesis.
+    // The summary says why, and carries every vote's model and verdict and
+    // the full reasoning of the votes cast, so the parent still sees what
+    // the review found.
+    #[test]
+    fn test_review_result_without_synthesis_to_context_injection() {
+        let result = InteractionResult::ReviewResult {
+            approved: true,
+            quorum_met: true,
+            votes: vec![
+                Vote::approve("claude-opus-4.5", "Looks safe.\n\nVERDICT: APPROVE"),
+                Vote::approve("gpt-5.3-codex", "No issues found.\n\nVERDICT: APPROVE"),
+                Vote::timed_out("gemini-3-pro", "This vote timed out."),
+            ],
+            synthesis: None,
+            synthesis_error: Some(
+                "the moderator claude-opus-4.5 did not answer within 90 seconds \
+                 (review.synthesis_timeout_secs)"
+                    .to_string(),
+            ),
+            review_tools: ReviewTools::None,
+        };
+        assert_eq!(
+            result.to_context_injection(),
+            "[Review Result (approved)]: No synthesis: the moderator claude-opus-4.5 did not \
+             answer within 90 seconds (review.synthesis_timeout_secs)\n\
+             2 of 3 review models cast a vote:\n\
+             [claude-opus-4.5: approve]\n\
+             Looks safe.\n\nVERDICT: APPROVE\n\
+             [gpt-5.3-codex: approve]\n\
+             No issues found.\n\nVERDICT: APPROVE\n\
+             [gemini-3-pro: timed_out]"
+        );
+    }
+
+    #[test]
+    fn test_review_result_without_synthesis_to_parent_notification() {
+        let result = InteractionResult::ReviewResult {
+            approved: false,
+            quorum_met: true,
+            votes: vec![
+                Vote::reject("gpt-5.3-codex", "Missing tests.\n\nVERDICT: REJECT"),
+                Vote::reject("claude-opus-4.5", "Unsafe unwrap.\n\nVERDICT: REJECT"),
+                Vote::model_error("gemini-3-pro", "unavailable"),
+            ],
+            synthesis: None,
+            synthesis_error: Some("moderator session failed: boom".to_string()),
+            review_tools: ReviewTools::None,
+        };
+        assert_eq!(
+            result.to_parent_notification("Review PR #123"),
+            "[Review (rejected)] \"Review PR #123\" → No synthesis: moderator session failed: boom\n\
+             2 of 3 review models cast a vote:\n\
+             [gpt-5.3-codex: reject]\n\
+             Missing tests.\n\nVERDICT: REJECT\n\
+             [claude-opus-4.5: reject]\n\
+             Unsafe unwrap.\n\nVERDICT: REJECT\n\
+             [gemini-3-pro: model_error]"
         );
     }
 }

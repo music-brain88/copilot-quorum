@@ -618,6 +618,39 @@ async fn test_huge_timeouts_do_not_overflow() {
     }
 }
 
+// `deadline_after` does not panic near the largest `Instant` it can
+// represent (a vote deadline there, from a `--vote-timeout` just short of
+// the overflow, makes the safety net's deadline `deadline_after(vote
+// deadline, grace)`), and returns a time no earlier than the one it is
+// given.
+#[test]
+fn test_deadline_after_does_not_panic_near_the_largest_instant() {
+    let now = Instant::now();
+    // The largest whole second `s` with `now + s` representable: `fits`
+    // always fits, `overflows` always overflows.
+    let (mut fits, mut overflows) = (0u64, u64::MAX);
+    while overflows - fits > 1 {
+        let mid = fits + (overflows - fits) / 2;
+        if now.checked_add(Duration::from_secs(mid)).is_some() {
+            fits = mid;
+        } else {
+            overflows = mid;
+        }
+    }
+    let near_max = now + Duration::from_secs(fits);
+
+    for timeout in [
+        Duration::ZERO,
+        Duration::from_secs(1),
+        VOTE_TIMEOUT_GRACE,
+        Duration::from_secs(u64::MAX),
+        Duration::MAX,
+    ] {
+        let deadline = deadline_after(near_max, timeout);
+        assert!(deadline >= near_max, "{timeout:?}");
+    }
+}
+
 // ==================== After #405: the safety net ====================
 
 /// A tool executor whose every call blocks its thread for `block` (it never
@@ -686,4 +719,102 @@ async fn test_safety_net_aborts_a_vote_task_that_never_yields() {
     let vote = vote_of(&output, &Model::Gpt53Codex);
     assert_eq!(vote.verdict, VoteVerdict::TimedOut);
     assert!(vote.tool_report.is_none());
+}
+
+// ==================== After #405: a tool running at the deadline ====================
+
+/// A [`BlockingToolExecutor`] that also records, on the real clock, when
+/// each call started and when it ended.
+struct TimedBlockingToolExecutor {
+    inner: BlockingToolExecutor,
+    times: Mutex<Vec<(std::time::Instant, std::time::Instant)>>,
+}
+
+#[async_trait]
+impl ToolExecutorPort for TimedBlockingToolExecutor {
+    fn tool_spec(&self) -> &ToolSpec {
+        self.inner.tool_spec()
+    }
+
+    async fn execute(&self, call: &ToolCall) -> ToolResult {
+        let started = std::time::Instant::now();
+        let result = self.inner.execute(call).await;
+        let ended = std::time::Instant::now();
+        self.times.lock().unwrap().push((started, ended));
+        result
+    }
+
+    fn execute_sync(&self, call: &ToolCall) -> ToolResult {
+        let started = std::time::Instant::now();
+        let result = self.inner.execute_sync(call);
+        let ended = std::time::Instant::now();
+        self.times.lock().unwrap().push((started, ended));
+        result
+    }
+}
+
+// A call whose tool is still running at the vote deadline. The tool runs
+// synchronously, so the vote cannot stop while it runs: the loop records
+// the call as soon as the tool returns, and the vote times out at its next
+// wait (the model's answer to the tool result, which never comes). The vote
+// is `timed_out`, and its report ends `timed_out` with that call in it.
+// Runs on the real clock with the default grace (5 s): the tool returns
+// well within the grace, so the vote stops by itself and keeps its report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_call_running_at_the_deadline_is_recorded_once_its_tool_returns() {
+    let vote_timeout = Duration::from_millis(500);
+    let session = ToolThenSilentSession {
+        model: Model::Gpt53Codex,
+        responses: Mutex::new(VecDeque::from(vec![tool_use(None, &[("t1", "read_file")])])),
+    };
+    let gateway = Arc::new(ScriptedGateway::new(vec![Box::new(session)]));
+    let executor = Arc::new(TimedBlockingToolExecutor {
+        inner: BlockingToolExecutor {
+            inner: RecordingToolExecutor::with_read_tools_and_more(),
+            block: Duration::from_secs(2),
+        },
+        times: Mutex::new(Vec::new()),
+    });
+    let use_case =
+        RunReviewUseCase::new(gateway).with_tools(executor.clone(), Arc::new(NameOnlySchema));
+    let input = RunReviewInput::new(
+        "diff --git a b",
+        model_config(vec![Model::Gpt53Codex], Model::ClaudeSonnet45),
+    )
+    .with_tools(ReviewTools::Read)
+    .with_vote_timeout(vote_timeout);
+
+    let start = std::time::Instant::now();
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        use_case.execute(input, &crate::ports::agent_progress::NoAgentProgress),
+    )
+    .await
+    .expect("the review did not return within the test's outer limit")
+    .expect("the review failed");
+
+    // The premise: the call started before the deadline and ended after it.
+    // The review sets the deadline after `start` and before the vote's
+    // first call, so the deadline is no earlier than `start + vote_timeout`
+    // and no later than `call_started + vote_timeout`.
+    let times = executor.times.lock().unwrap().clone();
+    assert_eq!(times.len(), 1, "the tool was not called exactly once");
+    let (call_started, call_ended) = times[0];
+    assert!(
+        call_started < start + vote_timeout,
+        "the call started after the deadline"
+    );
+    assert!(
+        call_ended > call_started + vote_timeout,
+        "the call ended before the deadline"
+    );
+
+    assert!(!output.quorum_met);
+    let vote = vote_of(&output, &Model::Gpt53Codex);
+    assert_eq!(vote.verdict, VoteVerdict::TimedOut);
+    let report = vote.tool_report.as_ref().expect("a tool report");
+    assert_eq!(report.ending(), VoteEnding::TimedOut);
+    assert_eq!(report.calls().len(), 1);
+    assert_eq!(report.calls()[0].tool, "read_file");
+    assert_eq!(report.calls()[0].status, ToolCallStatus::Ok);
 }

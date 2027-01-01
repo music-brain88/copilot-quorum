@@ -106,12 +106,15 @@ fn describe_timeout(timeout: Duration) -> String {
     }
 }
 
-/// `now + timeout`; about 30 years ahead when that overflows (a huge
-/// `review.vote_timeout_secs`), so a large value waits long instead of
-/// panicking.
+/// `now + timeout`, without panicking on any input: about 30 years ahead
+/// when that overflows (a huge `review.vote_timeout_secs`), so a large value
+/// waits long; and `now` itself when that overflows too (`now` near the
+/// largest `Instant`, as the safety net's deadline after a vote deadline
+/// there can be). Never earlier than `now`.
 fn deadline_after(now: Instant, timeout: Duration) -> Instant {
     now.checked_add(timeout)
-        .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365 * 30))
+        .or_else(|| now.checked_add(Duration::from_secs(86_400 * 365 * 30)))
+        .unwrap_or(now)
 }
 
 /// The reasoning of a vote that did not answer within `vote_timeout` (#405).

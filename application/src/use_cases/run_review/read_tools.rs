@@ -49,11 +49,18 @@
 //! neither runs nor answers them.
 //!
 //! The vote deadline (#405) covers the whole loop: session creation, every
-//! turn and every tool run. At the deadline the loop is dropped (and its
-//! session with it), the vote is [`VoteAnswer::TimedOut`], and its report
-//! keeps the calls recorded so far with [`VoteEnding::TimedOut`]. A call is
-//! recorded once its tool returns, so a call whose tool was still running at
-//! the deadline is not in the report.
+//! turn and every tool run. The loop stops only where it waits (for the
+//! session or the model's answer, say): at its first wait after the
+//! deadline it is dropped (and its session with it), the vote is
+//! [`VoteAnswer::TimedOut`], and its report keeps the calls recorded so far
+//! with [`VoteEnding::TimedOut`]. The local tool executor runs a built-in
+//! read tool synchronously, so the loop cannot stop while such a tool runs.
+//! A call whose tool is running at the deadline is recorded as soon as the
+//! tool returns, with no wait in between, so it is in the report; the vote
+//! then times out at the loop's next wait, and sending the tool results may
+//! have begun by then. A tool that has not returned the grace
+//! ([`super::VOTE_TIMEOUT_GRACE`]) after the deadline is left to the
+//! collecting loop, which aborts the vote task: that vote has no report.
 
 use super::VoteAnswer;
 use crate::ports::llm_gateway::{GatewayError, LlmGateway, ToolResultMessage};
@@ -167,9 +174,11 @@ pub(crate) fn read_tools_schema(
 /// gateway error: the report then holds the calls made before the error, and
 /// its ending is [`VoteEnding::Error`].
 ///
-/// Stops at `deadline` (#405): the answer is then [`VoteAnswer::TimedOut`],
-/// and the report holds the calls recorded before the deadline, with the
-/// ending [`VoteEnding::TimedOut`].
+/// Stops at the first wait of the loop after `deadline` (#405): the answer
+/// is then [`VoteAnswer::TimedOut`], and the report holds the calls recorded
+/// until then, with the ending [`VoteEnding::TimedOut`]. A call whose
+/// synchronous tool was running at the deadline is among them, recorded
+/// when its tool returned (see the module docs).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn query_model_for_review_with_read_tools(
     gateway: &dyn LlmGateway,
