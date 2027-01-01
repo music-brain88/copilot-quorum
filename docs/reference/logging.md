@@ -309,7 +309,7 @@ cast 票を数える利用者は `approve` と `reject` だけを数える（除
 
 引数の欄は、モデルが渡した値をそのまま出す。モデルが渡さなかった引数と、型が表と違う引数は、欄ごと省く。
 `read_file` の `offset` と `limit` も、`read_file` の引数の値をそのまま出す。現在の `read_file` は `offset` を
-0 始まりの行番号として読む（`infrastructure/src/tools/file.rs` の `read_file_definition`）。
+1 始まりの行番号（最初に出す行の番号）として読む（`infrastructure/src/tools/file.rs` の `read_file_definition`）。`read_file` は、0 以下の `offset` を 1 に、範囲の外の `limit` を 1〜2,000 に読み替えるが、記録するのは読み替える前の、モデルが渡した値である。
 `path` と `pattern` はモデルが書いた文字列なので、ホームの下の絶対パスや差分に在った値が入ることがある。
 copilot-quorum は、`reasoning` と同じく、これらを変換せずに出す。
 
