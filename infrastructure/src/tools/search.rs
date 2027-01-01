@@ -389,10 +389,14 @@ pub fn execute_grep_search(call: &ToolCall, root: &ProjectRoot) -> ToolResult {
             }
             continue;
         }
+        // Nothing of this file is shown.
+        if shown.is_empty() {
+            continue;
+        }
         // Context: matches whose ranges overlap or touch share one block.
         // A block ends before the first match that is not shown, so the
-        // `>` lines are the shown matches.
-        let is_match: HashSet<usize> = matched.iter().copied().collect();
+        // matches in a block are shown ones: only they are marked `>`.
+        let is_match: HashSet<usize> = shown.iter().copied().collect();
         let limit = matched.get(shown.len()).copied().unwrap_or(lines.len());
         let mut blocks: Vec<(usize, usize)> = Vec::new();
         for &index in shown {
@@ -435,7 +439,7 @@ pub fn execute_grep_search(call: &ToolCall, root: &ProjectRoot) -> ToolResult {
     let (body, fit) = join_within(&out, budget, PartialLine::Keep);
     if fit != Fit::All {
         truncated.push(format!(
-            "[truncated] Output cut at {} bytes. Narrow the search, or lower `context_lines`.",
+            "[truncated] Output cut at {} bytes; not all of the matches selected for output are shown. Narrow the search, or lower `context_lines`.",
             MAX_OUTPUT_BYTES
         ));
     }
@@ -1894,5 +1898,83 @@ mod tests {
             lines(&execute_grep_search(&call, &root)),
             vec!["src/target/a.txt:1: needle", "target/a.txt:1: needle"]
         );
+    }
+
+    /// `**` does not expand into a left-out directory that a fixed name
+    /// after it names: `target/target/a.txt` would need `**` to walk into
+    /// `target/`.
+    #[test]
+    fn test_double_star_does_not_expand_into_a_named_left_out_dir() {
+        let (_tmp, root) = tree(&[
+            (".gitignore", "target/\n"),
+            ("target/a.txt", "needle\n"),
+            ("target/target/a.txt", "needle\n"),
+        ]);
+        let result = execute_glob_search(&glob_call("**/target/*.txt"), &root);
+        assert_eq!(lines(&result), vec!["target/a.txt"]);
+    }
+
+    /// When the byte limit cuts the output, its note says that not all of
+    /// the selected matches are shown; the note on the selected matches
+    /// stays as it is.
+    #[test]
+    fn test_grep_search_says_when_the_byte_limit_hides_selected_matches() {
+        let line = format!("needle {}\n", "x".repeat(2000));
+        let (_tmp, root) = tree(&[("wide.txt", &line.repeat(101))]);
+        let result = execute_grep_search(&grep_call("needle", "wide.txt"), &root);
+        let out = lines(&result);
+        let (last, rest) = out.split_last().unwrap();
+        assert_eq!(
+            last,
+            "[truncated] Output cut at 50000 bytes; not all of the matches selected for output are shown. Narrow the search, or lower `context_lines`."
+        );
+        assert!(last.len() <= CUT_NOTE_ROOM, "{}", last.len());
+        assert_eq!(
+            rest.last().unwrap(),
+            "[truncated] Showing the first 100 of 101 matches. Narrow the search with `path`, `file_pattern` or `pattern`."
+        );
+        assert!(rest.iter().filter(|l| l.starts_with("wide.txt:")).count() < 100);
+    }
+
+    /// A `.gitignore` that cannot be located (a link to itself) is reported
+    /// as a path that could not be read, and the walk goes on as if the
+    /// directory had no rules; also when it is above the walk's start.
+    #[cfg(unix)]
+    #[test]
+    fn test_search_reports_gitignore_that_cannot_be_located() {
+        use std::os::unix::fs::symlink;
+        let (tmp, root) = tree(&[
+            ("src/lib.rs", "needle\n"),
+            ("sub/a.txt", "needle\n"),
+            ("sub/deep/b.txt", "needle\n"),
+        ]);
+        symlink(".gitignore", tmp.path().join("sub/.gitignore")).unwrap();
+        let note = "[skipped] 1 path that could not be read.";
+        let result = execute_grep_search(&grep_call("needle", "."), &root);
+        assert_eq!(
+            lines(&result),
+            vec![
+                "src/lib.rs:1: needle",
+                "sub/a.txt:1: needle",
+                "sub/deep/b.txt:1: needle",
+                note,
+            ]
+        );
+        let result = execute_glob_search(&glob_call("**/*"), &root);
+        assert_eq!(
+            lines(&result),
+            vec![
+                "src",
+                "src/lib.rs",
+                "sub",
+                "sub/.gitignore",
+                "sub/a.txt",
+                "sub/deep",
+                "sub/deep/b.txt",
+                note,
+            ]
+        );
+        let result = execute_grep_search(&grep_call("needle", "sub/deep"), &root);
+        assert_eq!(lines(&result), vec!["sub/deep/b.txt:1: needle", note]);
     }
 }

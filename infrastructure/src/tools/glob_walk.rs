@@ -544,11 +544,32 @@ impl Walker<'_> {
     }
 
     /// `rules` followed by those of the `.gitignore` in the real directory
-    /// `dir`, if it has one. A file that cannot be read is reported as a
-    /// walk error.
+    /// `dir`, if it has one. A file that cannot be located (a loop of
+    /// symbolic links, an I/O error) or read is reported as a walk error.
     fn with_gitignore(&mut self, rules: &IgnoreRules, dir: &Path, depth: usize) -> IgnoreRules {
-        let Ok(located) = self.root.locate(dir, Path::new(GITIGNORE)) else {
-            return rules.clone();
+        let located = match self.root.locate(dir, Path::new(GITIGNORE)) {
+            Ok(located) => located,
+            // No rule file here: missing, outside the root, or through
+            // `.git`.
+            Err(
+                PathAccessError::NotFound | PathAccessError::OutsideRoot | PathAccessError::GitDir,
+            ) => return rules.clone(),
+            // A rule file that cannot be located is reported like one that
+            // cannot be read, and the walk goes on without its rules.
+            Err(PathAccessError::TooManyLinks) => {
+                self.todo.push(Err(WalkError {
+                    path: dir.join(GITIGNORE),
+                    error: io::Error::other("too many levels of symbolic links"),
+                }));
+                return rules.clone();
+            }
+            Err(PathAccessError::Io(error)) => {
+                self.todo.push(Err(WalkError {
+                    path: dir.join(GITIGNORE),
+                    error,
+                }));
+                return rules.clone();
+            }
         };
         if !located.metadata.is_file() || self.root.is_in_git_dir(&located.real) {
             return rules.clone();
