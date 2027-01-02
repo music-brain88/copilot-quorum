@@ -227,6 +227,7 @@ async fn review_with_sources<S: ReviewSources>(
             synthesis,
             synthesis_error,
             review_tools,
+            review_tool_names,
         }) => {
             if let Some(reason) = &synthesis_error {
                 // #405: the votes met the quorum, so the result still has
@@ -258,6 +259,7 @@ async fn review_with_sources<S: ReviewSources>(
                 quorum_met,
                 synthesis,
                 review_tools,
+                review_tool_names,
             )?;
             Ok(exit_code(approved, quorum_met))
         }
@@ -285,6 +287,7 @@ fn exit_code(approved: bool, quorum_met: bool) -> i32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_output(
     output: ReviewOutputFormat,
     pr: Option<u64>,
@@ -293,6 +296,7 @@ fn print_output(
     quorum_met: bool,
     synthesis: Option<SynthesisResult>,
     review_tools: ReviewTools,
+    review_tool_names: Vec<String>,
 ) -> Result<()> {
     match output {
         ReviewOutputFormat::Synthesis => {
@@ -312,6 +316,7 @@ fn print_output(
                 quorum_met,
                 synthesis,
                 review_tools,
+                review_tool_names,
                 timestamp,
             );
             println!("{}", serde_json::to_string_pretty(&record)?);
@@ -331,7 +336,10 @@ fn print_output(
 /// `approved` is forced to `false` and `synthesis` is omitted.
 ///
 /// `review_tools` is always emitted too (#388): `"none"` or `"read"`, the
-/// tools the voting models were given.
+/// tools the voting models were given; and with it `review_tool_names`
+/// (#402), the names of those tools in the order they were given (`[]` for
+/// `"none"`).
+#[allow(clippy::too_many_arguments)]
 fn build_json_record(
     pr: Option<u64>,
     title: Option<String>,
@@ -339,13 +347,14 @@ fn build_json_record(
     quorum_met: bool,
     synthesis: Option<SynthesisResult>,
     review_tools: ReviewTools,
+    review_tool_names: Vec<String>,
     timestamp: String,
 ) -> serde_json::Value {
     let vote_result = VoteResult::from_votes(votes);
     let target = QuorumTarget::pr_review(pr, title);
     let mut payload = QuorumResultPayload::new(QuorumTopic::PrReview, target, &vote_result)
         .with_quorum_met(quorum_met)
-        .with_review_tools(review_tools);
+        .with_review_tools(review_tools, review_tool_names);
     if let Some(synthesis) = synthesis {
         payload = payload.with_synthesis(synthesis);
     }
@@ -1271,6 +1280,16 @@ async fn fetch_pr_diff(pr: u64) -> Result<(String, Option<String>)> {
 mod tests {
     use super::*;
 
+    /// The names of the three read tools, in the order the default spec
+    /// gives them to a review vote (#402).
+    fn three_read_tool_names() -> Vec<String> {
+        vec![
+            "read_file".to_string(),
+            "glob_search".to_string(),
+            "grep_search".to_string(),
+        ]
+    }
+
     fn sample_votes() -> Vec<Vote> {
         vec![Vote::approve("claude-opus-4.5", "Looks safe")]
     }
@@ -1293,6 +1312,7 @@ mod tests {
             true,
             Some(sample_synthesis()),
             ReviewTools::None,
+            Vec::new(),
             "2026-07-04T00:00:00.000Z".to_string(),
         );
         assert!(
@@ -1311,6 +1331,7 @@ mod tests {
             true,
             Some(sample_synthesis()),
             ReviewTools::None,
+            Vec::new(),
             "2026-07-04T00:00:00.000Z".to_string(),
         );
         assert_eq!(record["target"]["pr"], 123);
@@ -1347,6 +1368,7 @@ mod tests {
             false,
             None,
             ReviewTools::None,
+            Vec::new(),
             "2026-12-27T00:00:00.000Z".to_string(),
         );
         assert_eq!(record["quorum_met"], false);
@@ -1375,6 +1397,7 @@ mod tests {
             true,
             Some(sample_synthesis()),
             ReviewTools::None,
+            Vec::new(),
             "2026-12-28T00:00:00.000Z".to_string(),
         );
         assert_eq!(record["approved"], true);
@@ -1707,6 +1730,7 @@ mod tests {
             true,
             None,
             ReviewTools::None,
+            Vec::new(),
             "2027-01-01T00:00:00.000Z".to_string(),
         );
         assert_eq!(record["quorum_met"], true);
@@ -1838,6 +1862,20 @@ mod tests {
         }
     }
 
+    /// Records the payload of every `quorum_result` event the JSONL log gets.
+    #[derive(Default)]
+    struct QuorumResultLogger {
+        payloads: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl quorum_application::ConversationLogger for QuorumResultLogger {
+        fn log(&self, event: quorum_application::ConversationEvent) {
+            if event.event_type == "quorum_result" {
+                self.payloads.lock().unwrap().push(event.payload);
+            }
+        }
+    }
+
     /// Run `review` on one review model with `review.tools` set to `tools`
     /// (left at its default when `None`), and return the exit code and the
     /// session kinds it created, votes first and the moderator last.
@@ -1845,6 +1883,16 @@ mod tests {
         tools: Option<&str>,
         test_name: &str,
     ) -> (i32, Vec<(&'static str, String)>) {
+        let (exit, kinds, _logged) = run_review_logged(tools, test_name).await;
+        (exit, kinds)
+    }
+
+    /// [`run_review_session_kinds`], also returning the `quorum_result`
+    /// payloads the JSONL log got (#402).
+    async fn run_review_logged(
+        tools: Option<&str>,
+        test_name: &str,
+    ) -> (i32, Vec<(&'static str, String)>, Vec<serde_json::Value>) {
         let diff_path = std::env::temp_dir().join(format!(
             "copilot-quorum-review-{}-{}.diff",
             std::process::id(),
@@ -1871,6 +1919,7 @@ mod tests {
         let moderator = config.models().moderator.to_string();
 
         let gateway = Arc::new(KindRecordingGateway::default());
+        let logger = Arc::new(QuorumResultLogger::default());
         let args = ReviewArgs {
             pr: None,
             diff: Some(diff_path.clone()),
@@ -1889,7 +1938,7 @@ mod tests {
             Arc::new(JsonSchemaToolConverter),
             Arc::new(LocalContextLoader::new()),
             Arc::new(Mutex::new(config)),
-            Arc::new(NoConversationLogger),
+            logger.clone(),
             Arc::new(NoScriptingEngine),
         )
         .await
@@ -1898,7 +1947,8 @@ mod tests {
 
         let kinds = gateway.kinds.lock().unwrap().clone();
         assert_eq!(kinds.last().map(|(_, m)| m.clone()), Some(moderator));
-        (exit, kinds)
+        let logged = logger.payloads.lock().unwrap().clone();
+        (exit, kinds, logged)
     }
 
     // #388: `review.tools` reaches the review through `execute_review`, and
@@ -1921,24 +1971,66 @@ mod tests {
         assert_eq!(kinds, vec!["text_only", "text_only"]);
     }
 
+    // #402: through the real tool executor and its default spec, the JSONL
+    // log of a review with read tools names the three read tools in order,
+    // and that of a review without tools names none.
+    #[tokio::test]
+    async fn run_logs_the_review_tool_names_of_the_real_tool_executor() {
+        for (tools, test_name, expected_tools, expected_names) in [
+            (
+                Some("read"),
+                "tool-names-read",
+                "read",
+                serde_json::json!(["read_file", "glob_search", "grep_search"]),
+            ),
+            (None, "tool-names-none", "none", serde_json::json!([])),
+        ] {
+            let (exit, _kinds, logged) = run_review_logged(tools, test_name).await;
+            assert_eq!(exit, EXIT_APPROVED);
+            assert_eq!(logged.len(), 1, "{:?}", logged);
+            assert_eq!(logged[0]["review_tools"], expected_tools);
+            assert_eq!(logged[0]["review_tool_names"], expected_names);
+        }
+    }
+
     // ---- `review_tools` in the JSON record (#388) ----
 
+    // #402: with the names of the tools, in the order they were given, an
+    // empty array for `none`.
     #[test]
     fn json_record_reports_review_tools() {
-        for (tools, expected) in [(ReviewTools::None, "none"), (ReviewTools::Read, "read")] {
-            let record = build_json_record(
-                Some(392),
-                None,
-                sample_votes(),
-                true,
-                Some(sample_synthesis()),
-                tools,
-                "2027-01-01T00:00:00.000Z".to_string(),
-            );
-            assert_eq!(record["review_tools"], expected);
-            assert_eq!(record["api_version"], 1);
-            // A vote without a tool report has no `tool_report` key (#396).
-            assert!(record["votes"][0].get("tool_report").is_none());
+        for (tools, names, expected, expected_names) in [
+            (ReviewTools::None, vec![], "none", serde_json::json!([])),
+            (
+                ReviewTools::Read,
+                vec![
+                    "read_file".to_string(),
+                    "list_dir".to_string(),
+                    "glob_search".to_string(),
+                    "grep_search".to_string(),
+                ],
+                "read",
+                serde_json::json!(["read_file", "list_dir", "glob_search", "grep_search"]),
+            ),
+        ] {
+            for quorum_met in [true, false] {
+                let record = build_json_record(
+                    Some(392),
+                    None,
+                    sample_votes(),
+                    quorum_met,
+                    quorum_met.then(sample_synthesis),
+                    tools,
+                    names.clone(),
+                    "2027-01-01T00:00:00.000Z".to_string(),
+                );
+                assert_eq!(record["review_tools"], expected);
+                assert_eq!(record["review_tool_names"], expected_names);
+                assert_eq!(record["quorum_met"], quorum_met);
+                assert_eq!(record["api_version"], 1);
+                // A vote without a tool report has no `tool_report` key (#396).
+                assert!(record["votes"][0].get("tool_report").is_none());
+            }
         }
     }
 
@@ -1990,6 +2082,7 @@ mod tests {
             false,
             None,
             ReviewTools::Read,
+            three_read_tool_names(),
             "2027-01-01T00:00:00.000Z".to_string(),
         );
 
@@ -2025,6 +2118,7 @@ mod tests {
                 true,
                 Some(sample_synthesis()),
                 ReviewTools::Read,
+                three_read_tool_names(),
                 "2027-01-01T00:00:00.000Z".to_string(),
             )
         };

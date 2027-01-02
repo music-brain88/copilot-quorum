@@ -1513,6 +1513,7 @@ impl SpawnContext {
                 synthesis: output.synthesis,
                 synthesis_error: output.synthesis_error,
                 review_tools: output.review_tools,
+                review_tool_names: output.review_tool_names,
             }),
             Err(e) => {
                 let _ = self.tx.send(UiEvent::ReviewError {

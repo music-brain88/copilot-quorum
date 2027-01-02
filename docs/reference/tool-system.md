@@ -143,6 +143,28 @@ Quorum Consensus によるレビューを経てから実行されます。
 
 登録手順は [How to Add Custom Tools](../how-to/add-custom-tools.md) を参照してください。
 
+### Review Vote Tools / 審査の票に渡す道具 (#402)
+
+headless `review` を道具あり（`review.tools = read`）で流すと、投票するモデルは、実行側の `ToolSpec` のうち、
+定義に審査の票に渡してよい印（`ReviewReadMark`）が付いた道具を全部、`ToolSpec` に登録した順に受け取ります。
+既定で印が付いているのは `read_file`・`glob_search`・`grep_search` の 3 つだけです。
+
+道具を審査の票に渡すには、その道具の定義を作るコードで、`ToolDefinition::with_review_read_mark()` を呼んで
+印を付けます。印は、その道具の呼び出しの記録（`votes[].tool_report`）に残す引数の一覧を、`RecordedToolArg`
+（`path`・`pattern`・`base_dir`・`file_pattern`・`offset`・`limit`）で持ちます。記録が持てない引数は名指せません。
+印は `Serialize` と `Deserialize` の対象にならないので、外から読み込んだ定義は印を持ちません。
+
+次の道具には、印を付けられません。
+
+- 危うさの水準が `High` の道具: 票のループは、渡した道具の呼び出しを、危うさの水準も HiL も見ずに実行します。
+  そこで、`review` は、印の付いた `High` の道具を見つけると、モデルを呼ぶ前に、道具の名前を書いたエラーで止まります。
+- Lua で登録した道具（`quorum.tools.register`）: 印を付ける手段がありません。Lua の道具の中身はコマンドの実行で、
+  審査の票にはコマンドを実行する道具を渡さないためです。Lua が印の付いた組み込みの道具と同じ名前を登録すると、
+  定義が置き換わって印が外れ、その道具は審査の票に渡らなくなります。
+
+印の付いた道具が 1 つも無いときも、`review` はモデルを呼ぶ前にエラーで止まり、道具なしの審査に切り替えません。
+結果の `review_tool_names` は、実際に票に渡した道具の名前を、渡した順に並べた配列です。
+
 ### Web Tools / Web ツール (`web-tools` feature)
 
 Web ツールは `web-tools` feature flag で有効化されます（CLI crate ではデフォルト有効）。

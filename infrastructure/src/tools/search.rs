@@ -9,7 +9,7 @@ use super::project_root::{
     PathAccessError, ProjectRoot, ResolvedPath, git_dir_error, outside_root_error,
 };
 use quorum_domain::tool::{
-    entities::{RiskLevel, ToolCall, ToolDefinition, ToolParameter},
+    entities::{RecordedToolArg, RiskLevel, ToolCall, ToolDefinition, ToolParameter},
     value_objects::{ToolError, ToolResult, ToolResultMetadata},
 };
 use regex::Regex;
@@ -63,6 +63,8 @@ pub fn glob_search_definition() -> ToolDefinition {
         )
         .with_type("number"),
     )
+    // A headless review vote with read tools is given glob_search (#402).
+    .with_review_read_mark(&[RecordedToolArg::Pattern, RecordedToolArg::BaseDir])
 }
 
 /// Get the tool definition for grep_search
@@ -103,6 +105,12 @@ pub fn grep_search_definition() -> ToolDefinition {
         ToolParameter::new("case_insensitive", "Perform case-insensitive search", false)
             .with_type("boolean"),
     )
+    // A headless review vote with read tools is given grep_search (#402).
+    .with_review_read_mark(&[
+        RecordedToolArg::Pattern,
+        RecordedToolArg::Path,
+        RecordedToolArg::FilePattern,
+    ])
 }
 
 /// Execute the glob_search tool.

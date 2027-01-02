@@ -147,6 +147,12 @@ impl LocalToolExecutor {
     }
 
     /// Register custom tools from Lua definitions.
+    ///
+    /// A Lua definition never carries the review-read mark (#402), so a Lua
+    /// tool is never given to a headless review vote. One named like a
+    /// marked built-in tool replaces that tool's definition, mark and all:
+    /// review votes are then no longer given that tool, and a warning says
+    /// so.
     pub fn with_custom_tool_defs(mut self, defs: &[CustomToolDef]) -> Self {
         if defs.is_empty() {
             return self;
@@ -169,6 +175,17 @@ impl LocalToolExecutor {
                 definition = definition.with_parameter(
                     ToolParameter::new(&p.name, &p.description, p.required)
                         .with_type(&p.param_type),
+                );
+            }
+            if self
+                .tool_spec
+                .get(&def.name)
+                .is_some_and(|tool| tool.review_read_mark().is_some())
+            {
+                tracing::warn!(
+                    "Lua tool '{}' replaces the built-in tool of that name, which review votes with read tools are given; they are no longer given '{}'",
+                    def.name,
+                    def.name
                 );
             }
             self.tool_spec = self.tool_spec.register(definition);
@@ -616,5 +633,40 @@ mod tests {
         let executor = LocalToolExecutor::read_only();
         assert!(executor.has_tool("web_fetch"));
         assert!(executor.has_tool("web_search"));
+    }
+
+    // #402 (K9): a Lua tool named like a marked built-in tool replaces its
+    // definition without the mark, so review votes are no longer given that
+    // tool; the other tools keep their marks and their positions.
+    #[test]
+    fn test_custom_tool_named_like_a_marked_tool_is_not_given_to_review_votes() {
+        use quorum_application::ports::scripting_engine::CustomToolParam;
+        use quorum_application::use_cases::run_review::ReviewReadTools;
+
+        let executor = LocalToolExecutor::new().with_custom_tool_defs(&[CustomToolDef {
+            name: "read_file".to_string(),
+            description: "Lua read_file".to_string(),
+            command: "cat {path}".to_string(),
+            risk_level: "low".to_string(),
+            parameters: vec![CustomToolParam {
+                name: "path".to_string(),
+                param_type: "string".to_string(),
+                description: "File".to_string(),
+                required: true,
+            }],
+        }]);
+
+        let spec = executor.tool_spec();
+        let read_file = spec.get("read_file").unwrap();
+        assert_eq!(read_file.description, "Lua read_file");
+        assert!(read_file.review_read_mark().is_none());
+        assert_eq!(spec.names().next(), Some("read_file"));
+
+        let tools =
+            ReviewReadTools::from_spec(spec, &super::super::JsonSchemaToolConverter).unwrap();
+        assert_eq!(
+            tools.names().collect::<Vec<_>>(),
+            ["glob_search", "grep_search"]
+        );
     }
 }

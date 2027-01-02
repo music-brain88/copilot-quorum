@@ -349,6 +349,75 @@ pub struct ToolDefinition {
     pub risk_level: RiskLevel,
     /// Parameter specifications
     pub parameters: Vec<ToolParameter>,
+    /// The review-read mark (#402): set only by
+    /// [`Self::with_review_read_mark`]. Never serialized nor deserialized,
+    /// so a definition read from outside never carries it.
+    #[serde(skip)]
+    review_read_mark: Option<ReviewReadMark>,
+}
+
+/// An argument that the record of a call in a review vote's tool report
+/// ([`ToolCallRecord`](crate::quorum::ToolCallRecord), #396) can keep: one
+/// variant per argument field of the record (#402).
+///
+/// A [`ReviewReadMark`] names the arguments of its tool's calls that the
+/// record keeps, so a mark cannot name an argument the record has no field
+/// for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecordedToolArg {
+    /// `path`, kept as a string
+    Path,
+    /// `pattern`, kept as a string
+    Pattern,
+    /// `base_dir`, kept as a string
+    BaseDir,
+    /// `file_pattern`, kept as a string
+    FilePattern,
+    /// `offset`, kept as an integer
+    Offset,
+    /// `limit`, kept as an integer
+    Limit,
+}
+
+impl RecordedToolArg {
+    /// The name a tool call passes the argument under, which is also the
+    /// name of its field in the record's JSON
+    pub fn name(self) -> &'static str {
+        match self {
+            RecordedToolArg::Path => "path",
+            RecordedToolArg::Pattern => "pattern",
+            RecordedToolArg::BaseDir => "base_dir",
+            RecordedToolArg::FilePattern => "file_pattern",
+            RecordedToolArg::Offset => "offset",
+            RecordedToolArg::Limit => "limit",
+        }
+    }
+}
+
+/// The mark of a read-only tool that may be given to the voting models of a
+/// headless `review` with read tools (`review.tools = read`, #402).
+///
+/// A vote is given every tool of the executor's [`ToolSpec`] that carries
+/// this mark, in the order the spec registered them. The mark also names
+/// the arguments of the tool's calls that the vote's tool report keeps, so
+/// marking a tool cannot leave them out.
+///
+/// Only code can mark a tool, by calling
+/// [`ToolDefinition::with_review_read_mark`]: the mark is not serialized,
+/// and a Lua tool (`quorum.tools.register`) has no way to carry it. The
+/// review refuses a marked tool whose risk level is
+/// [`High`](RiskLevel::High), since the vote loop runs a given tool without
+/// looking at its risk level or asking anyone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewReadMark {
+    recorded_args: Vec<RecordedToolArg>,
+}
+
+impl ReviewReadMark {
+    /// The arguments of the tool's calls that a vote's tool report keeps
+    pub fn recorded_args(&self) -> &[RecordedToolArg] {
+        &self.recorded_args
+    }
 }
 
 /// Parameter specification for a tool
@@ -375,12 +444,28 @@ impl ToolDefinition {
             description: description.into(),
             risk_level,
             parameters: Vec::new(),
+            review_read_mark: None,
         }
     }
 
     pub fn with_parameter(mut self, param: ToolParameter) -> Self {
         self.parameters.push(param);
         self
+    }
+
+    /// Mark this tool as one that a vote of a headless `review` with read
+    /// tools is given (#402), keeping `recorded_args` of each of its calls
+    /// in the vote's tool report. See [`ReviewReadMark`].
+    pub fn with_review_read_mark(mut self, recorded_args: &[RecordedToolArg]) -> Self {
+        self.review_read_mark = Some(ReviewReadMark {
+            recorded_args: recorded_args.to_vec(),
+        });
+        self
+    }
+
+    /// The review-read mark of this tool, if it has one (#402)
+    pub fn review_read_mark(&self) -> Option<&ReviewReadMark> {
+        self.review_read_mark.as_ref()
     }
 
     pub fn is_high_risk(&self) -> bool {
@@ -406,9 +491,10 @@ impl ToolParameter {
 
 /// Registry of available tools.
 ///
-/// `ToolSpec` stores [`ToolDefinition`]s keyed by canonical name. Tools are
-/// passed to the LLM via the Native Tool Use API, which enforces valid tool
-/// names — no alias resolution needed.
+/// `ToolSpec` stores [`ToolDefinition`]s by canonical name, in the order
+/// they were registered (#402): every iterator returns them in that order.
+/// Tools are passed to the LLM via the Native Tool Use API, which enforces
+/// valid tool names — no alias resolution needed.
 ///
 /// # Examples
 ///
@@ -423,48 +509,56 @@ impl ToolParameter {
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct ToolSpec {
-    tools: HashMap<String, ToolDefinition>,
+    /// In registration order; names are unique (see [`Self::register`])
+    tools: Vec<ToolDefinition>,
 }
 
 impl ToolSpec {
     pub fn new() -> Self {
-        Self {
-            tools: HashMap::new(),
-        }
+        Self { tools: Vec::new() }
     }
 
     /// Register a tool definition by its canonical name.
     ///
     /// This is the primary way to populate the tool registry. Tool definitions
     /// are typically created in the infrastructure layer and registered at startup.
+    ///
+    /// Registering a name again replaces its definition (the new one, with
+    /// its own review-read mark or none) and keeps the position of the first
+    /// registration (#402).
     pub fn register(mut self, tool: ToolDefinition) -> Self {
-        self.tools.insert(tool.name.clone(), tool);
+        match self.tools.iter_mut().find(|t| t.name == tool.name) {
+            Some(slot) => *slot = tool,
+            None => self.tools.push(tool),
+        }
         self
     }
 
     /// Get a [`ToolDefinition`] by canonical name.
     pub fn get(&self, name: &str) -> Option<&ToolDefinition> {
-        self.tools.get(name)
+        self.tools.iter().find(|t| t.name == name)
     }
 
-    /// Iterate over all registered tool definitions.
+    /// Iterate over all registered tool definitions, in registration order.
     pub fn all(&self) -> impl Iterator<Item = &ToolDefinition> {
-        self.tools.values()
+        self.tools.iter()
     }
 
-    /// Iterate over all registered canonical tool names.
+    /// Iterate over all registered canonical tool names, in registration order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.tools.keys().map(|s| s.as_str())
+        self.tools.iter().map(|t| t.name.as_str())
     }
 
-    /// Iterate over tools that require Quorum review ([`RiskLevel::High`]).
+    /// Iterate over tools that require Quorum review ([`RiskLevel::High`]),
+    /// in registration order.
     pub fn high_risk_tools(&self) -> impl Iterator<Item = &ToolDefinition> {
-        self.tools.values().filter(|t| t.is_high_risk())
+        self.tools.iter().filter(|t| t.is_high_risk())
     }
 
-    /// Iterate over tools that execute directly without review ([`RiskLevel::Low`]).
+    /// Iterate over tools that execute directly without review
+    /// ([`RiskLevel::Low`]), in registration order.
     pub fn low_risk_tools(&self) -> impl Iterator<Item = &ToolDefinition> {
-        self.tools.values().filter(|t| !t.is_high_risk())
+        self.tools.iter().filter(|t| !t.is_high_risk())
     }
 
     /// Get the number of registered tools.
@@ -637,6 +731,141 @@ mod tests {
             .register(ToolDefinition::new("a", "Tool A", RiskLevel::Low))
             .register(ToolDefinition::new("b", "Tool B", RiskLevel::High));
         assert_eq!(spec.tool_count(), 2);
+    }
+
+    /// Ten names out of alphabetical order, so a spec that forgot the
+    /// registration order is very unlikely to return them in this order.
+    const TEN_NAMES: [&str; 10] = [
+        "zeta", "alpha", "mu", "beta", "omega", "gamma", "kappa", "delta", "sigma", "epsilon",
+    ];
+
+    /// A spec of `names` in that order, every other one `High` (from the
+    /// second on), each described as "first".
+    fn spec_of(names: &[&str]) -> ToolSpec {
+        names
+            .iter()
+            .enumerate()
+            .fold(ToolSpec::new(), |spec, (i, name)| {
+                let risk = if i % 2 == 0 {
+                    RiskLevel::Low
+                } else {
+                    RiskLevel::High
+                };
+                spec.register(ToolDefinition::new(*name, "first", risk))
+            })
+    }
+
+    // #402: every iterator of the spec returns its tools in the order they
+    // were registered, not in the order of their names or of a hash.
+    #[test]
+    fn test_tool_spec_keeps_registration_order() {
+        let names = TEN_NAMES;
+        let spec = spec_of(&names);
+
+        assert_eq!(spec.names().collect::<Vec<_>>(), names);
+        assert_eq!(
+            spec.all().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            names
+        );
+        assert_eq!(
+            spec.low_risk_tools()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["zeta", "mu", "omega", "kappa", "sigma"]
+        );
+        assert_eq!(
+            spec.high_risk_tools()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "beta", "gamma", "delta", "epsilon"]
+        );
+    }
+
+    // #402: registering a name again replaces its definition and keeps the
+    // position of the first registration.
+    #[test]
+    fn test_tool_spec_register_again_replaces_in_place() {
+        let spec =
+            spec_of(&TEN_NAMES).register(ToolDefinition::new("mu", "second", RiskLevel::High));
+
+        assert_eq!(spec.tool_count(), 10);
+        assert_eq!(spec.names().collect::<Vec<_>>(), TEN_NAMES);
+        let mu = spec.get("mu").unwrap();
+        assert_eq!(mu.description, "second");
+        assert_eq!(mu.risk_level, RiskLevel::High);
+    }
+
+    // #402: a definition has no review-read mark unless the builder method
+    // gives it one, and the mark keeps the arguments it names in order.
+    #[test]
+    fn test_review_read_mark_is_given_only_by_the_builder() {
+        let plain = ToolDefinition::new("read_file", "Read file", RiskLevel::Low).with_parameter(
+            ToolParameter::new("path", "File path to read", true).with_type("path"),
+        );
+        assert!(plain.review_read_mark().is_none());
+
+        let marked = plain.with_review_read_mark(&[
+            RecordedToolArg::Path,
+            RecordedToolArg::Offset,
+            RecordedToolArg::Limit,
+        ]);
+        let mark = marked
+            .review_read_mark()
+            .expect("the builder gives the mark");
+        assert_eq!(
+            mark.recorded_args(),
+            &[
+                RecordedToolArg::Path,
+                RecordedToolArg::Offset,
+                RecordedToolArg::Limit
+            ]
+        );
+        // The rest of the definition is unchanged.
+        assert_eq!(marked.name, "read_file");
+        assert_eq!(marked.parameters.len(), 1);
+    }
+
+    // #402: the mark is neither serialized nor read back, so a definition
+    // read from outside never carries it, whatever its input says.
+    #[test]
+    fn test_review_read_mark_is_never_serialized_or_deserialized() {
+        let marked = ToolDefinition::new("read_file", "Read file", RiskLevel::Low)
+            .with_review_read_mark(&[RecordedToolArg::Path]);
+        let json = serde_json::to_value(&marked).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "name": "read_file",
+                "description": "Read file",
+                "risk_level": "low",
+                "parameters": []
+            })
+        );
+        let back: ToolDefinition = serde_json::from_value(json).unwrap();
+        assert!(back.review_read_mark().is_none());
+
+        let input = serde_json::json!({
+            "name": "run_command",
+            "description": "Run a command",
+            "risk_level": "low",
+            "parameters": [],
+            "review_read_mark": {"recorded_args": ["path"]},
+            "review_read": true
+        });
+        let read: ToolDefinition = serde_json::from_value(input).unwrap();
+        assert!(read.review_read_mark().is_none());
+    }
+
+    // #402: each argument a record can keep has the name a tool call passes
+    // it under.
+    #[test]
+    fn test_recorded_tool_arg_names() {
+        assert_eq!(RecordedToolArg::Path.name(), "path");
+        assert_eq!(RecordedToolArg::Pattern.name(), "pattern");
+        assert_eq!(RecordedToolArg::BaseDir.name(), "base_dir");
+        assert_eq!(RecordedToolArg::FilePattern.name(), "file_pattern");
+        assert_eq!(RecordedToolArg::Offset.name(), "offset");
+        assert_eq!(RecordedToolArg::Limit.name(), "limit");
     }
 
     // ==================== classify_command_risk Tests ====================

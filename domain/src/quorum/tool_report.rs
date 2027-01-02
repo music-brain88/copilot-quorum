@@ -17,7 +17,7 @@
 //! 持つ値だけから作り、モデルの文は読まない。道具なしの票には記録が無く、
 //! 欄ごと省かれる。
 
-use crate::tool::entities::ToolCall;
+use crate::tool::entities::{RecordedToolArg, ToolCall};
 use serde::{Deserialize, Serialize};
 
 /// How the tool loop of a vote with read tools ended
@@ -72,7 +72,8 @@ impl ToolCallStatus {
 /// Each argument is the value the model passed, unchanged; it is omitted when
 /// the model did not pass it, or passed a value of another type than the one
 /// the tool reads it as. Which arguments a call keeps depends only on the
-/// tool's name, not on its status.
+/// tool's name (the arguments the review-read mark of the tool with that
+/// name names, #402), not on its status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCallRecord {
     /// The tool name the model called
@@ -114,21 +115,21 @@ impl ToolCallRecord {
         }
     }
 
-    /// Copy the argument `name` of `call` into this record, in the type the
-    /// read tools read it with: `path`, `pattern`, `base_dir` and
-    /// `file_pattern` as strings, `offset` and `limit` as integers. A value of
-    /// another type is left out. Any other name is ignored: this record has
-    /// no field for it.
-    pub fn with_arg_of(mut self, call: &ToolCall, name: &str) -> Self {
+    /// Copy the argument `arg` of `call` into its field of this record, in
+    /// the type the read tools read it with: `path`, `pattern`, `base_dir`
+    /// and `file_pattern` as strings, `offset` and `limit` as integers. A
+    /// value of another type is left out. Each [`RecordedToolArg`] has its
+    /// field, and an argument without a field cannot be named (#402).
+    pub fn with_arg_of(mut self, call: &ToolCall, arg: RecordedToolArg) -> Self {
+        let name = arg.name();
         let string = || call.get_string(name).map(str::to_string);
-        match name {
-            "path" => self.path = string(),
-            "pattern" => self.pattern = string(),
-            "base_dir" => self.base_dir = string(),
-            "file_pattern" => self.file_pattern = string(),
-            "offset" => self.offset = call.get_i64(name),
-            "limit" => self.limit = call.get_i64(name),
-            _ => {}
+        match arg {
+            RecordedToolArg::Path => self.path = string(),
+            RecordedToolArg::Pattern => self.pattern = string(),
+            RecordedToolArg::BaseDir => self.base_dir = string(),
+            RecordedToolArg::FilePattern => self.file_pattern = string(),
+            RecordedToolArg::Offset => self.offset = call.get_i64(name),
+            RecordedToolArg::Limit => self.limit = call.get_i64(name),
         }
         self
     }
@@ -202,6 +203,7 @@ impl VoteToolReport {
 mod tests {
     use super::*;
     use crate::quorum::vote::Vote;
+    use crate::tool::entities::RecordedToolArg as Arg;
 
     fn record(tool: &str, status: ToolCallStatus) -> ToolCallRecord {
         ToolCallRecord::new(tool, status)
@@ -222,13 +224,13 @@ mod tests {
             .with_arg("limit", 50i64);
         let calls = vec![
             record("grep_search", ToolCallStatus::Ok)
-                .with_arg_of(&grep, "pattern")
-                .with_arg_of(&grep, "path")
-                .with_arg_of(&grep, "file_pattern"),
+                .with_arg_of(&grep, Arg::Pattern)
+                .with_arg_of(&grep, Arg::Path)
+                .with_arg_of(&grep, Arg::FilePattern),
             record("read_file", ToolCallStatus::Ok)
-                .with_arg_of(&read, "path")
-                .with_arg_of(&read, "offset")
-                .with_arg_of(&read, "limit"),
+                .with_arg_of(&read, Arg::Path)
+                .with_arg_of(&read, Arg::Offset)
+                .with_arg_of(&read, Arg::Limit),
             record("read_file", ToolCallStatus::Error),
             record("run_command", ToolCallStatus::NotAvailable),
             record("glob_search", ToolCallStatus::AfterLimit),
@@ -297,8 +299,9 @@ mod tests {
     }
 
     // An argument of another type than the one the tool reads it as, or one
-    // the model did not pass, is left out; a name the record has no field
-    // for is ignored.
+    // the model did not pass, is left out. An argument the record has no
+    // field for (`max_results` here) cannot be named at all: `RecordedToolArg`
+    // has no variant for it (#402).
     #[test]
     fn test_with_arg_of_keeps_only_values_of_the_tool_type() {
         let call = ToolCall::new("read_file")
@@ -307,11 +310,10 @@ mod tests {
             .with_arg("limit", 2.5)
             .with_arg("max_results", 5i64);
         let record = record("read_file", ToolCallStatus::Ok)
-            .with_arg_of(&call, "path")
-            .with_arg_of(&call, "offset")
-            .with_arg_of(&call, "limit")
-            .with_arg_of(&call, "pattern")
-            .with_arg_of(&call, "max_results");
+            .with_arg_of(&call, Arg::Path)
+            .with_arg_of(&call, Arg::Offset)
+            .with_arg_of(&call, Arg::Limit)
+            .with_arg_of(&call, Arg::Pattern);
         assert_eq!(record, ToolCallRecord::new("read_file", ToolCallStatus::Ok));
         assert_eq!(
             serde_json::to_value(&record).unwrap(),
@@ -348,9 +350,9 @@ mod tests {
                         .with_arg("offset", 120i64)
                         .with_arg("limit", 80i64);
                     record("read_file", ToolCallStatus::Ok)
-                        .with_arg_of(&call, "path")
-                        .with_arg_of(&call, "offset")
-                        .with_arg_of(&call, "limit")
+                        .with_arg_of(&call, Arg::Path)
+                        .with_arg_of(&call, Arg::Offset)
+                        .with_arg_of(&call, Arg::Limit)
                 }
                 1 => {
                     let call = ToolCall::new("grep_search")
@@ -358,17 +360,17 @@ mod tests {
                         .with_arg("path", "application/src")
                         .with_arg("file_pattern", "*.rs");
                     record("grep_search", ToolCallStatus::Ok)
-                        .with_arg_of(&call, "pattern")
-                        .with_arg_of(&call, "path")
-                        .with_arg_of(&call, "file_pattern")
+                        .with_arg_of(&call, Arg::Pattern)
+                        .with_arg_of(&call, Arg::Path)
+                        .with_arg_of(&call, Arg::FilePattern)
                 }
                 _ => {
                     let call = ToolCall::new("glob_search")
                         .with_arg("pattern", "**/*.rs")
                         .with_arg("base_dir", "domain/src/quorum");
                     record("glob_search", ToolCallStatus::Ok)
-                        .with_arg_of(&call, "pattern")
-                        .with_arg_of(&call, "base_dir")
+                        .with_arg_of(&call, Arg::Pattern)
+                        .with_arg_of(&call, Arg::BaseDir)
                 }
             };
             calls.push(record);

@@ -8,7 +8,8 @@
 //! Tools (#388): by default (`review.tools = none`) each vote is one request
 //! in a text-only session that sees only the review material. With
 //! `review.tools = read`, each voting model may first read the repository
-//! with quorum's own read-only tools (`read_file`, `glob_search`,
+//! with the read-only tools of the executor that carry the review-read mark
+//! ([`ReviewReadTools`], #402; by default `read_file`, `glob_search` and
 //! `grep_search`) in a session that may use only those tools, and gets
 //! [`ReviewPromptTemplate::review_tools_system`] instead of `review_system`;
 //! see [`read_tools`] for the tool loop and what happens at its turn limit.
@@ -59,7 +60,7 @@ mod read_tools;
 
 pub use read_tools::{
     CUT_OFF_NOTE, DEFAULT_REVIEW_MAX_TOOL_TURNS, MAX_CALLS_AFTER_LIMIT, NO_FINAL_ANSWER_NOTE,
-    RECORDED_TOOL_ARGS, REVIEW_READ_TOOLS, TOOL_LIMIT_NOTE,
+    ReviewReadTools, TOOL_LIMIT_NOTE,
 };
 
 use super::run_agent::review::query_model_for_review;
@@ -73,7 +74,7 @@ use quorum_domain::quorum::{
     VoteToolReport, parse_review_verdict,
 };
 use quorum_domain::{Model, ModelConfig, ReviewPromptTemplate, SynthesisResult};
-use read_tools::{not_final_reasoning, query_model_for_review_with_read_tools, read_tools_schema};
+use read_tools::{not_final_reasoning, query_model_for_review_with_read_tools};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -141,9 +142,20 @@ pub enum RunReviewError {
         "review.tools = read needs the tool executor and tool schema, but the review was built without them"
     )]
     ReadToolsNotWired,
-    /// `review.tools = read` needs a tool the tool executor does not have.
-    #[error("review.tools = read needs the tool '{0}', which is not registered")]
-    ReadToolMissing(String),
+    /// `review.tools = read`, but no tool of the tool executor carries the
+    /// review-read mark (#402): the review does not fall back to one
+    /// without tools.
+    #[error(
+        "review.tools = read needs at least one tool marked for review votes, but the tool executor has none"
+    )]
+    NoReviewReadTools,
+    /// `review.tools = read`, and a tool that carries the review-read mark
+    /// has the risk level `high` (#402): the vote loop would run it without
+    /// looking at its risk level or asking anyone.
+    #[error(
+        "review.tools = read cannot give the voting models the tool '{0}': it is marked for review votes, but its risk level is high"
+    )]
+    HighRiskReviewReadTool(String),
 }
 
 /// Input for the RunReview use case
@@ -212,7 +224,7 @@ impl RunReviewInput {
 /// What a vote with read tools needs, shared by the vote tasks.
 struct ReadToolsVote {
     tool_executor: Arc<dyn ToolExecutorPort>,
-    tools: Vec<serde_json::Value>,
+    tools: ReviewReadTools,
     system_prompt: String,
     max_tool_turns: usize,
 }
@@ -282,6 +294,10 @@ pub struct RunReviewOutput {
     pub synthesis_error: Option<String>,
     /// The tools the voting models were given (`RunReviewInput::tools`, #388)
     pub review_tools: ReviewTools,
+    /// The names of the tools the voting models were given, in the order
+    /// they were given ([`ReviewReadTools::names`]); empty with
+    /// `review.tools = none` (#402)
+    pub review_tool_names: Vec<String>,
 }
 
 /// Use case for running a headless PR/diff review
@@ -331,7 +347,9 @@ impl RunReviewUseCase {
 
     /// How the vote tasks of `input` query their model. Fails, before any
     /// model is queried, when `review.tools = read` cannot be honoured: a
-    /// review with read tools never falls back to one without them.
+    /// review with read tools never falls back to one without them. The
+    /// tools of a vote with read tools are built here, once per review
+    /// ([`ReviewReadTools::from_spec`], #402).
     fn vote_path(&self, input: &RunReviewInput) -> Result<VotePath, RunReviewError> {
         match input.tools {
             ReviewTools::None => Ok(VotePath::TextOnly),
@@ -341,12 +359,14 @@ impl RunReviewUseCase {
                 else {
                     return Err(RunReviewError::ReadToolsNotWired);
                 };
-                let tools = read_tools_schema(tool_executor.as_ref(), tool_schema.as_ref())
-                    .map_err(|name| RunReviewError::ReadToolMissing(name.to_string()))?;
+                let tools =
+                    ReviewReadTools::from_spec(tool_executor.tool_spec(), tool_schema.as_ref())?;
+                let names: Vec<&str> = tools.names().collect();
+                let system_prompt = ReviewPromptTemplate::review_tools_system(&names);
                 Ok(VotePath::ReadTools(Arc::new(ReadToolsVote {
                     tool_executor: Arc::clone(tool_executor),
                     tools,
-                    system_prompt: ReviewPromptTemplate::review_tools_system(),
+                    system_prompt,
                     max_tool_turns: input.max_tool_turns,
                 })))
             }
@@ -381,6 +401,12 @@ impl RunReviewUseCase {
             return Err(RunReviewError::NoModels);
         }
         let vote_path = self.vote_path(&input)?;
+        // The names the result reports (#402): the tools the votes are
+        // given, from the same list as their schemas.
+        let review_tool_names: Vec<String> = match &vote_path {
+            VotePath::TextOnly => Vec::new(),
+            VotePath::ReadTools(read) => read.tools.names().map(str::to_string).collect(),
+        };
         if models.len() < input.models.review.len() {
             warn!(
                 "models.review lists duplicate models; each distinct model is queried and counted once ({} of {})",
@@ -625,7 +651,7 @@ impl RunReviewUseCase {
                 .publish(AppEvent::QuorumResult(Box::new(
                     QuorumResultPayload::new(QuorumTopic::PrReview, None, &vote_result)
                         .with_quorum_met(false)
-                        .with_review_tools(input.tools),
+                        .with_review_tools(input.tools, review_tool_names.clone()),
                 )));
             return Ok(RunReviewOutput {
                 approved: false,
@@ -634,6 +660,7 @@ impl RunReviewUseCase {
                 synthesis: None,
                 synthesis_error: None,
                 review_tools: input.tools,
+                review_tool_names,
             });
         }
 
@@ -676,7 +703,7 @@ impl RunReviewUseCase {
 
         let mut payload = QuorumResultPayload::new(QuorumTopic::PrReview, None, &vote_result)
             .with_quorum_met(true)
-            .with_review_tools(input.tools);
+            .with_review_tools(input.tools, review_tool_names.clone());
         if let Some(synthesis) = &synthesis {
             payload = payload.with_synthesis(synthesis.clone());
         }
@@ -690,6 +717,7 @@ impl RunReviewUseCase {
             synthesis,
             synthesis_error,
             review_tools: input.tools,
+            review_tool_names,
         })
     }
 
@@ -1276,8 +1304,10 @@ mod tests {
         assert_eq!(payload.votes.len(), 2);
         assert!(payload.synthesis.is_none());
         // #388: a review without tools says so too, below its quorum floor
-        // included.
+        // included; #402: and it names no tool.
         assert_eq!(payload.review_tools, Some(ReviewTools::None));
+        assert!(output.review_tool_names.is_empty());
+        assert_eq!(payload.review_tool_names, Some(Vec::new()));
     }
 
     #[tokio::test]
@@ -1325,6 +1355,9 @@ mod tests {
         assert!(payload.synthesis.is_some());
         assert_eq!(payload.quorum_met, Some(true));
         assert_eq!(payload.review_tools, Some(ReviewTools::None));
+        // #402: a review without tools names no tool.
+        assert!(output.review_tool_names.is_empty());
+        assert_eq!(payload.review_tool_names, Some(Vec::new()));
     }
 
     // ==================== No-verdict votes (#340) ====================
@@ -1599,7 +1632,9 @@ mod tests {
     use crate::ports::llm_gateway::ToolResultMessage;
     use quorum_domain::quorum::{ToolCallRecord, ToolCallStatus, VoteEnding, VoteVerdict};
     use quorum_domain::session::response::{ContentBlock, LlmResponse, StopReason};
-    use quorum_domain::tool::entities::{RiskLevel, ToolCall, ToolDefinition, ToolSpec};
+    use quorum_domain::tool::entities::{
+        RecordedToolArg, RecordedToolArg as Arg, RiskLevel, ToolCall, ToolDefinition, ToolSpec,
+    };
     use quorum_domain::tool::value_objects::{ToolError, ToolResult};
 
     /// What a [`ToolScriptedSession`] saw.
@@ -1711,9 +1746,34 @@ mod tests {
         }
     }
 
-    /// A tool executor whose spec holds `names` and which records the calls
-    /// it executes. A call whose `path` argument is one of `failing_paths`
-    /// fails; every other call succeeds.
+    /// A `Low` test tool named `name`, without the review-read mark: a
+    /// review vote is not given it (#402).
+    fn unmarked(name: &str) -> ToolDefinition {
+        ToolDefinition::new(name, "test tool", RiskLevel::Low)
+    }
+
+    /// A `Low` test tool named `name` with the review-read mark, which
+    /// names `recorded_args` (#402).
+    fn marked(name: &str, recorded_args: &[RecordedToolArg]) -> ToolDefinition {
+        unmarked(name).with_review_read_mark(recorded_args)
+    }
+
+    /// One of the three read tools, marked with the arguments the real one
+    /// records (`file::read_file_definition()` and
+    /// `search::{glob,grep}_search_definition()` in infrastructure).
+    fn read_tool(name: &str) -> ToolDefinition {
+        let recorded_args: &[RecordedToolArg] = match name {
+            "read_file" => &[Arg::Path, Arg::Offset, Arg::Limit],
+            "glob_search" => &[Arg::Pattern, Arg::BaseDir],
+            "grep_search" => &[Arg::Pattern, Arg::Path, Arg::FilePattern],
+            other => panic!("{} is not one of the three read tools", other),
+        };
+        marked(name, recorded_args)
+    }
+
+    /// A tool executor whose spec holds the given definitions and which
+    /// records the calls it executes. A call whose `path` argument is one
+    /// of `failing_paths` fails; every other call succeeds.
     struct RecordingToolExecutor {
         spec: ToolSpec,
         executed: Mutex<Vec<String>>,
@@ -1721,15 +1781,21 @@ mod tests {
     }
 
     impl RecordingToolExecutor {
-        fn with_tools(names: &[&str]) -> Self {
-            let spec = names.iter().fold(ToolSpec::new(), |spec, name| {
-                spec.register(ToolDefinition::new(*name, "test tool", RiskLevel::Low))
-            });
+        /// An executor whose spec registers `definitions` in their order.
+        fn with_definitions(definitions: Vec<ToolDefinition>) -> Self {
+            let spec = definitions
+                .into_iter()
+                .fold(ToolSpec::new(), ToolSpec::register);
             Self {
                 spec,
                 executed: Mutex::new(Vec::new()),
                 failing_paths: Vec::new(),
             }
+        }
+
+        /// An executor whose spec holds `names`, none of them marked.
+        fn with_tools(names: &[&str]) -> Self {
+            Self::with_definitions(names.iter().map(|name| unmarked(name)).collect())
         }
 
         /// Make a call whose `path` argument is `path` fail.
@@ -1738,15 +1804,16 @@ mod tests {
             self
         }
 
-        /// The three read tools, plus tools a review must not pass or run.
+        /// The three read tools, marked, plus unmarked tools a review must
+        /// not pass or run.
         fn with_read_tools_and_more() -> Self {
-            Self::with_tools(&[
-                "read_file",
-                "glob_search",
-                "grep_search",
-                "run_command",
-                "write_file",
-                "web_fetch",
+            Self::with_definitions(vec![
+                read_tool("read_file"),
+                read_tool("glob_search"),
+                read_tool("grep_search"),
+                unmarked("run_command"),
+                unmarked("write_file"),
+                unmarked("web_fetch"),
             ])
         }
 
@@ -1852,7 +1919,8 @@ mod tests {
     }
 
     // #388: a review with read tools publishes `review_tools = read` and
-    // returns it in its output.
+    // returns it in its output; #402: with the names of the tools the vote
+    // session was given, in the order it was given them.
     #[tokio::test]
     async fn test_review_tools_read_published_in_quorum_result() {
         struct RecordingPublisher {
@@ -1864,7 +1932,7 @@ mod tests {
             }
         }
 
-        let (session, _log) = ToolScriptedSession::new(
+        let (session, log) = ToolScriptedSession::new(
             Model::Gpt53Codex,
             vec![LlmResponse::from_text("Looks safe.\n\nVERDICT: APPROVE")],
         );
@@ -1893,6 +1961,9 @@ mod tests {
             .unwrap();
         assert!(output.approved);
         assert_eq!(output.review_tools, ReviewTools::Read);
+        let given = log.lock().unwrap().tool_names.clone();
+        assert_eq!(given, vec!["read_file", "glob_search", "grep_search"]);
+        assert_eq!(output.review_tool_names, given);
 
         let events = publisher.events.lock().unwrap();
         assert_eq!(events.len(), 1);
@@ -1900,6 +1971,7 @@ mod tests {
             panic!("expected QuorumResult, got {:?}", events[0]);
         };
         assert_eq!(payload.review_tools, Some(ReviewTools::Read));
+        assert_eq!(payload.review_tool_names, Some(given));
         // The published vote carries its tool report (#396), so the JSONL log
         // and Lua `votes_json` get it too.
         let report = payload.votes[0]
@@ -1985,7 +2057,11 @@ mod tests {
             vec![
                 (
                     Model::Gpt53Codex,
-                    ReviewPromptTemplate::review_tools_system()
+                    ReviewPromptTemplate::review_tools_system(&[
+                        "read_file",
+                        "glob_search",
+                        "grep_search"
+                    ])
                 ),
                 (
                     Model::ClaudeSonnet45,
@@ -2274,34 +2350,22 @@ mod tests {
 
     /// A record of a call to `tool` with `status` and the string arguments
     /// `args`.
-    fn record(tool: &str, status: ToolCallStatus, args: &[(&str, &str)]) -> ToolCallRecord {
-        let call = args
-            .iter()
-            .fold(ToolCall::new(tool), |call, (name, value)| {
-                call.with_arg(*name, *value)
-            });
+    fn record(
+        tool: &str,
+        status: ToolCallStatus,
+        args: &[(RecordedToolArg, &str)],
+    ) -> ToolCallRecord {
+        let call = args.iter().fold(ToolCall::new(tool), |call, (arg, value)| {
+            call.with_arg(arg.name(), *value)
+        });
         args.iter()
-            .fold(ToolCallRecord::new(tool, status), |record, (name, _)| {
-                record.with_arg_of(&call, name)
+            .fold(ToolCallRecord::new(tool, status), |record, (arg, _)| {
+                record.with_arg_of(&call, *arg)
             })
     }
 
-    // Every read tool a vote gets has its arguments named in
-    // RECORDED_TOOL_ARGS: a tool added to REVIEW_READ_TOOLS without an entry
-    // would be recorded without any argument.
-    #[test]
-    fn test_recorded_tool_args_name_every_review_read_tool() {
-        for tool in REVIEW_READ_TOOLS {
-            assert!(
-                RECORDED_TOOL_ARGS.iter().any(|(name, _)| *name == tool),
-                "{} has no entry in RECORDED_TOOL_ARGS",
-                tool
-            );
-        }
-    }
-
     // The report lists the calls in the order the model made them, with the
-    // arguments RECORDED_TOOL_ARGS names for each tool and no other.
+    // arguments the mark of each tool names and no other (#402).
     #[tokio::test]
     async fn test_tool_report_records_calls_in_order_with_their_arguments() {
         let (output, _gateway, executor, _log) = run_read_tools_review(
@@ -2372,9 +2436,9 @@ mod tests {
                     "grep_search",
                     ToolCallStatus::Ok,
                     &[
-                        ("pattern", "fn collect_files"),
-                        ("path", "infrastructure"),
-                        ("file_pattern", "*.rs"),
+                        (Arg::Pattern, "fn collect_files"),
+                        (Arg::Path, "infrastructure"),
+                        (Arg::FilePattern, "*.rs"),
                     ],
                 ),
                 ToolCallRecord {
@@ -2386,12 +2450,12 @@ mod tests {
                 record(
                     "glob_search",
                     ToolCallStatus::Ok,
-                    &[("pattern", "**/*.rs"), ("base_dir", "domain")],
+                    &[(Arg::Pattern, "**/*.rs"), (Arg::BaseDir, "domain")],
                 ),
                 record(
                     "read_file",
                     ToolCallStatus::Ok,
-                    &[("path", "domain/src/lib.rs")],
+                    &[(Arg::Path, "domain/src/lib.rs")],
                 ),
             ]
         );
@@ -2455,9 +2519,13 @@ mod tests {
                 record(
                     "read_file",
                     ToolCallStatus::Error,
-                    &[("path", "no/such/file.rs")],
+                    &[(Arg::Path, "no/such/file.rs")],
                 ),
-                record("read_file", ToolCallStatus::Ok, &[("path", "src/lib.rs")]),
+                record(
+                    "read_file",
+                    ToolCallStatus::Ok,
+                    &[(Arg::Path, "src/lib.rs")]
+                ),
             ]
         );
     }
@@ -2503,11 +2571,11 @@ mod tests {
         assert_eq!(
             report.calls(),
             &[
-                record("read_file", ToolCallStatus::Ok, &[("path", "a.rs")]),
+                record("read_file", ToolCallStatus::Ok, &[(Arg::Path, "a.rs")]),
                 record(
                     "grep_search",
                     ToolCallStatus::AfterLimit,
-                    &[("pattern", "todo"), ("path", "src")],
+                    &[(Arg::Pattern, "todo"), (Arg::Path, "src")],
                 ),
                 ToolCallRecord::new("run_command", ToolCallStatus::AfterLimit),
             ]
@@ -2546,7 +2614,7 @@ mod tests {
             report.calls(),
             &[
                 ToolCallRecord::new("run_command", ToolCallStatus::NotAvailable),
-                record("read_file", ToolCallStatus::Ok, &[("path", "a.rs")]),
+                record("read_file", ToolCallStatus::Ok, &[(Arg::Path, "a.rs")]),
             ]
         );
         let json = serde_json::to_value(&output.votes[0]).unwrap();
@@ -2589,7 +2657,7 @@ mod tests {
         assert_eq!(report.calls().len(), 1 + MAX_CALLS_AFTER_LIMIT);
         assert_eq!(
             report.calls()[0],
-            record("read_file", ToolCallStatus::Ok, &[("path", "a.rs")])
+            record("read_file", ToolCallStatus::Ok, &[(Arg::Path, "a.rs")])
         );
         assert!(
             report.calls()[1..]
@@ -2626,7 +2694,11 @@ mod tests {
         assert_eq!(counts(report), (1, 0, 0));
         assert_eq!(
             report.calls(),
-            &[record("read_file", ToolCallStatus::Ok, &[("path", "a.rs")])]
+            &[record(
+                "read_file",
+                ToolCallStatus::Ok,
+                &[(Arg::Path, "a.rs")]
+            )]
         );
     }
 
@@ -2659,7 +2731,7 @@ mod tests {
         assert_eq!(
             report.calls(),
             &[
-                record("read_file", ToolCallStatus::Ok, &[("path", "a.rs")]),
+                record("read_file", ToolCallStatus::Ok, &[(Arg::Path, "a.rs")]),
                 ToolCallRecord::new("run_command", ToolCallStatus::NotAvailable),
             ]
         );
@@ -2701,16 +2773,14 @@ mod tests {
         assert!(gateway.kinds().is_empty());
     }
 
-    #[tokio::test]
-    async fn test_review_tools_read_with_missing_read_tool_is_an_error() {
+    /// Run a review of one model with `review.tools = read` on `executor`,
+    /// expecting it to fail, and return the error and the gateway.
+    async fn read_tools_review_error(
+        executor: RecordingToolExecutor,
+    ) -> (RunReviewError, Arc<ScriptedGateway>) {
         let gateway = Arc::new(ScriptedGateway::new(vec![]));
-        let executor = Arc::new(RecordingToolExecutor::with_tools(&[
-            "read_file",
-            "glob_search",
-            "run_command",
-        ]));
-        let use_case =
-            RunReviewUseCase::new(gateway.clone()).with_tools(executor, Arc::new(NameOnlySchema));
+        let use_case = RunReviewUseCase::new(gateway.clone())
+            .with_tools(Arc::new(executor), Arc::new(NameOnlySchema));
         let input = RunReviewInput::new(
             "diff --git a b",
             model_config(vec![Model::Gpt53Codex], Model::ClaudeSonnet45),
@@ -2721,12 +2791,273 @@ mod tests {
             .execute(input, &crate::ports::agent_progress::NoAgentProgress)
             .await
             .unwrap_err();
+        (err, gateway)
+    }
+
+    // #402 (K5): an executor with no marked tool fails the review before any
+    // session is made, even when it has tools named like the read tools: the
+    // review never falls back to one without tools.
+    #[tokio::test]
+    async fn test_review_tools_read_without_a_marked_tool_is_an_error() {
+        let (err, gateway) = read_tools_review_error(RecordingToolExecutor::with_tools(&[
+            "read_file",
+            "glob_search",
+            "grep_search",
+            "run_command",
+        ]))
+        .await;
+
+        assert!(matches!(err, RunReviewError::NoReviewReadTools), "{err}");
+        assert!(gateway.kinds().is_empty());
+    }
+
+    // #402 (K6): a marked tool whose risk level is `High` fails the review
+    // before any session is made, and the error names it: the vote loop runs
+    // a given tool without looking at its risk level or asking anyone.
+    #[tokio::test]
+    async fn test_review_tools_read_with_a_marked_high_risk_tool_is_an_error() {
+        let (err, gateway) =
+            read_tools_review_error(RecordingToolExecutor::with_definitions(vec![
+                read_tool("read_file"),
+                ToolDefinition::new("run_command", "test tool", RiskLevel::High)
+                    .with_review_read_mark(&[]),
+                read_tool("glob_search"),
+                read_tool("grep_search"),
+            ]))
+            .await;
 
         assert!(
-            matches!(&err, RunReviewError::ReadToolMissing(name) if name == "grep_search"),
+            matches!(&err, RunReviewError::HighRiskReviewReadTool(name) if name == "run_command"),
             "{err}"
         );
+        assert!(err.to_string().contains("'run_command'"), "{err}");
         assert!(gateway.kinds().is_empty());
+    }
+
+    // #402: a marked tool added to the executor reaches the vote without any
+    // change to the review: its schema is passed in the order the spec
+    // registered it, the sentence of the system prompt names it, a call to
+    // it runs, its record keeps the arguments its mark names, and the output
+    // names all four tools.
+    #[tokio::test]
+    async fn test_review_tools_read_gives_the_vote_a_marked_tool_added_to_the_executor() {
+        let executor = RecordingToolExecutor::with_definitions(vec![
+            read_tool("read_file"),
+            marked("list_dir", &[Arg::Path]),
+            unmarked("run_command"),
+            read_tool("glob_search"),
+            read_tool("grep_search"),
+        ]);
+        let (output, gateway, executor, log) = run_read_tools_review_with(
+            vec![
+                tool_use_with_args(
+                    None,
+                    &[(
+                        "c1",
+                        "list_dir",
+                        serde_json::json!({"path": "src", "depth": 2}),
+                    )],
+                ),
+                LlmResponse::from_text("Listed src.\n\nVERDICT: APPROVE"),
+            ],
+            DEFAULT_REVIEW_MAX_TOOL_TURNS,
+            executor,
+        )
+        .await;
+
+        let four = ["read_file", "list_dir", "glob_search", "grep_search"];
+        assert!(output.approved);
+        assert_eq!(log.lock().unwrap().tool_names, four);
+        assert_eq!(executor.executed(), vec!["list_dir"]);
+        assert_eq!(
+            tool_report(&output).calls(),
+            &[record(
+                "list_dir",
+                ToolCallStatus::Ok,
+                &[(Arg::Path, "src")]
+            )]
+        );
+        assert_eq!(output.review_tool_names, four);
+        assert_eq!(
+            gateway.system_prompts.lock().unwrap()[0],
+            (
+                Model::Gpt53Codex,
+                ReviewPromptTemplate::review_tools_system(&four)
+            )
+        );
+    }
+
+    // #402: what a vote is given is decided by the marks, not by the names:
+    // a tool the executor has without the mark is neither passed nor run,
+    // even when it is named like a read tool, and its call is recorded as
+    // `not_available` without any argument.
+    #[tokio::test]
+    async fn test_read_tools_vote_refuses_a_tool_without_the_mark() {
+        let executor = RecordingToolExecutor::with_definitions(vec![
+            unmarked("read_file"),
+            read_tool("glob_search"),
+            read_tool("grep_search"),
+        ]);
+        let (output, _gateway, executor, log) = run_read_tools_review_with(
+            vec![
+                tool_use_with_args(
+                    None,
+                    &[(
+                        "c1",
+                        "read_file",
+                        serde_json::json!({"path": "a.rs", "offset": 3}),
+                    )],
+                ),
+                LlmResponse::from_text("Fine.\n\nVERDICT: APPROVE"),
+            ],
+            DEFAULT_REVIEW_MAX_TOOL_TURNS,
+            executor,
+        )
+        .await;
+
+        assert!(output.approved);
+        assert!(executor.executed().is_empty());
+        let log = log.lock().unwrap();
+        assert_eq!(log.tool_names, vec!["glob_search", "grep_search"]);
+        let refused = &log.results[0][0];
+        assert!(refused.is_error);
+        assert_eq!(
+            refused.output,
+            "Tool 'read_file' is not available in this review."
+        );
+        assert_eq!(
+            tool_report(&output).calls(),
+            &[ToolCallRecord::new(
+                "read_file",
+                ToolCallStatus::NotAvailable
+            )]
+        );
+        assert_eq!(output.review_tool_names, vec!["glob_search", "grep_search"]);
+    }
+
+    // #402: the arguments a mark can name and the argument fields of a
+    // record are one to one: a call to a tool marked with every
+    // `RecordedToolArg` fills every argument field of its record, each under
+    // the name of its variant.
+    #[tokio::test]
+    async fn test_tool_report_fills_every_argument_field_for_a_tool_marked_with_every_arg() {
+        let every_arg = [
+            Arg::Path,
+            Arg::Pattern,
+            Arg::BaseDir,
+            Arg::FilePattern,
+            Arg::Offset,
+            Arg::Limit,
+        ];
+        // Fails to compile when a variant is added, as a reminder to list
+        // it in `every_arg`.
+        for arg in every_arg {
+            match arg {
+                Arg::Path
+                | Arg::Pattern
+                | Arg::BaseDir
+                | Arg::FilePattern
+                | Arg::Offset
+                | Arg::Limit => {}
+            }
+        }
+        let executor =
+            RecordingToolExecutor::with_definitions(vec![marked("read_everything", &every_arg)]);
+        let (output, _gateway, executor, _log) = run_read_tools_review_with(
+            vec![
+                tool_use_with_args(
+                    None,
+                    &[(
+                        "c1",
+                        "read_everything",
+                        serde_json::json!({
+                            "path": "a.rs",
+                            "pattern": "fn main",
+                            "base_dir": "src",
+                            "file_pattern": "*.rs",
+                            "offset": 3,
+                            "limit": 4
+                        }),
+                    )],
+                ),
+                LlmResponse::from_text("Fine.\n\nVERDICT: APPROVE"),
+            ],
+            DEFAULT_REVIEW_MAX_TOOL_TURNS,
+            executor,
+        )
+        .await;
+
+        assert_eq!(executor.executed(), vec!["read_everything"]);
+        let calls = tool_report(&output).calls();
+        assert_eq!(calls.len(), 1);
+        // Names every field: fails to compile when a field is added to the
+        // record, as a reminder to add its variant.
+        let ToolCallRecord {
+            tool,
+            path,
+            pattern,
+            base_dir,
+            file_pattern,
+            offset,
+            limit,
+            status,
+        } = calls[0].clone();
+        assert_eq!(tool, "read_everything");
+        assert_eq!(status, ToolCallStatus::Ok);
+        assert_eq!(path.as_deref(), Some("a.rs"));
+        assert_eq!(pattern.as_deref(), Some("fn main"));
+        assert_eq!(base_dir.as_deref(), Some("src"));
+        assert_eq!(file_pattern.as_deref(), Some("*.rs"));
+        assert_eq!(offset, Some(3));
+        assert_eq!(limit, Some(4));
+
+        let json = serde_json::to_value(&calls[0]).unwrap();
+        let keys = json.as_object().unwrap();
+        assert_eq!(keys.len(), every_arg.len() + 2, "{json}");
+        for arg in every_arg {
+            assert!(keys.contains_key(arg.name()), "{} in {json}", arg.name());
+        }
+    }
+
+    // #402 (K8): a review with read tools whose votes miss the quorum still
+    // publishes and returns the names of the tools its votes were given.
+    #[tokio::test]
+    async fn test_review_tool_names_published_when_a_review_with_read_tools_misses_its_quorum() {
+        let (session, log) = ToolScriptedSession::new(
+            Model::Gpt53Codex,
+            vec![LlmResponse::from_text("I could not decide.")],
+        );
+        let gateway = Arc::new(ScriptedGateway::new(vec![Box::new(session)]));
+        let publisher = Arc::new(crate::ports::event_publisher::RecordingEventPublisher::new());
+        let use_case = RunReviewUseCase::new(gateway)
+            .with_tools(
+                Arc::new(RecordingToolExecutor::with_read_tools_and_more()),
+                Arc::new(NameOnlySchema),
+            )
+            .with_event_publisher(publisher.clone());
+        let input = RunReviewInput::new(
+            "diff --git a b",
+            model_config(vec![Model::Gpt53Codex], Model::ClaudeSonnet45),
+        )
+        .with_tools(ReviewTools::Read);
+
+        let output = use_case
+            .execute(input, &crate::ports::agent_progress::NoAgentProgress)
+            .await
+            .unwrap();
+
+        assert!(!output.quorum_met);
+        let given = log.lock().unwrap().tool_names.clone();
+        assert_eq!(given, vec!["read_file", "glob_search", "grep_search"]);
+        assert_eq!(output.review_tool_names, given);
+        let events = publisher.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let AppEvent::QuorumResult(payload) = &events[0] else {
+            panic!("expected QuorumResult, got {:?}", events[0]);
+        };
+        assert_eq!(payload.quorum_met, Some(false));
+        assert_eq!(payload.review_tools, Some(ReviewTools::Read));
+        assert_eq!(payload.review_tool_names, Some(given));
     }
 
     // Vote and synthesis timeouts (#405).

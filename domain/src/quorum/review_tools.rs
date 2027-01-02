@@ -5,8 +5,10 @@
 //!
 //! headless の `review` の投票するモデルが、票を投じる前にリポジトリを
 //! 読むために使える道具の指定。既定の `none` は道具を渡さない今までの審査で、
-//! `read` は copilot-quorum 自前の読み取りの道具(`read_file`・`glob_search`・
-//! `grep_search`)だけを渡す。統合役は、どちらの値でも道具を持たない。
+//! `read` は、定義に審査の票に渡してよい印(`ReviewReadMark`)が付いた道具を
+//! 全部渡す(#402)。印が付いているのは、既定で copilot-quorum 自前の読み取りの
+//! 道具(`read_file`・`glob_search`・`grep_search`)だけである。統合役は、
+//! どちらの値でも道具を持たない。
 
 use serde::{Deserialize, Serialize};
 
@@ -19,9 +21,10 @@ pub enum ReviewTools {
     /// only the review material (the diff and the PR title).
     #[default]
     None,
-    /// quorum's own read-only tools (`read_file`, `glob_search`,
-    /// `grep_search`), which read the working directory (`-w`), in a session
-    /// that may use only the tools passed to it.
+    /// Every tool whose definition carries the review-read mark (#402; by
+    /// default quorum's own read-only tools `read_file`, `glob_search` and
+    /// `grep_search`), which read the working directory (`-w`), in a
+    /// session that may use only the tools passed to it.
     Read,
 }
 

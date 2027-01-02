@@ -53,7 +53,7 @@ enum InteractionForm {
 | 特性 | Agent | Ask | Discuss | Review |
 |------|-------|-----|---------|--------|
 | **説明** | 自律タスク実行 | 単一 Q&A | 多モデル議論 | PR/diff レビュー |
-| **ツール** | 全て（risk-based review） | read-only | なし | 既定はなし（`review.tools = read` で投票するモデルだけが `read_file`・`glob_search`・`grep_search`、#388） |
+| **ツール** | 全て（risk-based review） | read-only | なし | 既定はなし（`review.tools = read` で投票するモデルだけが、審査の票に渡してよい印の付いた道具（既定は `read_file`・`glob_search`・`grep_search`）、#388・#402） |
 | **SessionMode** | ✓ | ✓（モデル選択のみ） | ✓ | ✓（未使用、将来拡張用） |
 | **AgentPolicy** | ✓ | — | — | — |
 | **ExecutionParams** | ✓ | ✓（`max_tool_turns`） | — | —（道具のターンの上限は `RunReviewInput::max_tool_turns` で、値は設定キー `review.max_tool_turns` から） |
