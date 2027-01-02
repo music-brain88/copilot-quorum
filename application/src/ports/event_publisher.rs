@@ -178,6 +178,22 @@ impl EventPublisher for ScriptEventPublisher {
                             .map(|t| ScriptValue::String(t.to_string()))
                             .unwrap_or(ScriptValue::Nil),
                     )
+                    // pr_review only (#402): the names of the tools the
+                    // voting models were given, in their order, as a JSON
+                    // array string (`ScriptValue` has no list, like
+                    // `votes_json`). Nil for the other topics.
+                    .with_field(
+                        "review_tool_names_json",
+                        payload
+                            .review_tool_names
+                            .as_ref()
+                            .map(|names| {
+                                ScriptValue::String(
+                                    serde_json::to_string(names).unwrap_or_default(),
+                                )
+                            })
+                            .unwrap_or(ScriptValue::Nil),
+                    )
                     .with_field("votes_json", ScriptValue::String(votes_json));
                 if let Err(e) = self.engine.emit_event(ScriptEventType::QuorumResult, data) {
                     warn!("QuorumResult script event failed: {}", e);
@@ -402,17 +418,36 @@ mod tests {
         assert_eq!(data.fields().get("feedback"), Some(&ScriptValue::Nil));
         // No quorum floor outside pr_review (#339)
         assert_eq!(data.fields().get("quorum_met"), Some(&ScriptValue::Nil));
-        // No review tools outside pr_review (#388)
+        // No review tools outside pr_review (#388), nor their names (#402)
         assert_eq!(data.fields().get("review_tools"), Some(&ScriptValue::Nil));
+        assert_eq!(
+            data.fields().get("review_tool_names_json"),
+            Some(&ScriptValue::Nil)
+        );
     }
 
     // #388: a pr_review reaches Lua and the JSONL log with `review_tools`
-    // set to the tools its voting models were given, for both values.
+    // set to the tools its voting models were given, for both values; #402:
+    // with the names of those tools, in their order (Lua gets them as the
+    // JSON string `review_tool_names_json`, as it gets `votes_json`).
     #[test]
     fn test_publishers_emit_review_tools_for_pr_review() {
         use quorum_domain::quorum::ReviewTools;
 
-        for (tools, expected) in [(ReviewTools::None, "none"), (ReviewTools::Read, "read")] {
+        for (tools, names, expected, expected_names) in [
+            (ReviewTools::None, vec![], "none", "[]"),
+            (
+                ReviewTools::Read,
+                vec![
+                    "read_file".to_string(),
+                    "list_dir".to_string(),
+                    "glob_search".to_string(),
+                    "grep_search".to_string(),
+                ],
+                "read",
+                r#"["read_file","list_dir","glob_search","grep_search"]"#,
+            ),
+        ] {
             let engine = Arc::new(RecordingScriptEngine {
                 events: Mutex::new(Vec::new()),
                 available: true,
@@ -423,7 +458,7 @@ mod tests {
             let result = VoteResult::from_votes(vec![Vote::approve("model-a", "OK")]);
             let payload = QuorumResultPayload::new(QuorumTopic::PrReview, None, &result)
                 .with_quorum_met(true)
-                .with_review_tools(tools);
+                .with_review_tools(tools, names);
 
             ScriptEventPublisher::new(engine.clone())
                 .publish(AppEvent::QuorumResult(Box::new(payload.clone())));
@@ -436,8 +471,16 @@ mod tests {
                 data.fields().get("review_tools"),
                 Some(&ScriptValue::String(expected.into()))
             );
+            assert_eq!(
+                data.fields().get("review_tool_names_json"),
+                Some(&ScriptValue::String(expected_names.into()))
+            );
             let logged = logger.events.lock().unwrap();
             assert_eq!(logged[0].1["review_tools"], expected);
+            assert_eq!(
+                logged[0].1["review_tool_names"],
+                serde_json::from_str::<serde_json::Value>(expected_names).unwrap()
+            );
         }
     }
 

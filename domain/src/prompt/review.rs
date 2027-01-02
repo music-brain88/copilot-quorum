@@ -53,22 +53,41 @@ A response without a verdict line is not counted as a vote."#
     }
 
     /// The sentence that [`Self::review_tools_system`] adds to
-    /// [`Self::review_system`] for a vote with read tools (#388).
+    /// [`Self::review_system`] for a vote with read tools (#388), naming
+    /// `tool_names`, the tools the vote is given, in their order (#402): one
+    /// as `the X tool`, two as `the X and Y tools`, more as
+    /// `the X, Y and Z tools`. With the three default read tools it is the
+    /// sentence of #388 unchanged. (The review never passes an empty list:
+    /// it fails without a tool to give; an empty list reads `the tools`.)
     ///
     /// Without it, `claude-sonnet-5.5` voted without calling a tool in 3 of 3
     /// runs on Copilot CLI 1.0.122; with it, all three checked models read
     /// the repository before they voted.
-    pub const READ_TOOLS_SENTENCE: &'static str = "You can read the repository at the reviewed commit with the read_file, glob_search and grep_search tools. Before you vote, use them to check what the diff alone cannot show, such as the callers of changed functions, the definitions the diff relies on, and the existing tests. You have a limited number of tool turns, so read only what you need.";
+    pub fn read_tools_sentence(tool_names: &[&str]) -> String {
+        let tools = match tool_names {
+            [] => "the tools".to_string(),
+            [only] => format!("the {} tool", only),
+            [init @ .., last] => format!("the {} and {} tools", init.join(", "), last),
+        };
+        format!(
+            "You can read the repository at the reviewed commit with {}. Before you vote, use them to check what the diff alone cannot show, such as the callers of changed functions, the definitions the diff relies on, and the existing tests. You have a limited number of tool turns, so read only what you need.",
+            tools
+        )
+    }
 
     /// System prompt for the per-model vote phase when the voting models may
     /// read the repository with quorum's read tools (`review.tools = read`,
     /// #388): [`Self::review_system`] followed by
-    /// [`Self::READ_TOOLS_SENTENCE`] on a new line.
+    /// [`Self::read_tools_sentence`] of `tool_names` on a new line.
     ///
     /// The vote without tools keeps [`Self::review_system`], and the
     /// moderator keeps [`Self::synthesis_system`].
-    pub fn review_tools_system() -> String {
-        format!("{}\n{}", Self::review_system(), Self::READ_TOOLS_SENTENCE)
+    pub fn review_tools_system(tool_names: &[&str]) -> String {
+        format!(
+            "{}\n{}",
+            Self::review_system(),
+            Self::read_tools_sentence(tool_names)
+        )
     }
 
     /// Generates the user prompt for the per-model vote phase.
@@ -196,21 +215,61 @@ mod tests {
         assert!(focus_pos < diff_pos);
     }
 
+    /// The three read tools a review vote is given by default (#402).
+    const DEFAULT_READ_TOOLS: [&str; 3] = ["read_file", "glob_search", "grep_search"];
+
     // #388: the vote with read tools gets the vote's system prompt with the
     // read-tools sentence after it, and nothing else changes.
     #[test]
     fn test_review_tools_system_is_review_system_and_read_tools_sentence() {
-        let system = ReviewPromptTemplate::review_tools_system();
+        let system = ReviewPromptTemplate::review_tools_system(&DEFAULT_READ_TOOLS);
         assert_eq!(
             system,
             format!(
                 "{}\n{}",
                 ReviewPromptTemplate::review_system(),
-                ReviewPromptTemplate::READ_TOOLS_SENTENCE
+                ReviewPromptTemplate::read_tools_sentence(&DEFAULT_READ_TOOLS)
             )
         );
         assert!(!ReviewPromptTemplate::review_system().contains("read_file"));
         assert!(!ReviewPromptTemplate::synthesis_system().contains("read_file"));
+    }
+
+    // #402: with the three default read tools, the sentence is the one the
+    // vote got before the names came from the tools' marks (#388), to the
+    // character.
+    #[test]
+    fn test_read_tools_sentence_with_the_default_tools_is_unchanged() {
+        assert_eq!(
+            ReviewPromptTemplate::read_tools_sentence(&DEFAULT_READ_TOOLS),
+            "You can read the repository at the reviewed commit with the read_file, glob_search and grep_search tools. Before you vote, use them to check what the diff alone cannot show, such as the callers of changed functions, the definitions the diff relies on, and the existing tests. You have a limited number of tool turns, so read only what you need."
+        );
+    }
+
+    // #402: the sentence names the tools it is given, in their order: one as
+    // `the X tool`, two as `the X and Y tools`, more as `the X, Y and Z tools`.
+    #[test]
+    fn test_read_tools_sentence_lists_the_tools_it_is_given() {
+        let opening = |names: &[&str]| {
+            let sentence = ReviewPromptTemplate::read_tools_sentence(names);
+            let (opening, rest) = sentence
+                .split_once(". Before you vote, ")
+                .expect("the sentence goes on after the tool names");
+            assert!(rest.ends_with("so read only what you need."));
+            opening.to_string()
+        };
+        assert_eq!(
+            opening(&["read_file"]),
+            "You can read the repository at the reviewed commit with the read_file tool"
+        );
+        assert_eq!(
+            opening(&["grep_search", "read_file"]),
+            "You can read the repository at the reviewed commit with the grep_search and read_file tools"
+        );
+        assert_eq!(
+            opening(&["read_file", "list_dir", "glob_search", "grep_search"]),
+            "You can read the repository at the reviewed commit with the read_file, list_dir, glob_search and grep_search tools"
+        );
     }
 
     #[test]
@@ -233,7 +292,7 @@ mod tests {
         let material = ReviewPromptTemplate::build_material("diff --git a b", None, None);
         for text in [
             ReviewPromptTemplate::review_system().to_string(),
-            ReviewPromptTemplate::review_tools_system(),
+            ReviewPromptTemplate::review_tools_system(&DEFAULT_READ_TOOLS),
             ReviewPromptTemplate::review_prompt(&material),
         ] {
             let examples: Vec<ReviewVerdict> = text

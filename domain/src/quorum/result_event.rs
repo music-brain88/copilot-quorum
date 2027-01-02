@@ -143,6 +143,13 @@ pub struct QuorumResultPayload {
     /// Omitted for the other topics (plan / action / final review, debate).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_tools: Option<ReviewTools>,
+    /// The names of the tools the voting models were given, in the order
+    /// they were given (pr_review only; additive to v1, #402): the tools
+    /// with the review-read mark for `"read"`, an empty array for `"none"`.
+    /// Set together with `review_tools` by [`Self::with_review_tools`], so a
+    /// payload has both or neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_tool_names: Option<Vec<String>>,
 }
 
 impl QuorumResultPayload {
@@ -159,6 +166,7 @@ impl QuorumResultPayload {
             synthesis: None,
             quorum_met: None,
             review_tools: None,
+            review_tool_names: None,
         }
     }
 
@@ -182,9 +190,13 @@ impl QuorumResultPayload {
         self
     }
 
-    /// Record the tools the voting models were given (pr_review, #388).
-    pub fn with_review_tools(mut self, tools: ReviewTools) -> Self {
+    /// Record the tools the voting models were given (pr_review, #388):
+    /// `tools`, the value of `review.tools`, and `tool_names`, the names of
+    /// the tools given, in their order (empty for [`ReviewTools::None`],
+    /// #402).
+    pub fn with_review_tools(mut self, tools: ReviewTools, tool_names: Vec<String>) -> Self {
         self.review_tools = Some(tools);
+        self.review_tool_names = Some(tool_names);
         self
     }
 
@@ -262,23 +274,40 @@ mod tests {
         assert!(json.get("synthesis").is_none());
         assert!(json.get("quorum_met").is_none());
         assert!(json.get("review_tools").is_none());
+        assert!(json.get("review_tool_names").is_none());
     }
 
     // #388: a pr_review payload records the tools its voting models were
-    // given, as `"none"` or `"read"`, without touching `api_version`.
+    // given, as `"none"` or `"read"`, without touching `api_version`; #402:
+    // with the names of those tools in the order they were given, an empty
+    // array for `"none"`.
     #[test]
     fn test_with_review_tools_serializes_both_values() {
         let result = VoteResult::from_votes(vec![Vote::approve("m", "ok")]);
-        for (tools, expected) in [(ReviewTools::None, "none"), (ReviewTools::Read, "read")] {
+        for (tools, names, expected, expected_names) in [
+            (ReviewTools::None, vec![], "none", serde_json::json!([])),
+            (
+                ReviewTools::Read,
+                vec![
+                    "read_file".to_string(),
+                    "glob_search".to_string(),
+                    "grep_search".to_string(),
+                ],
+                "read",
+                serde_json::json!(["read_file", "glob_search", "grep_search"]),
+            ),
+        ] {
             let payload = QuorumResultPayload::new(QuorumTopic::PrReview, None, &result)
                 .with_quorum_met(true)
-                .with_review_tools(tools);
+                .with_review_tools(tools, names);
             let json = serde_json::to_value(&payload).unwrap();
             assert_eq!(json["review_tools"], expected);
+            assert_eq!(json["review_tool_names"], expected_names);
             assert_eq!(json["api_version"], 1);
 
             let record = payload.to_record("2027-01-01T00:00:00.000Z");
             assert_eq!(record["review_tools"], expected);
+            assert_eq!(record["review_tool_names"], expected_names);
         }
     }
 
@@ -332,6 +361,8 @@ mod tests {
         let payload: QuorumResultPayload = serde_json::from_value(json).unwrap();
         assert_eq!(payload.quorum_met, None);
         assert_eq!(payload.review_tools, None);
+        // Nor do records written before #402 have `review_tool_names`.
+        assert_eq!(payload.review_tool_names, None);
     }
 
     #[test]
@@ -343,10 +374,19 @@ mod tests {
             "rule": "majority",
             "votes": [],
             "quorum_met": true,
-            "review_tools": "read"
+            "review_tools": "read",
+            "review_tool_names": ["read_file", "glob_search", "grep_search"]
         });
         let payload: QuorumResultPayload = serde_json::from_value(json).unwrap();
         assert_eq!(payload.review_tools, Some(ReviewTools::Read));
+        assert_eq!(
+            payload.review_tool_names,
+            Some(vec![
+                "read_file".to_string(),
+                "glob_search".to_string(),
+                "grep_search".to_string()
+            ])
+        );
     }
 
     #[test]

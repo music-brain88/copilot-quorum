@@ -260,7 +260,7 @@ static KNOWN_KEYS: [ConfigKeyInfo; 41] = [
     },
     ConfigKeyInfo {
         key: "review.tools",
-        description: "Tools the headless review's voting models may use: none (text only) or read (read_file, glob_search, grep_search on the working directory)",
+        description: "Tools the headless review's voting models may use: none (text only) or read (the tools marked for review votes, by default read_file, glob_search and grep_search on the working directory)",
         mutability: Mutability::Mutable,
         valid_values: &["none", "read"],
     },

@@ -401,6 +401,9 @@ pub enum InteractionResult {
         synthesis_error: Option<String>,
         /// The tools the voting models were given (`review.tools`, #388).
         review_tools: ReviewTools,
+        /// The names of the tools the voting models were given, in the
+        /// order they were given; empty without tools (#402).
+        review_tool_names: Vec<String>,
     },
 }
 
@@ -947,6 +950,7 @@ mod tests {
             )),
             synthesis_error: None,
             review_tools: ReviewTools::None,
+            review_tool_names: Vec::new(),
         };
         assert_eq!(
             result.to_context_injection(),
@@ -966,6 +970,7 @@ mod tests {
             )),
             synthesis_error: None,
             review_tools: ReviewTools::None,
+            review_tool_names: Vec::new(),
         };
         assert_eq!(
             result.to_parent_notification("Review PR #123"),
@@ -985,6 +990,7 @@ mod tests {
             synthesis: None,
             synthesis_error: None,
             review_tools: ReviewTools::None,
+            review_tool_names: Vec::new(),
         };
         assert_eq!(
             result.to_context_injection(),
@@ -1017,6 +1023,7 @@ mod tests {
                     .to_string(),
             ),
             review_tools: ReviewTools::None,
+            review_tool_names: Vec::new(),
         };
         assert_eq!(
             result.to_context_injection(),
@@ -1044,6 +1051,7 @@ mod tests {
             synthesis: None,
             synthesis_error: Some("moderator session failed: boom".to_string()),
             review_tools: ReviewTools::None,
+            review_tool_names: Vec::new(),
         };
         assert_eq!(
             result.to_parent_notification("Review PR #123"),

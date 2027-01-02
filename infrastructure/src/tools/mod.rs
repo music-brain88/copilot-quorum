@@ -115,3 +115,66 @@ pub fn read_only_tool_spec() -> ToolSpec {
 
     spec
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quorum_application::use_cases::run_review::ReviewReadTools;
+    use quorum_domain::tool::entities::RecordedToolArg;
+
+    // #402: the tools a review vote is given with the real default spec are
+    // the three read tools, in this order, each recording the arguments it
+    // recorded before the marks. With the `web-tools` feature the spec also
+    // has the web tools (see the test below), and they are not given: only
+    // the three read tools carry the mark.
+    #[test]
+    fn test_default_tool_spec_gives_review_votes_the_three_read_tools() {
+        let spec = default_tool_spec();
+        let tools = ReviewReadTools::from_spec(&spec, &JsonSchemaToolConverter)
+            .expect("the default spec has marked tools, none of them high-risk");
+        assert_eq!(
+            tools.names().collect::<Vec<_>>(),
+            ["read_file", "glob_search", "grep_search"]
+        );
+
+        let recorded = |name: &str| {
+            spec.get(name)
+                .and_then(|tool| tool.review_read_mark())
+                .map(|mark| mark.recorded_args().to_vec())
+        };
+        assert_eq!(
+            recorded("read_file"),
+            Some(vec![
+                RecordedToolArg::Path,
+                RecordedToolArg::Offset,
+                RecordedToolArg::Limit
+            ])
+        );
+        assert_eq!(
+            recorded("glob_search"),
+            Some(vec![RecordedToolArg::Pattern, RecordedToolArg::BaseDir])
+        );
+        assert_eq!(
+            recorded("grep_search"),
+            Some(vec![
+                RecordedToolArg::Pattern,
+                RecordedToolArg::Path,
+                RecordedToolArg::FilePattern
+            ])
+        );
+        for name in ["write_file", "run_command", "web_fetch", "web_search"] {
+            assert_eq!(recorded(name), None, "{} must not carry the mark", name);
+        }
+    }
+
+    // #402: with the `web-tools` feature (which the cli enables by default),
+    // the default spec has the web tools, so the test above checks that
+    // they are not given to review votes.
+    #[cfg(feature = "web-tools")]
+    #[test]
+    fn test_default_tool_spec_has_the_web_tools_with_the_web_tools_feature() {
+        let spec = default_tool_spec();
+        assert!(spec.get("web_fetch").is_some());
+        assert!(spec.get("web_search").is_some());
+    }
+}

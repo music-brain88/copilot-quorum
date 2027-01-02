@@ -4,13 +4,17 @@
 //! quorum's own read-only tools before it votes. Its session may use only the
 //! tools passed to it ([`LlmGateway::create_passed_tools_only_session`]), so
 //! the provider's built-in tools that write files or run commands are not
-//! available, and the tools passed are exactly [`REVIEW_READ_TOOLS`].
+//! available, and the tools passed are exactly the [`ReviewReadTools`]: the
+//! tools of the executor's spec that carry the review-read mark
+//! ([`ReviewReadMark`]), in the order the spec registered them (#402). By
+//! default these are `read_file`, `glob_search` and `grep_search`.
 //!
 //! The tool loop follows the Ask loop (`run_ask.rs`) and counts its turns the
 //! same way, with three differences:
 //!
-//! 1. A call whose name is not one of [`REVIEW_READ_TOOLS`] is not executed;
-//!    the model gets an error result instead.
+//! 1. A call whose name is not one of the [`ReviewReadTools`] is not
+//!    executed, even when the executor has the tool; the model gets an error
+//!    result instead.
 //! 2. At the tool turn limit the model is asked for its verdict instead of
 //!    the loop just stopping: the tools of the turn that reaches the limit
 //!    run and their results end with [`TOOL_LIMIT_NOTE`]; every call after
@@ -20,7 +24,8 @@
 //!    ([`VoteAnswer::CutOff`]) and is a `no_verdict` vote whatever the model
 //!    wrote so far: a text written while the model was still calling tools is
 //!    not its final answer, so a verdict line in it is not counted.
-//! 3. There is no progress notification and no HiL: every tool is read-only.
+//! 3. There is no progress notification and no HiL: every tool is read-only
+//!    (the review refuses a marked tool whose risk level is high, #402).
 //!
 //! When the model stops calling tools by itself, the vote is the text of the
 //! response that has no tool call ([`VoteAnswer::Final`]). When that response
@@ -41,8 +46,9 @@
 //! ([`DEFAULT_REVIEW_MAX_TOOL_TURNS`] by default).
 //!
 //! The loop also keeps a record of every call it handles (#396): the tool
-//! name, the arguments [`RECORDED_TOOL_ARGS`] names, and what became of the
-//! call ([`ToolCallStatus`]). With how the loop ended ([`VoteEnding`]), the
+//! name, the arguments the mark of its tool names
+//! ([`ReviewReadMark::recorded_args`], #402), and what became of the call
+//! ([`ToolCallStatus`]). With how the loop ended ([`VoteEnding`]), the
 //! record becomes the vote's [`VoteToolReport`], which is returned whether
 //! the loop ended with an answer or with a gateway error. The calls of the
 //! response that makes the loop cut the vote off are not recorded: the loop
@@ -62,17 +68,90 @@
 //! ([`super::VOTE_TIMEOUT_GRACE`]) after the deadline is left to the
 //! collecting loop, which aborts the vote task: that vote has no report.
 
-use super::VoteAnswer;
+use super::{RunReviewError, VoteAnswer};
 use crate::ports::llm_gateway::{GatewayError, LlmGateway, ToolResultMessage};
 use crate::ports::tool_executor::ToolExecutorPort;
 use crate::ports::tool_schema::ToolSchemaPort;
 use quorum_domain::quorum::{ToolCallRecord, ToolCallStatus, VoteEnding, VoteToolReport};
+#[cfg(doc)]
+use quorum_domain::tool::entities::ReviewReadMark;
+use quorum_domain::tool::entities::{RecordedToolArg, RiskLevel, ToolSpec};
 use quorum_domain::{Model, ToolCall};
 use tracing::{debug, info, warn};
 
-/// The tools a voting model gets with `review.tools = read`: quorum's own
-/// read-only tools, which read the working directory (`-w`).
-pub const REVIEW_READ_TOOLS: [&str; 3] = ["read_file", "glob_search", "grep_search"];
+/// The tools a voting model gets with `review.tools = read` (#402): the
+/// definitions of the executor's [`ToolSpec`] that carry the
+/// [`ReviewReadMark`], in the order the spec registered them. By default
+/// these are quorum's own read-only tools `read_file`, `glob_search` and
+/// `grep_search`, which read the working directory (`-w`) or the tree of
+/// the PR's head commit.
+///
+/// It is the one list a review reads a vote's tools from: the schemas the
+/// vote session is given, which calls the vote loop runs, the arguments the
+/// record of each call keeps, the tool names in the vote's system prompt
+/// and `review_tool_names` of the result. The review builds it once, before
+/// any model is queried.
+#[derive(Debug, Clone)]
+pub struct ReviewReadTools {
+    /// Name and the arguments its calls' records keep, in spec order
+    tools: Vec<(String, Vec<RecordedToolArg>)>,
+    /// The JSON schema of each tool, in the same order
+    schemas: Vec<serde_json::Value>,
+}
+
+impl ReviewReadTools {
+    /// Build the list from `spec`, with each tool's schema from
+    /// `tool_schema`.
+    ///
+    /// Fails with [`RunReviewError::HighRiskReviewReadTool`] naming the
+    /// first marked definition whose risk level is high, and with
+    /// [`RunReviewError::NoReviewReadTools`] when no definition carries the
+    /// mark: a review with read tools must not fall back to one without
+    /// them.
+    pub fn from_spec(
+        spec: &ToolSpec,
+        tool_schema: &dyn ToolSchemaPort,
+    ) -> Result<Self, RunReviewError> {
+        let mut tools = Vec::new();
+        let mut schemas = Vec::new();
+        for definition in spec.all() {
+            let Some(mark) = definition.review_read_mark() else {
+                continue;
+            };
+            if definition.risk_level == RiskLevel::High {
+                return Err(RunReviewError::HighRiskReviewReadTool(
+                    definition.name.clone(),
+                ));
+            }
+            tools.push((definition.name.clone(), mark.recorded_args().to_vec()));
+            schemas.push(tool_schema.tool_to_schema(definition));
+        }
+        if tools.is_empty() {
+            return Err(RunReviewError::NoReviewReadTools);
+        }
+        Ok(Self { tools, schemas })
+    }
+
+    /// The names of the tools, in their order
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.tools.iter().map(|(name, _)| name.as_str())
+    }
+
+    /// The JSON schemas of the tools, in their order: what the vote session
+    /// is given
+    pub(crate) fn schemas(&self) -> &[serde_json::Value] {
+        &self.schemas
+    }
+
+    /// The arguments the record of a call to `name` keeps, or `None` when
+    /// the vote is not given a tool named `name`
+    fn recorded_args(&self, name: &str) -> Option<&[RecordedToolArg]> {
+        self.tools
+            .iter()
+            .find(|(tool, _)| tool == name)
+            .map(|(_, args)| args.as_slice())
+    }
+}
 
 /// Default tool turn limit of a vote with read tools
 /// (`RunReviewInput::max_tool_turns`).
@@ -100,28 +179,21 @@ pub const CUT_OFF_NOTE: &str = "[copilot-quorum] This vote was cut off: the mode
 /// ([`VoteAnswer::NoFinalAnswer`]), for the same reason as [`CUT_OFF_NOTE`].
 pub const NO_FINAL_ANSWER_NOTE: &str = "[copilot-quorum] This vote has no final answer: after calling tools, the model ended its turn without writing any text. Any text before this note was written while it was still calling tools, and is not counted as a vote.";
 
-/// The arguments the tool report of a vote keeps for each call, by tool name
-/// (#396): the ones that say what the call read. A call to any other name
-/// keeps no argument, since the arguments of a tool the vote was not given
-/// may hold anything (a command, the content of a file). Which arguments a
-/// call keeps depends only on its name, not on what became of it.
-pub const RECORDED_TOOL_ARGS: [(&str, &[&str]); 3] = [
-    ("read_file", &["path", "offset", "limit"]),
-    ("glob_search", &["pattern", "base_dir"]),
-    ("grep_search", &["pattern", "path", "file_pattern"]),
-];
-
-/// The record of `call` in the vote's tool report, with the arguments
-/// [`RECORDED_TOOL_ARGS`] names for its tool.
-fn call_record(call: &ToolCall, status: ToolCallStatus) -> ToolCallRecord {
-    let args = RECORDED_TOOL_ARGS
+/// The record of `call` in the vote's tool report (#396), with the
+/// arguments the mark of its tool names (#402): the ones that say what the
+/// call read. A call to a name the vote was not given keeps no argument,
+/// since the arguments of such a tool may hold anything (a command, the
+/// content of a file). Which arguments a call keeps depends only on its
+/// name, not on what became of it.
+fn call_record(call: &ToolCall, status: ToolCallStatus, tools: &ReviewReadTools) -> ToolCallRecord {
+    tools
+        .recorded_args(&call.tool_name)
+        .unwrap_or(&[])
         .iter()
-        .find(|(tool, _)| *tool == call.tool_name)
-        .map_or(&[][..], |(_, args)| *args);
-    args.iter().fold(
-        ToolCallRecord::new(&call.tool_name, status),
-        |record, arg| record.with_arg_of(call, arg),
-    )
+        .fold(
+            ToolCallRecord::new(&call.tool_name, status),
+            |record, arg| record.with_arg_of(call, *arg),
+        )
 }
 
 /// The reasoning recorded for a vote that is not read for a verdict line
@@ -136,34 +208,14 @@ pub(crate) fn not_final_reasoning(last_text: &str, note: &str) -> String {
     }
 }
 
-/// The error result of a call to a tool that is not one of
-/// [`REVIEW_READ_TOOLS`].
+/// The error result of a call to a tool that is not one of the
+/// [`ReviewReadTools`].
 fn not_available_message(tool_name: &str) -> String {
     format!("Tool '{}' is not available in this review.", tool_name)
 }
 
-/// The JSON schemas of [`REVIEW_READ_TOOLS`], built from the executor's
-/// [`ToolSpec`](quorum_domain::tool::entities::ToolSpec).
-///
-/// Returns the first name the spec does not have as the error: a review
-/// with read tools must not fall back to a review without them.
-pub(crate) fn read_tools_schema(
-    tool_executor: &dyn ToolExecutorPort,
-    tool_schema: &dyn ToolSchemaPort,
-) -> Result<Vec<serde_json::Value>, &'static str> {
-    let spec = tool_executor.tool_spec();
-    REVIEW_READ_TOOLS
-        .iter()
-        .map(|name| {
-            spec.get(name)
-                .map(|tool| tool_schema.tool_to_schema(tool))
-                .ok_or(*name)
-        })
-        .collect()
-}
-
 /// Query a single model for a review vote in a session that may use only
-/// `tools` (the schemas of [`REVIEW_READ_TOOLS`]), running the tool loop
+/// `tools` (the [`ReviewReadTools`]), running the tool loop
 /// described in the module docs. Returns the text of the response without a
 /// tool call as [`VoteAnswer::Final`]; when the model called tools and that
 /// response has no text, or when the loop stopped waiting for the model, it
@@ -186,7 +238,7 @@ pub(crate) async fn query_model_for_review_with_read_tools(
     model: &Model,
     system_prompt: &str,
     prompt: &str,
-    tools: &[serde_json::Value],
+    tools: &ReviewReadTools,
     max_tool_turns: usize,
     deadline: tokio::time::Instant,
 ) -> (Result<VoteAnswer, GatewayError>, VoteToolReport) {
@@ -231,7 +283,7 @@ async fn run_tool_loop(
     model: &Model,
     system_prompt: &str,
     prompt: &str,
-    tools: &[serde_json::Value],
+    tools: &ReviewReadTools,
     max_tool_turns: usize,
     calls: &mut Vec<ToolCallRecord>,
 ) -> Result<VoteAnswer, GatewayError> {
@@ -239,7 +291,7 @@ async fn run_tool_loop(
         .create_passed_tools_only_session(model, system_prompt)
         .await?;
 
-    let mut response = session.send_with_tools(prompt, tools).await?;
+    let mut response = session.send_with_tools(prompt, tools.schemas()).await?;
     // The last non-empty text of any response: what a vote that is not read
     // for a verdict keeps as its reasoning. The vote itself is the text of
     // the response without a tool call (see the end of this function).
@@ -283,7 +335,7 @@ async fn run_tool_loop(
                     true,
                     ToolCallStatus::AfterLimit,
                 )
-            } else if !REVIEW_READ_TOOLS.contains(&call.tool_name.as_str()) {
+            } else if tools.recorded_args(&call.tool_name).is_none() {
                 warn!(
                     "Review vote by {} called '{}', which it was not given; not executed",
                     model, call.tool_name
@@ -309,7 +361,7 @@ async fn run_tool_loop(
                     (message, true, ToolCallStatus::Error)
                 }
             };
-            calls.push(call_record(call, status));
+            calls.push(call_record(call, status, tools));
             if at_limit {
                 output.push_str("\n\n");
                 output.push_str(TOOL_LIMIT_NOTE);

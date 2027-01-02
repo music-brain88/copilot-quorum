@@ -184,7 +184,8 @@ JSONL・headless `review` サブコマンド stdout（#300）・Remote Control A
 
 `pr_review`（`copilot-quorum review`、#300）は `target` に `pr` / `title` を持ち、
 moderator が投票を統合した `synthesis` と、定足数を満たしたかを表す `quorum_met`（#339）と、
-投票するモデルに道具を渡したかを表す `review_tools`（`"none"` か `"read"`、#388）を
+投票するモデルに道具を渡したかを表す `review_tools`（`"none"` か `"read"`、#388）と、
+実際に渡した道具の名前を渡した順に並べた `review_tool_names`（道具なしでは `[]`、#402）を
 追加で含む（いずれも additive — 既存の plan/action/final review と debate では省略される）:
 
 ```json
@@ -195,7 +196,7 @@ moderator が投票を統合した `synthesis` と、定足数を満たしたか
  "votes":[{"model":"claude-opus-4.5","verdict":"approve","reasoning":"...","confidence":null}],
  "synthesis":{"moderator":"claude-opus-4.5","conclusion":"...",
    "key_points":[],"consensus":[],"disagreements":[]},
- "quorum_met":true,"review_tools":"none"}
+ "quorum_met":true,"review_tools":"none","review_tool_names":[]}
 ```
 
 定足数（`review.quorum`、既定は `models.review` の過半数）に満たない `pr_review` は、
@@ -213,7 +214,7 @@ moderator が投票を統合した `synthesis` と、定足数を満たしたか
    {"model":"unavailable-model","verdict":"model_error","reasoning":"...","confidence":null},
    {"model":"claude-sonnet-5.5","verdict":"no_verdict","reasoning":"Let me quickly check ...","confidence":null}
  ],
- "quorum_met":false,"review_tools":"none"}
+ "quorum_met":false,"review_tools":"none","review_tool_names":[]}
 ```
 
 `debate`（`agent.strategy = "debate"`、敵対的パネル v2 #316）は `target` を
@@ -246,6 +247,7 @@ moderator が投票を統合した `synthesis` と、定足数を満たしたか
 | `synthesis` | object? | moderator による統合レビュー（pr_review / debate のみ。`moderator`, `conclusion`, `key_points`, `consensus`, `disagreements`）。`quorum_met` が `false` の pr_review と、`quorum_met` が `true` でも統合役が上限の時間の内に返さなかった・統合役のセッションの作成や応答がエラーになった pr_review（#405）では省略 |
 | `quorum_met` | bool? | 設定した `models.review` から定足数（`review.quorum`）以上の cast 票が投じられたか（pr_review のみ、#339）。他の topic では省略 |
 | `review_tools` | string? | 投票するモデルに渡した道具。`"none"`（道具なし）か `"read"`（`read_file`・`glob_search`・`grep_search`）で、審査に使った `review.tools` の値（pr_review のみ、#388。headless `review` は道具なしでも `"none"` を出す）。他の topic と、#388 より前の記録では省略 |
+| `review_tool_names` | string[]? | 投票するモデルに実際に渡した道具の名前を、渡した順に並べた配列（#402）。道具ありの既定は `["read_file","glob_search","grep_search"]`（定義に審査の票に渡してよい印が付いた道具）、道具なしでは `[]`。`review_tools` と必ず一緒に出る。他の topic と、#402 より前の記録では省略 |
 | `votes[].tool_report` | object? | 道具ありの票の、道具の呼び出しの記録（pr_review のみ、additive、#396）。形は下の「`votes[].tool_report` の形」を参照。道具なしの票、タスクが panic した票、締切の後の安全網で止めた `timed_out` の票（#405）、他の topic と、#396 より前の記録では省略 |
 
 **注**: `pr_review` を JSONL に発行する `RunReviewUseCase` は `target` を持たずに publish する
@@ -302,7 +304,9 @@ cast 票を数える利用者は `approve` と `reject` だけを数える（除
 | `calls[].status` | string | `ok`（実行して成功）/ `error`（実行して失敗）/ `not_available`（渡していない名前なので実行しなかった）/ `after_limit`（上限の後なので実行しなかった。渡していない名前の呼び出しも、上限の後ならこちらになる） |
 | `calls[].path` ほか | string? / int? | 呼び出しの引数のうち、下の表が名指すもの |
 
-記録する引数は、道具の名前だけで決まる（`status` には依らない）:
+記録する引数は、道具の名前だけで決まる（`status` には依らない）。どの引数を記録するかは、票に渡した道具の
+定義に付いた印（`ReviewReadMark`）が持ち、票に渡していない名前の呼び出しは引数を記録しない（#402）。
+既定の 3 つの道具が記録する引数は次のとおり:
 
 | 道具 | 記録する引数 |
 |------|-------------|

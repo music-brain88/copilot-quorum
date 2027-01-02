@@ -7,7 +7,7 @@ use super::output::{
 };
 use super::project_root::ProjectRoot;
 use quorum_domain::tool::{
-    entities::{RiskLevel, ToolCall, ToolDefinition, ToolParameter},
+    entities::{RecordedToolArg, RiskLevel, ToolCall, ToolDefinition, ToolParameter},
     value_objects::{ToolError, ToolResult, ToolResultMetadata},
 };
 use std::fs;
@@ -63,6 +63,12 @@ pub fn read_file_definition() -> ToolDefinition {
         )
         .with_type("boolean"),
     )
+    // A headless review vote with read tools is given read_file (#402).
+    .with_review_read_mark(&[
+        RecordedToolArg::Path,
+        RecordedToolArg::Offset,
+        RecordedToolArg::Limit,
+    ])
 }
 
 /// The output of read_file for `content` (Issue #401): lines `offset..`

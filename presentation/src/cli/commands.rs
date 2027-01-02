@@ -30,8 +30,9 @@ pub enum ReviewOutputFormat {
 pub enum ReviewToolsArg {
     /// No tools: each vote sees only the diff and the PR title
     None,
-    /// quorum's read-only tools (read_file, glob_search, grep_search) on the
-    /// working directory (-w)
+    /// The read-only tools marked for review votes (by default read_file,
+    /// glob_search and grep_search): on the PR's head commit with --pr, on
+    /// the working directory (-w) otherwise
     Read,
 }
 
@@ -65,8 +66,9 @@ pub struct ReviewArgs {
     pub output: ReviewOutputFormat,
 
     /// Tools the voting models may use; overrides `review.tools`. With
-    /// `read` and `--pr`, the working directory (-w) must be a git work tree
-    /// whose HEAD is the PR's head commit
+    /// `read` and `--pr`, the PR's head commit must be in the repository of
+    /// the working directory (-w); its tree is extracted to a temporary
+    /// directory and the tools read that tree
     #[arg(long, value_enum, value_name = "TOOLS")]
     pub tools: Option<ReviewToolsArg>,
 

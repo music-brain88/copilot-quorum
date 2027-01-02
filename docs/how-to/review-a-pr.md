@@ -159,13 +159,16 @@ CI の合否は終了コードで判定し、`synthesis.conclusion` は人間向
   "synthesis": {"moderator": "...", "conclusion": "...", "key_points": [], "consensus": [], "disagreements": []},
   "quorum_met": true,
   "review_tools": "none",
+  "review_tool_names": [],
   "timestamp": "2026-07-04T..."
 }
 ```
 
 `review_tools` は、投票するモデルに道具を渡したかどうかを表します（#388）。値は `"none"`（道具なし）か
 `"read"`（読み取りの道具あり）で、`review` は道具なしの審査でも `"none"` を出します。この欄が無い記録は、
-#388 より前の copilot-quorum が出したものです。
+#388 より前の copilot-quorum が出したものです。`review_tool_names` は、実際に投票するモデルに渡した道具の名前を、
+渡した順に並べた配列です（#402）。道具ありの審査の既定は `["read_file", "glob_search", "grep_search"]` で、
+道具なしの審査では空の配列です。`review_tools` が入る記録には、必ず `review_tool_names` も入ります。
 
 道具ありの審査（`review_tools` が `"read"`）では、票ごとに、その票が呼んだ道具の記録 `tool_report` が入ります
 （#396）:
@@ -215,8 +218,9 @@ quorum.config.set("models.moderator", "claude-opus-5.5")
 ## 道具ありで審査する / Review with read tools (#388)
 
 既定（`review.tools = "none"`）では、投票するモデルは道具を持たず、プロンプトに入った差分と PR の題名だけを
-読んで票を投じます。`review.tools = "read"` にするか、`review` に `--tools read` を渡すと、投票するモデルは、copilot-quorum 自前の読み取りの道具
-（`read_file`・`glob_search`・`grep_search`）でリポジトリの木（下の「道具が読む木」）を読んでから票を投じます。
+読んで票を投じます。`review.tools = "read"` にするか、`review` に `--tools read` を渡すと、投票するモデルは、定義に審査の票に渡してよい印が
+付いた道具（既定では copilot-quorum 自前の読み取りの道具 `read_file`・`glob_search`・`grep_search` の 3 つ。#402）で
+リポジトリの木（下の「道具が読む木」）を読んでから票を投じます。
 変更された関数の呼び出し元や、差分が頼る定義、既存のテストを、差分の外まで確かめられます。統合役
 （`models.moderator`）は道具を持ちません。ファイルを書く道具とコマンドを実行する道具は、どちらの値でも渡しません。
 
@@ -315,9 +319,10 @@ PR #384（差分 36KB）を審査させた確かめでは、1 人の票に、`cl
 数えます。上限の数え方と確かめの詳細は、[Native Tool Use](../reference/native-tool-use.md) の
 「headless `review` の道具ありの票」を参照してください。
 
-`--output json` の JSON には、道具を渡したかどうかを表す欄 `review_tools`（`"none"` か `"read"`）が入ります。
+`--output json` の JSON には、道具を渡したかどうかを表す欄 `review_tools`（`"none"` か `"read"`）と、実際に渡した
+道具の名前の配列 `review_tool_names`（#402）が入ります。
 道具ありの審査では、票ごとの道具の呼び出しの記録 `votes[].tool_report` も入ります（#396。形は上の
-「`--output json`」の例と [logging.md](../reference/logging.md) を参照）。この 2 つのほかの欄の形は、
+「`--output json`」の例と [logging.md](../reference/logging.md) を参照）。これらのほかの欄の形は、
 `review.tools` の値で変わりません。
 
 ---

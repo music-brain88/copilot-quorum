@@ -189,11 +189,13 @@ quorum.config.set("review.quorum", "all")
 
 `review.tools` は、`copilot-quorum review` の投票するモデルが、票を投じる前にリポジトリを読むための道具を
 決める（#388）。既定の `"none"` では、投票するモデルは道具を持たず、プロンプトに入った差分と PR の題名だけを
-読む。`"read"` にすると、投票するモデルは、copilot-quorum 自前の読み取りの道具（`read_file`・`glob_search`・
-`grep_search`）の 3 つだけを渡されたセッションで、作業ディレクトリ（`-w`）の木を読んでから票を投じる。
+読む。`"read"` にすると、投票するモデルは、道具の定義に審査の票に渡してよい印（`ReviewReadMark`）が付いた
+道具を全部、登録した順に渡されたセッションで、作業ディレクトリ（`-w`）の木を読んでから票を投じる（#402）。
+印が付いているのは、既定で copilot-quorum 自前の読み取りの道具（`read_file`・`glob_search`・
+`grep_search`）の 3 つだけである。
 ファイルを書く道具、コマンドを実行する道具、`web_fetch`、Lua で登録した道具は渡さない。統合役
-（`models.moderator`）は、どちらの値でも道具を持たない。3 つの道具のどれかが登録されていないときは、
-`review` はエラーで終わり、道具なしの審査に切り替えない。道具のターンの上限は `review.max_tool_turns`
+（`models.moderator`）は、どちらの値でも道具を持たない。印の付いた道具が 1 つも無いときと、印の付いた
+道具の危うさの水準が `High` のときは、`review` はモデルを呼ぶ前にエラーで終わり、道具なしの審査に切り替えない。道具のターンの上限は `review.max_tool_turns`
 （既定 10）で決まる（`execution.max_tool_turns` は使わない）。上限に達したモデルには、copilot-quorum が
 これ以上道具を呼ばずに判定行を書くよう求める。`review.tools` と `review.max_tool_turns` は、`review` の
 引数 `--tools` と `--max-tool-turns` で、実行ごとに上書きできる（[CLI](./cli.md)）。`review.tools` を
